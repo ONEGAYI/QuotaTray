@@ -1133,6 +1133,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         native.set_api_key(vault, SECRET_A).unwrap();
 
@@ -1163,6 +1164,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         custom.set_api_key(vault, SECRET_B).unwrap();
 
@@ -2432,6 +2434,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         entry.set_api_key(vault, secret).unwrap();
         AppConfig {

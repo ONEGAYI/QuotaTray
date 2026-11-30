@@ -121,6 +121,33 @@ pub fn window_key(data: &UsageData, ordinal: usize) -> String {
     }
 }
 
+/// 窗口键批推导：对完整响应窗口数组生成稳定键向量，重名按出现顺序追加
+/// `#2`、`#3` 消歧——历史存储与托盘选窗共用同一语义。
+///
+/// 原始数组中的失效或临时匿名窗口以 `None` 占位：保留后续无名窗口的
+/// 序数，但不分配持久键，也不参与重名消歧。
+pub fn window_keys(data: &[UsageData]) -> Vec<Option<String>> {
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(data.len());
+    let mut keys = Vec::with_capacity(data.len());
+    for (ordinal, item) in data.iter().enumerate() {
+        if item.is_valid == Some(false) || item.ephemeral_identity == Some(true) {
+            keys.push(None);
+            continue;
+        }
+        let mut key = window_key(item, ordinal);
+        if !seen.insert(key.clone()) {
+            let mut suffix = 2;
+            while !seen.insert(format!("{key}#{suffix}")) {
+                suffix += 1;
+            }
+            key = format!("{key}#{suffix}");
+        }
+        keys.push(Some(key));
+    }
+    keys
+}
+
 /// 窗口键的语义类别：`history show` 等读取方按此分组展示（5h / 周 / 其他）。
 ///
 /// 判定是对**冻结键文本**的启发式：native 各平台窗口名遵循
@@ -233,19 +260,11 @@ impl HistoryStore {
         at_ms: u64,
     ) -> Result<(), HistoryError> {
         let tx = self.conn.unchecked_transaction()?;
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (ordinal, item) in data.iter().enumerate() {
-            if item.is_valid == Some(false) || item.ephemeral_identity == Some(true) {
+        let keys = window_keys(data);
+        for (item, key) in data.iter().zip(keys.iter()) {
+            let Some(key) = key else {
                 continue;
-            }
-            let mut key = window_key(item, ordinal);
-            if !seen.insert(key.clone()) {
-                let mut suffix = 2;
-                while !seen.insert(format!("{key}#{suffix}")) {
-                    suffix += 1;
-                }
-                key = format!("{key}#{suffix}");
-            }
+            };
             tx.execute(
                 "INSERT OR REPLACE INTO history
                     (provider_id, window_key, sampled_at, used, remaining, total, unit)
@@ -1018,5 +1037,70 @@ mod tests {
         assert_eq!(script_points.len(), 1);
         assert_eq!(script_points[0].window_key, "ScriptQuota");
         assert_eq!(script_points[0].remaining, Some(40.0));
+    }
+
+    #[test]
+    fn record_does_not_let_ephemeral_window_rename_stable_history_key() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        let stable = usage(Some("weekly"), 20.0);
+        let mut ephemeral = usage(Some("weekly"), 33.0);
+        ephemeral.ephemeral_identity = Some(true);
+        store.record("ag", &[ephemeral, stable], T0).unwrap();
+        let points = store.range("ag", 0).unwrap();
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].window_key, "weekly");
+    }
+
+    /// 契约：window_keys 批推导——命名窗口取 trim 后文本，空白/缺省回退
+    /// `w{ordinal}`，重名按出现顺序追加 `#2`、`#3` 消歧；失效项用 None 保持序数。
+    #[test]
+    fn window_keys_assigns_ordinals_and_disambiguates_duplicates() {
+        let data = vec![
+            UsageData {
+                plan_name: Some("  GLM Coding Plan（5h）  ".into()),
+                ..Default::default()
+            },
+            UsageData {
+                plan_name: Some("   ".into()),
+                is_valid: Some(false),
+                ..Default::default()
+            },
+            UsageData {
+                plan_name: None,
+                ..Default::default()
+            },
+            UsageData {
+                plan_name: Some("quota".into()),
+                is_valid: Some(false),
+                ..Default::default()
+            },
+            UsageData {
+                plan_name: Some("quota".into()),
+                ..Default::default()
+            },
+            UsageData {
+                plan_name: Some("quota".into()),
+                ..Default::default()
+            },
+            UsageData {
+                plan_name: Some("quota".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            window_keys(&data)
+                .iter()
+                .map(Option::as_deref)
+                .collect::<Vec<_>>(),
+            vec![
+                Some("GLM Coding Plan（5h）"),
+                None,
+                Some("w2"),
+                None,
+                Some("quota"),
+                Some("quota#2"),
+                Some("quota#3"),
+            ]
+        );
     }
 }

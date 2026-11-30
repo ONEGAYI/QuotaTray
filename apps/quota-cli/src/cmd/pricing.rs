@@ -394,6 +394,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         }
     }
 
@@ -426,6 +427,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         }
     }
 
@@ -676,6 +678,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         let resolved = pricing::resolve(&entry).unwrap();
         let j = serde_json::to_value(show_json(&entry.id, &entry.name, &resolved, PEAK_NOW_MS))
@@ -711,6 +714,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         AppConfig {
             custom_models: Default::default(),

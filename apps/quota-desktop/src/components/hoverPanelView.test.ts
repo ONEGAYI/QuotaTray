@@ -7,9 +7,12 @@ import {
   hoverRingView,
   hoverRows,
   hoverTargetHintKey,
+  hoverWindowHintKey,
   isCompactViewport,
   refreshSequentially,
   resolveHoverProvider,
+  resolveTrayWindow,
+  resolveValidWindows,
 } from "./hoverPanelView";
 
 function provider(id: string, enabled = true): ProviderEntry {
@@ -200,7 +203,7 @@ describe("hoverRows（spec #151 / T-29：列表行派生）", () => {
       nowMs: at + 1,
     });
     expect(liveRows[0].kind).toBe("normal");
-    expect(liveRows[0].data).toEqual([{ used: 20, unit: "%" }]);
+    expect(liveRows[0].windows.map(({ item }) => item)).toEqual([{ used: 20, unit: "%" }]);
     expect(liveRows[0].metrics[0].value).toBe("80%");
 
     const failedRows = hoverRows({
@@ -364,5 +367,76 @@ describe("hoverRows 时间派生（#159-003：倒计时随时钟推进）", () =
       unit: "",
     });
     expect(rows[0].ringFill).toBe(62);
+  });
+});
+
+describe("tray_window 默认托盘窗口解析与选窗", () => {
+  const settings = {
+    tray_icon_entry_id: null,
+    ring_units_per_circle: 100,
+    low_balance_remaining_percent: 20,
+  } as Settings;
+  const at = Date.UTC(2026, 9, 22, 12, 0, 0);
+
+  it("指定 tray_window 后 ringFill 与 isTrayWindow 同步切到目标窗口", () => {
+    const entry: ProviderEntry = {
+      ...provider("a"),
+      tray_window: "GLM Coding Plan（MCP）",
+    };
+    const rows = hoverRows({
+      providers: [entry],
+      states: undefined,
+      snapshots: {
+        a: {
+          data: [
+            { used: 1, unit: "%", plan_name: "GLM Coding Plan（5h）" },
+            { used: 22, unit: "%", plan_name: "GLM Coding Plan（MCP）" },
+          ],
+          at,
+        },
+      },
+      settings,
+      lang: "zh",
+      nowMs: at,
+    });
+    expect(rows[0].selectedWindow?.windowKey).toBe("GLM Coding Plan（MCP）");
+    expect(rows[0].ringFill).toBe(78);
+    expect(rows[0].metrics.map((m) => m.isTrayWindow)).toEqual([false, true]);
+  });
+
+  it("失效 tray_window 静默回退首可用窗口；失效项在先时无名窗口键仍保持 w1", () => {
+    const raw = [
+      { is_valid: false, used: 90, unit: "%" },
+      { used: 35, unit: "%" },
+      { used: 10, unit: "%", plan_name: "MCP" },
+    ];
+    const valid = resolveValidWindows(raw);
+    expect(valid.map((w) => w.windowKey)).toEqual(["w1", "MCP"]);
+    expect(resolveTrayWindow(valid, "missing", 100)?.windowKey).toBe("w1");
+    expect(resolveTrayWindow(valid, "MCP", 100)?.windowKey).toBe("MCP");
+  });
+
+  it("重名窗口按 #2 消歧精确匹配", () => {
+    const valid = resolveValidWindows([
+      { used: 10, unit: "%", plan_name: "quota" },
+      { used: 45, unit: "%", plan_name: "quota" },
+    ]);
+    expect(valid.map((w) => w.windowKey)).toEqual(["quota", "quota#2"]);
+    expect(resolveTrayWindow(valid, "quota#2", 100)?.item.used).toBe(45);
+  });
+
+  it("Unicode 窗口键匹配旧偏好时仍保留 BOM", () => {
+    const valid = resolveValidWindows([
+      { used: 10, unit: "%", plan_name: "quota" },
+      { used: 45, unit: "%", plan_name: "\uFEFFquota" },
+    ]);
+    expect(resolveTrayWindow(valid, "\u0085\uFEFFquota\u0085", 100)?.item.used).toBe(45);
+  });
+
+  it("hoverWindowHintKey 区分激活、预设与未选三种提示", () => {
+    expect(hoverWindowHintKey(true, true)).toBe("hover.windowActive");
+    expect(hoverWindowHintKey(true, false)).toBe("hover.windowDefault");
+    expect(hoverWindowHintKey(false, true)).toBe("hover.windowSelect");
+    expect(hoverWindowHintKey(false, false)).toBe("hover.windowSelect");
   });
 });

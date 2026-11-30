@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { api } from "./api";
 import {
   PROVIDERS_CHANGED_EVENT,
+  PROVIDERS_METADATA_CHANGED_EVENT,
   historyFromNow,
   invalidateDisplaySettingsCache,
   invalidateHoverPanelCaches,
@@ -20,6 +21,7 @@ vi.mock("./api", () => ({ api: { listProviders: vi.fn() } }));
 describe("Provider 跨窗口变更事件", () => {
   it("使用稳定事件名", () => {
     expect(PROVIDERS_CHANGED_EVENT).toBe("providers-changed");
+    expect(PROVIDERS_METADATA_CHANGED_EVENT).toBe("providers-metadata-changed");
   });
 
   it("按条目失效：单条目变更刷新列表、整表状态、该条目查询/只读视图与快照", () => {

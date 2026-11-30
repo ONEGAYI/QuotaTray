@@ -43,7 +43,7 @@ pub use config::{
 };
 pub use history::{
     DEFAULT_RETENTION_DAYS, HistoryError, HistoryExportRow, HistoryPoint, HistoryStore, WindowKind,
-    window_key, window_kind,
+    window_key, window_keys, window_kind,
 };
 pub use logging::EVENT_TARGET;
 pub use model::{QueryError, UsageData, remaining_percent, used_percent};

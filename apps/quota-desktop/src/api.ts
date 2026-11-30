@@ -62,6 +62,10 @@ export const api = {
    *  独立于 upsertProvider：编辑弹窗不组装头像字段，头像改动不触发整条覆盖。 */
   setProviderAvatar: (id: string, avatar: string): Promise<void> =>
     invoke("set_provider_avatar", { id, avatar }),
+  /** 设置条目默认托盘显示窗口（传 null 清空偏好、回退首个可用窗口）。
+   *  独立于 upsertProvider：仅更新展示元数据，不触发查询重查。 */
+  setProviderTrayWindow: (id: string, windowKey: string | null): Promise<void> =>
+    invoke("set_provider_tray_window", { id, windowKey }),
   /** 读取用户选中的图片并规整成可落盘的 data URL（桌面路径 / Android SAF URI）。
    *  只读取与规整，不落盘——调用方确认预览后再走 setProviderAvatar。 */
   prepareProviderAvatar: (path: string): Promise<string> =>

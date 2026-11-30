@@ -76,6 +76,12 @@ pub struct ProviderEntry {
     /// 文件生命周期。旧配置无此字段天然兼容。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    /// 托盘默认显示窗口键（多窗口条目时指定托盘圆环/悬停面板默认展示哪个窗口；
+    /// 键格式与 `history::window_keys` 一致，含重名 `#2` 消歧）。
+    /// None = 回退首个可算圆环的有效窗口；匹配不到时静默回退而不覆写。
+    /// 旧配置无此字段天然兼容，随配置迁移包往返保留。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tray_window: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -278,6 +284,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: Some("brand:kimi".into()),
+            tray_window: None,
         });
         cfg.save(&path).unwrap();
         assert_eq!(
@@ -292,6 +299,41 @@ mod tests {
         let loaded = AppConfig::load(&path).unwrap();
         assert_eq!(loaded.providers[0].avatar, None);
         assert!(!std::fs::read_to_string(&path).unwrap().contains("avatar"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 契约：tray_window 为可选托盘默认窗口键——旧配置（无该字段）解析为
+    /// None，None 序列化时省略，有值时序列化与磁盘往返保真。
+    #[test]
+    fn tray_window_field_compat() {
+        let dir = std::env::temp_dir().join(format!("qt-tray-window-cfg-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let json = r#"{"id":"e1","name":"n","kind":{"type":"native","provider":"deepseek"}}"#;
+        let e: ProviderEntry = serde_json::from_str(json).unwrap();
+        assert_eq!(e.tray_window, None);
+        assert!(
+            !serde_json::to_string(&e).unwrap().contains("tray_window"),
+            "None 应省略字段"
+        );
+
+        let with_window = ProviderEntry {
+            tray_window: Some("GLM Coding Plan（MCP）".into()),
+            ..e.clone()
+        };
+        let s = serde_json::to_string(&with_window).unwrap();
+        assert!(s.contains("GLM Coding Plan（MCP）"));
+        let back: ProviderEntry = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.tray_window.as_deref(), Some("GLM Coding Plan（MCP）"));
+
+        let mut cfg = AppConfig::default();
+        cfg.providers.push(with_window);
+        cfg.save(&path).unwrap();
+        assert_eq!(
+            AppConfig::load(&path).unwrap().providers[0]
+                .tray_window
+                .as_deref(),
+            Some("GLM Coding Plan（MCP）")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -390,6 +432,7 @@ mod tests {
                 console_url: None,
                 // 头像覆盖（None = 跟随平台品牌图）
                 avatar: None,
+                tray_window: None,
             }],
             custom_models: std::collections::BTreeMap::from([(
                 "deepseek".to_string(),
@@ -486,6 +529,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         entry.set_api_key(&vault, "sk-plaintext-secret").unwrap();
 
@@ -525,6 +569,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         entry.set_api_key(&vault, "sk-abc").unwrap();
         assert_eq!(
@@ -556,6 +601,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         entry.set_api_key(&vault, "sys-access-token").unwrap();
         assert!(entry.credentials(&vault).unwrap().api_key2.is_none());
@@ -604,6 +650,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         let err = entry.credentials(&vault).unwrap_err();
         assert!(!err.is_transient());
@@ -631,6 +678,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         a.set_api_key(&vault, "sk-abc").unwrap();
         let mut b = a.clone();

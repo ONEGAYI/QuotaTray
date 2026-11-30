@@ -9,6 +9,8 @@ export const PROVIDERS_CHANGED_EVENT = "providers-changed";
 /** 条目重排事件：各条目数据未变，只失效列表缓存（与后端常量成对）。 */
 export const PROVIDERS_REORDERED_EVENT = "providers-reordered";
 const PROVIDER_AVATAR_CHANGED_EVENT = "provider-avatar-changed";
+/** 条目只读展示元数据变更事件（如托盘默认窗口）：只失效列表缓存，不触发重查。 */
+export const PROVIDERS_METADATA_CHANGED_EVENT = "providers-metadata-changed";
 /** 定价目录更新成功事件：失效 native-metas（模型/价格随新目录刷新）；
  * 已打开编辑页保留草稿，仅提示重新打开可用新数据（spec §7）。 */
 export const CATALOG_CHANGED_EVENT = "pricing-catalog-changed";
@@ -48,12 +50,13 @@ export function useProviders() {
     const unlistenProviders = listen<string>(PROVIDERS_CHANGED_EVENT, (event) => {
       invalidateProviderCaches(qc, event.payload);
     });
-    // 重排和头像只影响列表显示，不重启余额查询。
+    // 重排、头像和默认窗口只影响列表显示，不重启余额查询。
     const invalidateList = () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
     };
     const unlistenReordered = listen(PROVIDERS_REORDERED_EVENT, invalidateList);
     const unlistenAvatar = listen(PROVIDER_AVATAR_CHANGED_EVENT, invalidateList);
+    const unlistenMetadata = listen(PROVIDERS_METADATA_CHANGED_EVENT, invalidateList);
     const unlistenImport = listen<number>("configuration-imported", () => {
       invalidateProviderCaches(qc);
       void qc.invalidateQueries({ queryKey: ["native-metas"] });
@@ -69,6 +72,7 @@ export function useProviders() {
         unlistenProviders,
         unlistenReordered,
         unlistenAvatar,
+        unlistenMetadata,
         unlistenImport,
         unlistenCatalog,
       ]).then((unlisten) => {

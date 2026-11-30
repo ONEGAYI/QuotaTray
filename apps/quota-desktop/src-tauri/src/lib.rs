@@ -373,6 +373,7 @@ pub fn run() {
             commands::inspect_transfer_package,
             commands::upsert_provider,
             commands::set_provider_avatar,
+            commands::set_provider_tray_window,
             commands::prepare_provider_avatar,
             commands::remove_provider,
             commands::reorder_providers,

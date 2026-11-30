@@ -179,6 +179,9 @@ export interface ProviderEntry {
   /** 条目头像覆盖：`brand:<slug>` 选内置品牌图，或 `data:image/...` 上传图；
    *  缺省 = 跟随平台品牌图。取值契约见 core `avatar` 模块与 CONTEXT.md 词条。 */
   avatar?: string;
+  /** 托盘默认显示窗口键（多窗口条目时指定托盘圆环/悬停面板默认展示哪个窗口；
+   *  缺省 = 回退首个可用窗口；格式与 core `window_keys` 一致）。 */
+  tray_window?: string;
 }
 
 /** 订阅套餐变体（core PlanVariant 镜像，serde snake_case）。 */

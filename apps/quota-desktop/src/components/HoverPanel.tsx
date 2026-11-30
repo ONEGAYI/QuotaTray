@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ExternalLink, RefreshCw, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api } from "../api";
 import {
   dataSummary,
@@ -24,23 +25,27 @@ import {
   useSnapshots,
 } from "../queries";
 import { ThemeProvider } from "../theme";
-import type { NativeMeta, ProviderEntry, Settings, UsageData } from "../types";
+import type { NativeMeta, ProviderEntry, Settings } from "../types";
 import {
   batchFailureForRow,
+  deriveHoverCardState,
   hoverPanelMode,
   hoverPrimaryLabelKind,
   hoverRingView,
   hoverRows,
   hoverTargetHintKey,
+  hoverWindowHintKey,
   isCompactViewport,
   refreshSequentially,
   resolveHoverProvider,
+  resolveTrayWindow,
+  resolveValidWindows,
   type HoverBatchFailure,
   type HoverRow,
+  type ValidWindowItem,
 } from "./hoverPanelView";
 import { BrandMark } from "./BrandMark";
 import {
-  deriveProviderCardState,
   primaryValue,
   type ProviderCardKind,
 } from "./providerCardView";
@@ -183,44 +188,200 @@ function PricingBlock({ view }: { view: ProviderPricingView }) {
   );
 }
 
+/** 同源迷你圆环徽标：与系统托盘圆环、TargetRing 共用「圆环 = 托盘显示」视觉隐喻。 */
+function TrayWindowRing({
+  size,
+  selected,
+}: {
+  size: number;
+  selected: boolean;
+}) {
+  return (
+    <svg viewBox="0 0 14 14" width={size} height={size} aria-hidden="true">
+      <circle className="qt-hover-mini-ring-track" cx="7" cy="7" r="5" />
+      {selected && <circle className="qt-hover-mini-ring-core" cx="7" cy="7" r="2.2" />}
+    </svg>
+  );
+}
+
+type WindowHintAnchor = { key: string; node: HTMLElement; first: boolean };
+
+/** 气泡脱离两种面板的滚动裁剪层，按锚点当前的可视位置决定方向。 */
+function TrayWindowHint({ anchor, text }: { anchor: WindowHintAnchor; text: string }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const tip = ref.current;
+    if (!tip) return;
+    const scroller = anchor.node.closest(".qt-hover-content, .qt-hover-drawer-body");
+    const drawer = scroller?.closest(".qt-hover-drawer");
+    const position = () => {
+      const { left, top, bottom } = anchor.node.getBoundingClientRect();
+      const clip = scroller?.getBoundingClientRect();
+      const center = (top + bottom) / 2;
+      tip.hidden = !anchor.node.isConnected || center < (clip?.top ?? 0)
+        || center >= (clip?.bottom ?? window.innerHeight);
+      if (tip.hidden) return;
+
+      const gap = 7;
+      const margin = 8;
+      const { height, width } = tip.getBoundingClientRect();
+      const above = top - gap - height;
+      const below = bottom + gap;
+      const useBelow = (anchor.first || above < (clip?.top ?? 0))
+        && below + height <= (clip?.bottom ?? window.innerHeight);
+      tip.style.left = `${Math.max(margin, Math.min(left, window.innerWidth - width - margin))}px`;
+      tip.style.top = `${Math.max(margin, Math.min(useBelow ? below : above, window.innerHeight - height - margin))}px`;
+    };
+    position();
+    scroller?.addEventListener("scroll", position, { passive: true });
+    drawer?.addEventListener("transitionend", position);
+    window.addEventListener("resize", position);
+    return () => {
+      scroller?.removeEventListener("scroll", position);
+      drawer?.removeEventListener("transitionend", position);
+      window.removeEventListener("resize", position);
+    };
+  }, [anchor, text]);
+  return createPortal(
+    <span ref={ref} className="qt-hover-window-hint" aria-hidden="true">{text}</span>,
+    document.body,
+  );
+}
+
 /** 额度窗口列表（单账户视图与详情抽屉共用）：进度条按剩余比例填充，
- *  与同行「剩余 N%」、圆环三口径一致。 */
+ *  与同行「剩余 N%」、圆环三口径一致。多窗口（≥2）时直接升级为单选组，
+ *  只有有效且具有稳定键、可计算圆环的窗口才能保存为偏好。 */
 function UsageWindows({
-  data,
+  windows,
+  selectedWindow,
+  isTarget,
+  busy,
+  showHints = true,
+  onSelectWindow,
   metric,
+  unitsPerCircle,
   nowMs,
 }: {
-  data: UsageData[];
+  windows: ValidWindowItem[];
+  selectedWindow: ValidWindowItem | null;
+  isTarget: boolean;
+  busy: boolean;
+  showHints?: boolean;
+  onSelectWindow: (windowKey: string) => void;
   metric: ProviderEntry["primary_metric"];
+  unitsPerCircle: number;
   nowMs: number;
 }) {
   const { lang, t } = useLang();
+  const [hovered, setHovered] = useState<WindowHintAnchor | null>(null);
+  const [focused, setFocused] = useState<WindowHintAnchor | null>(null);
+  const selectable = windows.length > 1;
+  const anchor = showHints ? hovered ?? focused : null;
+  const options = windows.map((window) => {
+    const usable = selectable && window.windowKey != null && hoverRingView(window.item, unitsPerCircle, metric) != null;
+    const selected = selectable && selectedWindow === window;
+    const hint = usable || selected ? t(hoverWindowHintKey(selected, isTarget))
+      : t(window.windowKey == null ? "hover.windowUnstable" : "hover.windowUnavailable");
+    return { ...window, selected, usable, hint };
+  });
+  const hintText = anchor ? options.find((option) => option.renderKey === anchor.key)?.hint : null;
   return (
-    <section className="qt-hover-usage-list">
-      {data.map((item, index) => {
+    <section
+      className={`qt-hover-usage-list${selectable ? " is-selectable" : ""}`}
+      role={selectable ? "radiogroup" : undefined}
+      aria-label={selectable ? t("hover.windowGroup") : undefined}
+      aria-busy={selectable && busy ? true : undefined}
+    >
+      {options.map(({ item, index, name, windowKey, renderKey: key, usable, selected, hint }, position) => {
         const percent = remainingPercent(item);
         const reset = resetCountdown(item.reset_at, nowMs);
-        return (
-          <div className="qt-hover-usage" key={`${item.plan_name ?? "window"}-${index}`}>
-            <div>
-              <span>{item.plan_name ?? t("card.windowN", { n: index + 1 })}</span>
-              <b>{dataSummary(item, lang, metric)}</b>
-              {reset && <small className="qt-hover-usage-reset">{reset}</small>}
-            </div>
-            {percent != null && (
-              <div
-                className="qt-hover-progress"
-                role="progressbar"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(percent)}
-              >
-                <span style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />
-              </div>
-            )}
+        const head = (
+          <div>
+            <span className="qt-hover-usage-name">
+              {selectable && (
+                <span
+                  className="qt-hover-usage-ring"
+                  aria-hidden="true"
+                  onPointerEnter={(event) => setHovered({ key, node: event.currentTarget, first: position === 0 })}
+                  onPointerLeave={() => setHovered(null)}
+                >
+                  <TrayWindowRing size={12} selected={selected} />
+                </span>
+              )}
+              <span className="qt-hover-usage-title">
+                {name || t("card.windowN", { n: index + 1 })}
+              </span>
+            </span>
+            <b>{dataSummary(item, lang, metric)}</b>
+            {reset && <small className="qt-hover-usage-reset">{reset}</small>}
           </div>
         );
+        const bar = percent != null && (
+          <div
+            className="qt-hover-progress"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(percent)}
+          >
+            <span style={{ width: `${Math.max(0, Math.min(100, percent))}%` }} />
+          </div>
+        );
+        if (!selectable) {
+          return (
+            <div className="qt-hover-usage" key={key}>
+              {head}
+              {bar}
+            </div>
+          );
+        }
+        const stateClass = selected
+          ? isTarget ? "is-selected is-target-active" : "is-selected is-standby"
+          : "is-dimmed";
+        return (
+          <button
+            type="button"
+            role="radio"
+            aria-checked={selected}
+            aria-description={hint}
+            aria-disabled={busy || !usable ? true : undefined}
+            tabIndex={selected ? 0 : -1}
+            className={`qt-hover-usage is-selectable ${stateClass}`}
+            key={key}
+            onFocus={(event) => {
+              const radio = event.currentTarget;
+              const node = radio.querySelector<HTMLElement>(".qt-hover-usage-ring");
+              if (node && radio.matches(":focus-visible")) setFocused({ key, node, first: position === 0 });
+            }}
+            onBlur={() => setFocused(null)}
+            onClick={() => {
+              if (!busy && usable && !selected && windowKey != null) onSelectWindow(windowKey);
+            }}
+            onKeyDown={(event) => {
+              const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
+                : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+              if (step === 0) return;
+              event.preventDefault();
+              if (busy) return;
+              const radio = event.currentTarget;
+              const options = Array.from(radio.parentElement?.querySelectorAll<HTMLButtonElement>(
+                '[role="radio"]:not([aria-disabled="true"])',
+              ) ?? []);
+              if (options.length === 0) return;
+              const index = options.indexOf(radio);
+              const next = options[index < 0
+                ? step > 0 ? 0 : options.length - 1
+                : (index + step + options.length) % options.length];
+              next.focus();
+              next.click();
+            }}
+          >
+            {head}
+            {bar}
+          </button>
+        );
       })}
+      {selectable && anchor && hintText && <TrayWindowHint key={anchor.key} anchor={anchor} text={hintText} />}
     </section>
   );
 }
@@ -270,14 +431,17 @@ function AccountAvatar({
   );
 }
 
-/** 显示目标环：圈内 on/off、圈外该账户真实进度；off 态整环灰。 */
+/** 显示目标环：圈内 on/off、圈外该账户真实进度；off 态整环灰。
+ *  `pulseKey` 递增时触发一次短促描边脉冲，建立「下方切窗 → 目标环反馈」的因果直觉。 */
 function TargetRing({
   row,
   busy,
+  pulseKey = 0,
   onSet,
 }: {
   row: HoverRow;
   busy: boolean;
+  pulseKey?: number;
   onSet: () => void;
 }) {
   const { t } = useLang();
@@ -308,6 +472,7 @@ function TargetRing({
           strokeDasharray={`${Math.max(0, Math.min(100, row.ringFill ?? 0))} 100`}
         />
       </svg>
+      {pulseKey > 0 && <span key={pulseKey} className="qt-hover-target-pulse" aria-hidden="true" />}
       <span>{row.isTarget ? "on" : "off"}</span>
     </button>
   );
@@ -346,6 +511,8 @@ function HoverPanelInner() {
   const nativeMetas = useNativeMetas();
   // 单次操作错误（切换目标/模型、抽屉刷新）：只属于当前抽屉动作
   const [actionError, setActionError] = useState<string | null>(null);
+  const [trayWindowError, setTrayWindowError] = useState<{ id: string; message: string } | null>(null);
+  const trayWindowWriteInFlight = useRef(false);
   // 全量刷新批次的失败汇总：列表横幅展示，并记录失败条目供抽屉过滤
   const [batchFailure, setBatchFailure] = useState<HoverBatchFailure | null>(null);
   // 详情抽屉当前账户；面板每次被唤起/隐藏时清空（规格 #151：不记忆上次账户）
@@ -354,6 +521,8 @@ function HoverPanelInner() {
   const [exiting, setExiting] = useState(false);
   // 退场期间继续渲染最后一次打开的账户（行被删除时也有内容可滑出）
   const [drawerSnapshot, setDrawerSnapshot] = useState<HoverRow | null>(null);
+  // 切窗时递增，驱动抽屉右上角 TargetRing 一次轻量因果脉冲反馈
+  const [targetPulse, setTargetPulse] = useState(0);
   const drawerRef = useRef<HTMLElement>(null);
   const drawerBackRef = useRef<HTMLButtonElement>(null);
   const exitTimerRef = useRef<number | null>(null);
@@ -380,7 +549,9 @@ function HoverPanelInner() {
     setExiting(false);
     setDrawerSnapshot(null);
     setActionError(null);
+    setTrayWindowError(null);
     setBatchFailure(null);
+    setTargetPulse(0);
   });
   // 隐藏即清抽屉：下次 show 的首帧就是列表，不闪旧抽屉
   useHoverPanelHidden(() => {
@@ -388,7 +559,9 @@ function HoverPanelInner() {
     setExiting(false);
     setDrawerSnapshot(null);
     setActionError(null);
+    setTrayWindowError(null);
     setBatchFailure(null);
+    setTargetPulse(0);
   });
 
   useEffect(() => {
@@ -411,6 +584,8 @@ function HoverPanelInner() {
     const closingId = openId;
     setOpenId(null);
     setActionError(null);
+    setTrayWindowError(null);
+    setTargetPulse(0);
     if (!closingId) return;
     // 先留存这一行的最后状态：随后即使条目被禁用/删除，退场动画也有内容
     setDrawerSnapshot(
@@ -447,25 +622,53 @@ function HoverPanelInner() {
     setExiting(false);
     setDrawerSnapshot(null);
     setActionError(null);
+    setTrayWindowError(null);
+    setTargetPulse(0);
     setOpenId(id);
   }, []);
 
   const mode = hoverPanelMode(settings.data?.hover_panel_mode);
+  const switchTrayWindow = useMutation({
+    mutationFn: ({ id, windowKey }: { id: string; windowKey: string }) =>
+      api.setProviderTrayWindow(id, windowKey),
+    onError: (error, { id }) => setTrayWindowError({ id, message: errorText(error) }),
+    onSettled: () => qc.invalidateQueries({ queryKey: ["providers"] }).finally(() => {
+      trayWindowWriteInFlight.current = false;
+    }),
+  });
+  const selectTrayWindow = (id: string, windowKey: string) => {
+    // 同一面板串行写入；等待列表确认时仍保留 radio 的键盘焦点。
+    if (trayWindowWriteInFlight.current) return;
+    trayWindowWriteInFlight.current = true;
+    setActionError(null);
+    setTrayWindowError(null);
+    if (mode === "multi" && id === openId) setTargetPulse((n) => n + 1);
+    switchTrayWindow.mutate({ id, windowKey });
+  };
+  const pendingWindow = switchTrayWindow.isPending ? switchTrayWindow.variables : undefined;
+  // 乐观值只覆盖当前面板的派生，不回滚整个条目缓存：其它 WebView 或编辑
+  // 命令可能同时送来新的条目元数据。写入结算后由列表重取恢复权威值。
+  const panelProviders = useMemo(() => {
+    const entries = providers.data ?? [];
+    return pendingWindow
+      ? entries.map((p) => p.id === pendingWindow.id ? { ...p, tray_window: pendingWindow.windowKey } : p)
+      : entries;
+  }, [providers.data, pendingWindow]);
   const enabledProviders = useMemo(
-    () => (providers.data ?? []).filter((provider) => provider.enabled),
-    [providers.data],
+    () => panelProviders.filter((provider) => provider.enabled),
+    [panelProviders],
   );
   const rows = useMemo(
     () =>
       hoverRows({
-        providers: providers.data ?? [],
+        providers: panelProviders,
         states: states.data,
         snapshots: snapshots.data,
         settings: settings.data,
         lang,
         nowMs,
       }),
-    [providers.data, states.data, snapshots.data, settings.data, lang, nowMs],
+    [panelProviders, states.data, snapshots.data, settings.data, lang, nowMs],
   );
   // 行集合提交后同步一份：关闭抽屉时据此留存退场内容（行已消失也有快照）。
   // 只在 effect 里写 ref，不触发渲染，也不违反并发渲染的纯函数约束。
@@ -481,7 +684,7 @@ function HoverPanelInner() {
 
   // 单账户模式沿用升级前的语义：条目 = 托盘显示目标
   const entry = resolveHoverProvider(
-    providers.data ?? [],
+    panelProviders,
     settings.data?.tray_icon_entry_id ?? null,
   );
   // 单次刷新失败的归属：只有失败请求就是当前抽屉账户时才进详情，
@@ -512,12 +715,13 @@ function HoverPanelInner() {
     onError: (error, id) => applyRefreshFailure(id, errorText(error)),
   });
 
-  const view = deriveProviderCardState({
+  const view = deriveHoverCardState({
     enabled: Boolean(entry),
     outcome: entry ? states.data?.[entry.id] : undefined,
     snapshot: entry ? snapshots.data?.[entry.id] : undefined,
     // 与升级前一致：首次取数/单条刷新在途时显示「查询中」而非「暂无数据」
     isFetching: states.isFetching || refreshOne.isPending,
+    nowMs,
   });
 
   // 头部刷新（多条目模式）：串行刷新全部启用条目，避免并发打满平台限流；
@@ -628,16 +832,14 @@ function HoverPanelInner() {
       target,
       drawerMeta,
       peakTick,
-      displayedDrawerRow.data[0]?.unit,
+      displayedDrawerRow.windows[0]?.item.unit,
     );
     const choices = pricingModelChoices(drawerMeta?.pricing ?? null, drawerMeta?.custom_models ?? []);
     const unitsPerCircle = settings.data?.ring_units_per_circle ?? 100;
-    // 与行头像环同一取窗规则：跳过算不出度量的窗口，避免行上有环、抽屉空值
-    const heroData = displayedDrawerRow.data.find(
-      (item) => hoverRingView(item, unitsPerCircle, target.primary_metric) != null,
-    ) ?? displayedDrawerRow.data[0];
-    const heroWindow = displayedDrawerRow.data.length > 1
-      ? windowShortLabel(heroData?.plan_name, 0, lang)
+    const selected = displayedDrawerRow.selectedWindow;
+    const heroData = selected?.item;
+    const heroWindow = displayedDrawerRow.windows.length > 1 && selected
+      ? windowShortLabel(selected.name, selected.index, lang)
       : undefined;
     const heroLabelKind = hoverPrimaryLabelKind(heroData, target.primary_metric);
     const hero = primaryValue(
@@ -705,11 +907,19 @@ function HoverPanelInner() {
     if (drawerOpen) drawerBackRef.current?.focus({ preventScroll: true });
   }, [drawerOpen]);
 
-  // ---- 单账户视图派生（与升级前一致） ----
-  const mainData = view.data[0];
+  // ---- 单账户视图派生（支持多窗口选窗与托盘圆环同源） ----
+  const unitsPerCircle = settings.data?.ring_units_per_circle ?? 100;
   const primaryMetric = entry?.primary_metric;
-  const heroWindow = view.data.length > 1
-    ? windowShortLabel(mainData?.plan_name, 0, lang)
+  const singleValidWindows = resolveValidWindows(view.data);
+  const singleSelected = resolveTrayWindow(
+    singleValidWindows,
+    entry?.tray_window,
+    unitsPerCircle,
+    primaryMetric,
+  );
+  const mainData = singleSelected?.item;
+  const heroWindow = singleValidWindows.length > 1 && singleSelected
+    ? windowShortLabel(singleSelected.name, singleSelected.index, lang)
     : undefined;
   const primaryLabelKind = hoverPrimaryLabelKind(mainData, primaryMetric);
   const primary = primaryValue(
@@ -727,7 +937,7 @@ function HoverPanelInner() {
         : t("hover.remainingQuota")
       : t("card.noData");
   const heroReset = resetCountdown(mainData?.reset_at, nowMs);
-  const ring = hoverRingView(mainData, settings.data?.ring_units_per_circle ?? 100, primaryMetric);
+  const ring = hoverRingView(mainData, unitsPerCircle, primaryMetric);
   const nativeProviderId = entry?.kind.type === "native" ? entry.kind.provider : undefined;
   const nativeMeta = nativeProviderId
     ? nativeMetas.data?.find((meta) => meta.id === nativeProviderId)
@@ -750,14 +960,15 @@ function HoverPanelInner() {
     ? rows.reduce<number | null>((latest, row) => (row.at != null && (latest == null || row.at > latest) ? row.at : latest), null)
     : view.at;
 
-  const visibleWindows = view.data.filter((item) => item.is_valid !== false);
   // T-22：阈值为剩余语义（默认 20），高亮方向为剩余 ≤ 阈值
   // （与后端 breach 同时机）；算不出剩余百分比视为永不触发。
-  const overThreshold = view.data.some(
-    (item) => (remainingPercent(item) ?? Infinity) <= (settings.data?.low_balance_remaining_percent ?? 20),
+  const overThreshold = singleValidWindows.some(
+    ({ item }) => (remainingPercent(item) ?? Infinity) <= (settings.data?.low_balance_remaining_percent ?? 20),
   );
   const renderedStatus = overThreshold ? t("settings.thresholdTitle") : t(statusKey(view.kind));
   const renderedTone = overThreshold ? "danger" : statusTone(view.kind);
+  const singleError = actionError ?? (trayWindowError?.id === entry?.id ? trayWindowError?.message : null)
+    ?? view.errorMessage;
 
   const emptyState = (
     <main className="qt-hover-empty">
@@ -835,7 +1046,7 @@ function HoverPanelInner() {
                   row.entry,
                   rowMeta,
                   peakTick,
-                  row.data[0]?.unit,
+                  row.windows[0]?.item.unit,
                 )?.modelLabel;
                 const subtitle = [rowPlatform, rowModel].filter(Boolean).join(" · ");
                 return (
@@ -872,16 +1083,29 @@ function HoverPanelInner() {
                       {row.metrics.length === 0 ? (
                         <span className="qt-hover-metric is-empty">{t("card.noData")}</span>
                       ) : (
-                        row.metrics.map((metric) => (
-                          <span className="qt-hover-metric" key={metric.key}>
-                            <em>{metric.label}</em>
-                            <b className={metric.alert ? "is-alert" : ""}>
-                              {metric.unit && <small>{metric.unit}</small>}
-                              {metric.value}
-                            </b>
-                            {metric.reset && <small>{metric.reset}</small>}
-                          </span>
-                        ))
+                        row.metrics.map((metric) => {
+                          const multiWindow = row.metrics.length > 1;
+                          const metricState = !multiWindow
+                            ? ""
+                            : metric.isTrayWindow
+                              ? row.isTarget ? " is-selected is-target-active" : " is-selected is-standby"
+                              : " is-secondary";
+                          return (
+                            <span className={`qt-hover-metric${metricState}`} key={metric.key}>
+                              {multiWindow && metric.isTrayWindow && (
+                                <span className="qt-hover-metric-ring" aria-hidden="true">
+                                  <TrayWindowRing size={8} selected />
+                                </span>
+                              )}
+                              <em>{metric.label}</em>
+                              <b className={metric.alert ? "is-alert" : ""}>
+                                {metric.unit && <small>{metric.unit}</small>}
+                                {metric.value}
+                              </b>
+                              {metric.reset && <small>{metric.reset}</small>}
+                            </span>
+                          );
+                        })
                       )}
                     </span>
                   </button>
@@ -962,6 +1186,7 @@ function HoverPanelInner() {
                       <TargetRing
                         row={displayedDrawerRow}
                         busy={switchTarget.isPending}
+                        pulseKey={drawerOpen ? targetPulse : 0}
                         onSet={() => switchTarget.mutate(displayedDrawerRow.id)}
                       />
                     </div>
@@ -1026,13 +1251,25 @@ function HoverPanelInner() {
                       </div>
                     </section>
 
-                    <UsageWindows data={displayedDrawerRow.data} metric={displayedDrawerRow.entry.primary_metric} nowMs={nowMs} />
+                    <UsageWindows
+                      key={displayedDrawerRow.id}
+                      windows={displayedDrawerRow.windows}
+                      selectedWindow={displayedDrawerRow.selectedWindow}
+                      isTarget={displayedDrawerRow.isTarget}
+                      busy={switchTrayWindow.isPending}
+                      showHints={drawerOpen}
+                      onSelectWindow={(windowKey) => selectTrayWindow(displayedDrawerRow.id, windowKey)}
+                      metric={displayedDrawerRow.entry.primary_metric}
+                      unitsPerCircle={unitsPerCircle}
+                      nowMs={nowMs}
+                    />
 
                     {drawer.pricingView && <PricingBlock view={drawer.pricingView} />}
 
                     <DrawerError
                       row={displayedDrawerRow}
-                      actionError={actionError}
+                      actionError={actionError
+                        ?? (trayWindowError?.id === displayedDrawerRow.id ? trayWindowError.message : null)}
                       batchFailure={batchFailure}
                     />
                   </div>
@@ -1113,14 +1350,24 @@ function HoverPanelInner() {
               </section>
             )}
 
-            {!compact && visibleWindows.some((item) => remainingPercent(item) != null) && (
-              <UsageWindows data={visibleWindows} metric={primaryMetric} nowMs={nowMs} />
+            {(singleValidWindows.length > 1
+              || (!compact && singleValidWindows.some(({ item }) => remainingPercent(item) != null))) && (
+              <UsageWindows
+                windows={singleValidWindows}
+                selectedWindow={singleSelected}
+                isTarget
+                busy={switchTrayWindow.isPending}
+                onSelectWindow={(windowKey) => selectTrayWindow(entry.id, windowKey)}
+                metric={primaryMetric}
+                unitsPerCircle={unitsPerCircle}
+                nowMs={nowMs}
+              />
             )}
 
             {!compact && pricingView && <PricingBlock view={pricingView} />}
 
-            {(view.errorMessage || actionError) && (
-              <p role="alert" className="qt-hover-error">{actionError ?? view.errorMessage}</p>
+            {singleError && (
+              <p role="alert" className="qt-hover-error">{singleError}</p>
             )}
           </main>
         </>

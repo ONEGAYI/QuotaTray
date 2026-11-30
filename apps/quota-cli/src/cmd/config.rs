@@ -457,6 +457,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         entry.set_api_key(&vault, SECRET).unwrap();
         AppConfig {
@@ -490,6 +491,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         entry.set_api_key(&vault, "sk-local-own-secret").unwrap();
         AppConfig {
