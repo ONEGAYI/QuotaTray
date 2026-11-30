@@ -9,7 +9,10 @@ import {
   canCopyError,
   deriveProviderCardState,
   errorCopyText,
+  groupUsageByPool,
+  hasPooledWindowMeta,
   isValidConsoleUrlInput,
+  primaryValue,
   resolveConsoleUrl,
 } from "./providerCardView";
 
@@ -250,5 +253,216 @@ describe("Provider 卡片状态契约", () => {
     expect(
       deriveProviderCardState({ enabled: true, outcome: outcome({ data: windows }), nowMs: NOW }),
     ).toMatchObject({ kind: "normal", data: windows });
+  });
+
+  it("多模型池数据按池分组供卡片内切换（含 extra 与 plan_name 回退解析）", () => {
+    const multiPool = [
+      {
+        plan_name: "Antigravity（Gemini · 5h）",
+        used: 15,
+        unit: "%",
+        extra: { pool_id: "gemini", pool_name: "Gemini", window: "5h" },
+      },
+      {
+        plan_name: "Antigravity（Gemini · week）",
+        used: 38,
+        unit: "%",
+        extra: { pool_id: "gemini", pool_name: "Gemini", window: "weekly" },
+      },
+      {
+        plan_name: "Antigravity（Claude / GPT · 5h）",
+        used: 60,
+        unit: "%",
+      },
+    ];
+    const groups = groupUsageByPool(multiPool, "zh", true);
+    expect(groups.map((g) => g.poolName)).toEqual(["Gemini", "Claude / GPT"]);
+    expect(groups[0].items.map((i) => i.windowLabel)).toEqual(["5h", "周限"]);
+    expect(groups[1].items.map((i) => i.windowLabel)).toEqual(["5h"]);
+    expect(groups[1].items[0].index).toBe(2);
+
+    // 常规多窗口平台（单池）不拆组
+    const glm = [
+      { plan_name: "GLM Coding Plan（5h）", used: 42, unit: "%" },
+      { plan_name: "GLM Coding Plan（week）", used: 80, unit: "%" },
+    ];
+    expect(groupUsageByPool(glm, "zh", false)).toHaveLength(1);
+
+    // 非 Antigravity 模板含「Name（A · B）」且无 extra.pool_id 时不得误按池拆分
+    const customTemplate = [
+      { plan_name: "中转（A · 5h）", used: 10, unit: "%" },
+      { plan_name: "中转（B · 5h）", used: 20, unit: "%" },
+    ];
+    expect(groupUsageByPool(customTemplate, "zh", false)).toHaveLength(1);
+
+    // 含内嵌圆括号的 Antigravity 池名（兼容旧快照无 extra 时）可保留完整池名与窗口标签
+    const nestedParenLegacy = [
+      { plan_name: "Antigravity（Gemini (Argon) · week）", used: 25, unit: "%" },
+      { plan_name: "Antigravity（Claude / GPT · 5h）", used: 10, unit: "%" },
+    ];
+    const nestedGroups = groupUsageByPool(nestedParenLegacy, "zh", true);
+    expect(nestedGroups).toHaveLength(2);
+    expect(nestedGroups[0].poolName).toBe("Gemini (Argon)");
+    expect(nestedGroups[0].items[0].windowLabel).toBe("周限");
+    expect(nestedGroups[1].poolName).toBe("Claude / GPT");
+    expect(nestedGroups[1].items[0].windowLabel).toBe("5h");
+  });
+
+  it("Round 1 #13：unit 为 % 且带 remaining 时，primaryValue 在 amount 档回退百分比", () => {
+    expect(primaryValue({ used: 15, remaining: 85, unit: "%" }, "zh", undefined, "amount")).toEqual({
+      label: "剩余额度",
+      value: "85%",
+      unit: "",
+    });
+    expect(primaryValue({ used: 15, remaining: 85, unit: "%" }, "en", "5h", "amount")).toEqual({
+      label: "Left 5h",
+      value: "85%",
+      unit: "",
+    });
+  });
+
+  it("Round 2/3 #12：hasPooledWindowMeta 与托盘共守严格池/窗校验，绝不从标题补齐残缺 extra", () => {
+    expect(
+      hasPooledWindowMeta({
+        plan_name: "Antigravity（Claude / GPT · week）",
+        used: 38,
+        unit: "%",
+        extra: { pool_id: "claude", pool_name: "Claude / GPT", window: "weekly" },
+      }),
+    ).toBe(true);
+    expect(
+      hasPooledWindowMeta({
+        plan_name: "Antigravity（Gemini (Argon) · week）",
+        used: 25,
+        unit: "%",
+      }),
+    ).toBe(true);
+    for (const invalidRow of [
+      {
+        plan_name: "Antigravity（半截",
+        used: 30,
+        unit: "%",
+        extra: { pool_id: "x" },
+      },
+      {
+        plan_name: "Antigravity（Claude · 5h）",
+        used: 30,
+        unit: "%",
+        extra: { pool_id: "claude", pool_name: "Claude" },
+      },
+      {
+        plan_name: "Antigravity（Claude · 5h）",
+        used: 30,
+        unit: "%",
+        extra: { pool_id: "", pool_name: "Claude", window: "5h" },
+      },
+      {
+        plan_name: "Custom",
+        used: 30,
+        unit: "%",
+        extra: { pool_id: "x", pool_name: "X" },
+      },
+      {
+        plan_name: "Antigravity（Foo · Bar · 5h）",
+        used: 30,
+        unit: "%",
+      },
+      {
+        plan_name: "Antigravity（只一面）",
+        used: 30,
+        unit: "%",
+      },
+      {
+        plan_name: "Antigravity（半截",
+        used: 30,
+        unit: "%",
+      },
+      {
+        plan_name: "Custom（A · 5h）",
+        used: 30,
+        unit: "%",
+      },
+      // Round 4 #12：与 tray.rs 共守 U+0085 / U+FEFF 空白裁剪，纯空白同样拒收
+      {
+        plan_name: "Antigravity（\u{0085} · 5h）",
+        used: 30,
+        unit: "%",
+      },
+      {
+        plan_name: "Antigravity（Claude · \u{FEFF}）",
+        used: 30,
+        unit: "%",
+      },
+      {
+        plan_name: "Antigravity（Claude · 5h）",
+        used: 30,
+        unit: "%",
+        extra: { pool_id: "\u{0085}\u{FEFF}", pool_name: "Claude", window: "5h" },
+      },
+      {
+        plan_name: "Antigravity（Claude · 5h）",
+        used: 30,
+        unit: "%",
+        extra: { pool_id: "claude", pool_name: "\u{FEFF}", window: "5h" },
+      },
+    ]) {
+      expect(hasPooledWindowMeta(invalidRow)).toBe(false);
+    }
+    expect(
+      hasPooledWindowMeta({
+        plan_name: "Antigravity（\u{FEFF}Argon\u{0085} · 5h）\u{0085}\u{FEFF}",
+        used: 25,
+        unit: "%",
+      }),
+    ).toBe(true);
+  });
+
+  it("Round 2 #13：仅填 remaining + unit:% 的模板在 amount 偏好下仍显示百分比", () => {
+    const pv = primaryValue(
+      { remaining: 62, unit: "%" },
+      "zh",
+      undefined,
+      "amount",
+    );
+    expect(pv.label).toBe("剩余额度");
+    expect(pv.value).toBe("62%");
+    expect(pv.unit).toBe("");
+  });
+
+  it("Round 5 L1：停用哨兵行在冷启动快照与瞬时失败保留态下统一呈现为 invalid，与托盘口径一致", () => {
+    const sentinel = [{ plan_name: "Antigravity", is_valid: false, invalid_message: "额度窗口已停用" }];
+    expect(
+      deriveProviderCardState({
+        enabled: true,
+        snapshot: { at: NOW - 60_000, data: sentinel },
+        nowMs: NOW,
+      }),
+    ).toMatchObject({ kind: "invalid", errorMessage: "额度窗口已停用", data: [] });
+
+    expect(
+      deriveProviderCardState({
+        enabled: true,
+        outcome: outcome({
+          ok: false,
+          at: NOW - 60_000,
+          data: sentinel,
+          error: { kind: "transient", message: "网络波动" },
+        }),
+        nowMs: NOW,
+      }),
+    ).toMatchObject({ kind: "invalid", errorMessage: "额度窗口已停用", data: [] });
+
+    expect(
+      deriveProviderCardState({
+        enabled: true,
+        outcome: outcome({
+          ok: false,
+          at: NOW - KEEP_LAST_GOOD_MS - 1,
+          data: sentinel,
+          error: { kind: "transient", message: "网络波动" },
+        }),
+        nowMs: NOW,
+      }),
+    ).toMatchObject({ kind: "invalid", errorMessage: "额度窗口已停用", data: [] });
   });
 });

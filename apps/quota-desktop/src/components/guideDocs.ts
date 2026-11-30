@@ -48,6 +48,7 @@ export const BUNDLE_ASSETS: Readonly<Record<string, string>> = toMap(imageModule
 /** native 平台 id → 指引文档名（两语言目录内同名文件）；新增平台指引只需在此登记。 */
 export const GUIDE_FOR_PROVIDER: Readonly<Record<string, string>> = {
   aliyun_bss: "aliyun-balance-setup-guide.md",
+  antigravity: "antigravity-setup-guide.md",
 };
 
 /** 按平台与 UI 语言解析指引文档；请求语言的文件未收录时回退另一语言，

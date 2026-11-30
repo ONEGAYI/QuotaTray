@@ -55,7 +55,7 @@ export function hoverRingView(
   };
 
   const balanceView = (): HoverRingView | null => {
-    if (data.remaining == null || !Number.isFinite(data.remaining)) return null;
+    if (data.remaining == null || !Number.isFinite(data.remaining) || data.unit === "%") return null;
     const remaining = Math.max(0, data.remaining);
     const perRing = Number.isFinite(unitsPerCircle) && unitsPerCircle > 0 ? unitsPerCircle : 100;
     const full = Math.floor(remaining / perRing);
@@ -229,7 +229,7 @@ export function hoverPrimaryLabelKind(
   const kind = preferMetric<"percent" | "amount">(
     metric,
     () => (remainingPercent(data) == null ? null : "percent"),
-    () => (data.remaining == null ? null : "amount"),
+    () => (data.remaining == null || data.unit === "%" ? null : "amount"),
   );
   return kind ?? "empty";
 }

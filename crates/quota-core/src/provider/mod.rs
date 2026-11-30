@@ -3,6 +3,7 @@
 //! 平台实现的端点与字段映射依据 `docs/CC-Switch调研报告.md` §4.2。
 
 pub mod aliyun_bss;
+mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod deepseek;
@@ -20,6 +21,7 @@ pub mod zhipu;
 pub mod zhipu_metered;
 
 pub use aliyun_bss::AliyunBss;
+pub(crate) use antigravity::query_with_official_cli as query_antigravity_with_cli;
 pub use claude::Claude;
 pub use codex::Codex;
 pub use deepseek::DeepSeek;
@@ -97,6 +99,7 @@ static REGISTRY: LazyLock<Vec<Arc<dyn NativeProvider>>> = LazyLock::new(|| {
         Arc::new(Claude),
         Arc::new(Codex),
         Arc::new(Gemini),
+        Arc::new(antigravity::Antigravity),
         Arc::new(Grok),
     ]
 });
@@ -119,10 +122,15 @@ pub fn supports_plan_variant(id: &str) -> bool {
 }
 
 /// 该平台是否为「CLI 凭据型」：凭据在查询时从本机官方 CLI 的登录
-/// 文件只读获取（订阅四家），条目无需也不应配置 api_key——引擎跳过
-/// 解密前置，凭据文件读写与过期引导均由 provider 内部收口。
+/// 文件（或本机运行中的桌面客户端）只读获取，条目无需也不应配置
+/// api_key——引擎跳过解密前置，凭据/连接由 provider 内部收口。
 pub fn uses_cli_credentials(id: &str) -> bool {
-    matches!(id, "claude" | "codex" | "gemini" | "grok")
+    matches!(id, "claude" | "codex" | "gemini" | "antigravity" | "grok")
+}
+
+/// 本机查询型平台：QuotaTray 使用本机服务或官方 CLI，不套用条目的外网代理。
+pub fn is_local_client_provider(id: &str) -> bool {
+    id == "antigravity"
 }
 
 /// 该 native 平台是否使用第二凭据槽（`api_key2`）：当前仅阿里云余额
@@ -318,13 +326,8 @@ pub(crate) fn parse_success_json(
 /// detail 携带脱敏后的完整响应体片段（用户显式复制排查用）。
 pub(crate) fn status_error_with_body(status: u16, body: &str, req: &HttpRequest) -> QueryError {
     let transient = status == 408 || status == 429 || (500..600).contains(&status);
-    let message = match error_detail(body) {
-        Some(detail) => {
-            format!(
-                "HTTP {status}: {}",
-                crate::http::redact::redact_body(&detail, req)
-            )
-        }
+    let message = match error_detail(body, req) {
+        Some(detail) => format!("HTTP {status}: {detail}"),
         None => format!("HTTP {status}"),
     };
     let err = if transient {
@@ -343,17 +346,21 @@ pub(crate) fn status_error_with_body(status: u16, body: &str, req: &HttpRequest)
 
 /// 从错误响应体提取说明（嵌套 `error.message` 为 OpenRouter/one-api 系
 /// 主流形态；平铺 `{"error":"plain string"}` 为 one-api 系少数端点，作
-/// 回退；非字符串形态不误提取，纯空白视为无信息），截断到 120 字符；
-/// 调用方须过脱敏后才能拼进 message（网关可能在错误说明中回显请求凭据）。
-fn error_detail(body: &str) -> Option<String> {
+/// 回退；非字符串形态不误提取，纯空白视为无信息），**先脱敏后截断**到 120 字符，
+/// 避免密钥或 CSRF 令牌跨越截断边界导致残片逃逸到 message / 日志中。
+fn error_detail(body: &str, req: &HttpRequest) -> Option<String> {
     let parsed: Value = serde_json::from_str(body).ok()?;
     let error = parsed.get("error")?;
     let msg = error
         .get("message")
         .and_then(Value::as_str)
         .or_else(|| error.as_str())?;
-    // 先去首尾空白再截断：纯空白说明远端未给有效信息，回退裸状态码
-    let trimmed: String = msg.trim().chars().take(120).collect();
+    let raw_trimmed = msg.trim();
+    if raw_trimmed.is_empty() {
+        return None;
+    }
+    let redacted = crate::http::redact::redact_body(raw_trimmed, req);
+    let trimmed: String = redacted.trim().chars().take(120).collect();
     if trimmed.is_empty() {
         None
     } else {
@@ -679,6 +686,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -703,6 +711,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -715,7 +724,7 @@ mod tests {
     #[test]
     fn registry_console_urls_present_and_https() {
         let metas = metas();
-        assert_eq!(metas.len(), 22, "注册表应为 22 项");
+        assert_eq!(metas.len(), 23, "注册表应为 23 项");
         for m in metas {
             let url = m
                 .console_url
@@ -783,6 +792,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -1035,7 +1045,7 @@ mod tests {
     /// gemini/grok 随后续 PR 注册（uses_cli_credentials 已预先声明四家）。
     #[test]
     fn registry_contains_cli_credential_providers() {
-        for id in ["claude", "codex", "gemini", "grok"] {
+        for id in ["claude", "codex", "gemini", "antigravity", "grok"] {
             assert!(find(id).is_some(), "注册表缺少 {id}");
             assert!(uses_cli_credentials(id), "{id} 应为 CLI 凭据型");
             assert!(!supports_plan_variant(id), "{id} 不应展示套餐变体");
@@ -1048,5 +1058,25 @@ mod tests {
         for id in ["deepseek", "stepfun", "novita"] {
             assert!(!uses_cli_credentials(id), "{id} 不应为 CLI 凭据型");
         }
+    }
+
+    /// 契约：error.message 中的声明凭据跨越 120 字符截断边界时，也必须在截断前整串打码。
+    #[test]
+    fn error_detail_redacts_declared_secret_crossing_truncation_boundary() {
+        let token = "tok_edge_secret_val_9988";
+        let pad = "a".repeat(110);
+        let body = serde_json::json!({
+            "error": { "message": format!("{pad}{token}") }
+        })
+        .to_string();
+        let mut req = HttpRequest::get("http://127.0.0.1:43123/rpc");
+        req.declared_secrets = vec![token.to_string()];
+        let err = status_error_with_body(500, &body, &req);
+        assert!(
+            !err.message().contains("tok_edge"),
+            "跨越 120 字符边界的凭据前缀绝不可泄漏：{}",
+            err.message()
+        );
+        assert!(err.message().contains("<redacted>"));
     }
 }

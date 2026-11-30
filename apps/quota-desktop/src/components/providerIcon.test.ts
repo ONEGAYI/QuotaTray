@@ -16,7 +16,7 @@ describe("Provider 官方图标映射", () => {
     expect(providerIconUrl("minimax_global")).toBe(providerIconUrl("minimax"));
   });
 
-  it("二十二个预置 Provider 都有图标，未知 native 保留回退空间", () => {
+  it("二十三个预置 Provider 都有图标，未知 native 保留回退空间", () => {
     for (const id of [
       "deepseek",
       "siliconflow",
@@ -39,6 +39,7 @@ describe("Provider 官方图标映射", () => {
       "claude",
       "codex",
       "gemini",
+      "antigravity",
       "grok",
     ]) {
       expect(providerIconUrl(id), id).toBeTruthy();
@@ -46,10 +47,10 @@ describe("Provider 官方图标映射", () => {
     expect(providerIconUrl("future-provider")).toBeNull();
   });
 
-  it("订阅四家品牌图：Codex 复用 OpenAI 图形；均为彩色/深色图形", () => {
+  it("订阅品牌图：Codex 复用 OpenAI 图形；均为彩色/深色图形", () => {
     expect(providerIconUrl("codex")).toBeTruthy();
     expect(providerIconUrl("codex")).not.toBe(providerIconUrl("claude"));
-    for (const id of ["claude", "codex", "gemini", "grok"]) {
+    for (const id of ["claude", "codex", "gemini", "antigravity", "grok"]) {
       expect(isLightLogo(id), id).toBe(false);
     }
   });

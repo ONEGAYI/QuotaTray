@@ -20,9 +20,6 @@ use crate::state::{AppState, EntryState, now_ms};
 
 pub const TRAY_ID: &str = "main";
 
-/// 错误文案截断长度（托盘菜单行宽有限）。
-const MESSAGE_LIMIT: usize = 60;
-
 /// 「图标显示」子菜单项 id：自动项固定值与条目项前缀分立，
 /// 避免条目 id 恰为 "auto" 时与自动项混同。
 const ICON_SRC_AUTO_ID: &str = "icon-src-auto";
@@ -54,6 +51,51 @@ fn percent_text(v: f64) -> String {
 /// 前端同值定义在 `src/types.ts` 的 `KEEP_LAST_GOOD_MS`——两端同步修改。
 pub(crate) const KEEP_LAST_GOOD_MS: u64 = 10 * 60 * 1000;
 
+/// 统一两端分池字段空白裁剪口径（Unicode 空白含 `U+0085` + BOM `U+FEFF`，与前端 providerCardView.ts 对齐）（#12）。
+fn trim_pool_field(s: &str) -> &str {
+    s.trim_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+}
+
+/// 判断单条用量是否来自 Antigravity 分池窗口（需同时具备完整池/窗元信息或严格规范标题），
+/// 避免仅凭半截 `Antigravity（` 或空 `pool_id` 误触发单窗池名拼接（#12）。
+fn is_pooled_antigravity_row(d: &quota_core::UsageData) -> bool {
+    let non_empty_str = |obj: &serde_json::Map<String, serde_json::Value>, key: &str| {
+        obj.get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !trim_pool_field(s).is_empty())
+    };
+    if let Some(obj) = d.extra.as_ref().and_then(|v| v.as_object()) {
+        if non_empty_str(obj, "pool_id")
+            && non_empty_str(obj, "pool_name")
+            && non_empty_str(obj, "window")
+        {
+            return true;
+        }
+        if obj.contains_key("pool_id")
+            || obj.contains_key("pool_name")
+            || obj.contains_key("window")
+        {
+            return false;
+        }
+    }
+    let Some(plan) = d.plan_name.as_deref() else {
+        return false;
+    };
+    let Some(inner) = plan
+        .trim_end_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+        .strip_prefix("Antigravity（")
+        .and_then(|s| s.strip_suffix('）'))
+    else {
+        return false;
+    };
+    let Some((pool_name, window)) = inner.split_once('·') else {
+        return false;
+    };
+    let pool_ok = !trim_pool_field(pool_name).is_empty() && !pool_name.contains(['（', '）', '·']);
+    let win_ok = !trim_pool_field(window).is_empty() && !window.contains(['（', '）', '·']);
+    pool_ok && win_ok
+}
+
 /// 条目展示行（多窗口一窗口一行）。
 ///
 /// 形状（GUI-spec §3；T-21 起百分比行与余额行统一剩余口径）：
@@ -61,8 +103,8 @@ pub(crate) const KEEP_LAST_GOOD_MS: u64 = 10 * 60 * 1000;
 /// - 多窗口行带窗口名：`名称 · five_hour 剩余 58% · 3 分钟前`；
 /// - 瞬时失败且旧值在 keep-last-good 窗口内：正常行尾追加 `⟳ 暂不可达`；
 /// - 瞬时失败但无旧值或已超窗：`名称 · ⟳ 网络波动`；
-/// - 确定性失败：`名称 · ⚠ 错误摘要`（立即透出，不展示旧值）；
-/// - `is_valid=false`：`名称 · ⚠ 已失效：原因`；
+/// - 确定性失败：`名称 · ⚠ 查询失败`（立即透出，不展示旧值）；
+/// - `is_valid=false`：`名称 · ⚠ 已失效`；详细原因在主窗口的条目卡片查看。
 /// - 剩余百分比 ≤ 阈值的行首加 `⚠ `（原生菜单不支持着色，符号近似）。
 ///
 /// 主度量偏好分档（T-24，#142）：`metric` 来自条目 `primary_metric`——
@@ -76,6 +118,7 @@ pub fn entry_lines(
     now_ms: u64,
     lang: Lang,
     metric: PrimaryMetric,
+    kind: &quota_core::ProviderKind,
 ) -> Vec<String> {
     let t = lang.texts();
     let warn = |line: String, over: bool| {
@@ -87,22 +130,20 @@ pub fn entry_lines(
     };
 
     // 确定性失败立即透出（覆盖旧值展示）
-    if let Some(err) = &state.error
-        && err.kind == "deterministic"
+    if state
+        .error
+        .as_ref()
+        .is_some_and(|err| err.kind == "deterministic")
     {
-        let msg: String = err.message.chars().take(MESSAGE_LIMIT).collect();
-        return vec![format!("{name} · ⚠ {msg}")];
+        return vec![format!("{name} · ⚠ {}", t.query_failed)];
     }
     // 凭据/套餐失效（数据取回但 is_valid=false）
-    if let Some(data) = &state.data
-        && let Some(d) = data.iter().find(|d| d.is_valid == Some(false))
+    if state
+        .data
+        .as_ref()
+        .is_some_and(|data| data.iter().any(|d| d.is_valid == Some(false)))
     {
-        let reason = d
-            .invalid_message
-            .clone()
-            .unwrap_or_else(|| t.no_invalid_reason.into());
-        let msg: String = reason.chars().take(MESSAGE_LIMIT).collect();
-        return vec![format!("{name} · ⚠ {}{msg}", t.invalid_prefix)];
+        return vec![format!("{name} · ⚠ {}", t.invalid)];
     }
 
     // 瞬时失败超窗：旧值过旧不再作为展示依据，按网络波动态展示
@@ -132,14 +173,18 @@ pub fn entry_lines(
     };
     let mut lines = Vec::with_capacity(data.len().max(1));
     for (i, d) in data.iter().enumerate() {
-        let window = match data.len() {
-            1 => String::new(),
-            _ => format!(
+        let is_pooled_single = data.len() == 1
+            && matches!(kind, quota_core::ProviderKind::Native { provider } if provider == "antigravity")
+            && is_pooled_antigravity_row(d);
+        let window = if data.len() > 1 || is_pooled_single {
+            format!(
                 "{} ",
                 d.plan_name
                     .clone()
                     .unwrap_or_else(|| lang.window_name(i + 1))
-            ),
+            )
+        } else {
+            String::new()
         };
         // 两度量各自可算才有行体；偏好只定先后（T-24，经 ring::prefer_metric
         // 骨架——PR #146 review 抽取，与 ring.rs/前端 display.ts 成对），
@@ -152,6 +197,9 @@ pub fn entry_lines(
             ))
         };
         let amount_line = || {
+            if d.unit.as_deref() == Some("%") {
+                return None;
+            }
             let rem = d.remaining?;
             let unit = d.unit.as_deref().filter(|u| !u.is_empty());
             Some(format!(
@@ -507,6 +555,7 @@ fn build_menu(
                     now,
                     lang,
                     entry.primary_metric,
+                    &entry.kind,
                 ),
                 None => vec![format!("{} · {}", entry.name, t.no_data)],
             };
@@ -752,12 +801,15 @@ mod tests {
         zh: Vec<&str>,
         en: Vec<&str>,
     ) {
+        let antigravity = quota_core::ProviderKind::Native {
+            provider: "antigravity".into(),
+        };
         assert_eq!(
-            entry_lines(name, st, 20, NOW, Lang::Zh, metric),
+            entry_lines(name, st, 20, NOW, Lang::Zh, metric, &antigravity),
             zh.into_iter().map(String::from).collect::<Vec<_>>()
         );
         assert_eq!(
-            entry_lines(name, st, 20, NOW, Lang::En, metric),
+            entry_lines(name, st, 20, NOW, Lang::En, metric, &antigravity),
             en.into_iter().map(String::from).collect::<Vec<_>>()
         );
     }
@@ -818,6 +870,7 @@ mod tests {
             pricing,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -1259,24 +1312,23 @@ mod tests {
         );
     }
 
-    /// 契约：错误文案截断到 MESSAGE_LIMIT（托盘菜单行宽有限）。
+    /// 契约：原生菜单不承载排错文案，避免按错误长度扩宽。
     #[test]
-    fn long_error_message_is_truncated() {
-        let long = "错".repeat(200);
+    fn native_menu_summarizes_long_error_without_using_its_message() {
         let st = EntryState {
             error: Some(crate::state::ErrorInfo {
                 kind: "deterministic".into(),
-                message: long.clone(),
-                detail: None,
+                message: "检测到 Antigravity 正在运行，但无法直连本地服务。".repeat(10),
+                detail: Some("详细排错说明".repeat(10)),
             }),
             ..Default::default()
         };
-        for lang in [Lang::Zh, Lang::En] {
-            let line = &entry_lines("X", &st, 80, NOW, lang, quota_core::PrimaryMetric::Auto)[0];
-            // X · ⚠ + 60 字符
-            assert!(line.chars().count() < 70, "应截断：{line}");
-            assert!(!line.contains(&"错".repeat(61)), "不得超出截断上限");
-        }
+        assert_both(
+            "AGY",
+            &st,
+            vec!["AGY · ⚠ 查询失败"],
+            vec!["AGY · ⚠ Query failed"],
+        );
     }
 
     /// 契约：瞬时失败无旧值 → ⟳ 网络波动；确定性失败 → ⚠ 立即透出（覆盖旧值）。
@@ -1309,8 +1361,8 @@ mod tests {
         assert_both(
             "X",
             &deterministic,
-            vec!["X · ⚠ HTTP 401: Unauthorized"],
-            vec!["X · ⚠ HTTP 401: Unauthorized"],
+            vec!["X · ⚠ 查询失败"],
+            vec!["X · ⚠ Query failed"],
         );
     }
 
@@ -1319,16 +1371,11 @@ mod tests {
     fn invalid_credentials_line() {
         let d = UsageData {
             is_valid: Some(false),
-            invalid_message: Some("key 已过期".into()),
+            invalid_message: Some("凭据已过期，请在主窗口重新设置。".repeat(10)),
             ..Default::default()
         };
         let st = ok_state(vec![d], NOW);
-        assert_both(
-            "X",
-            &st,
-            vec!["X · ⚠ 已失效：key 已过期"],
-            vec!["X · ⚠ Invalid: key 已过期"],
-        );
+        assert_both("X", &st, vec!["X · ⚠ 已失效"], vec!["X · ⚠ Invalid"]);
     }
 
     /// 契约：剩余百分比 ≤ 阈值的行首加 ⚠（T-21 方向翻转；恰等于阈值
@@ -1386,6 +1433,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -1442,6 +1490,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -1490,6 +1539,144 @@ mod tests {
         assert!(
             !any_alert(&cfg, &results, &settings, NOW),
             "超窗瞬时失败的旧值不应再驱动红点"
+        );
+    }
+
+    /// 契约：带有模型池信息的单窗数据在托盘行仍保留池/周期，且 `%` 在 Amount 偏好下回退百分比。
+    #[test]
+    fn pooled_single_window_keeps_label_and_percent_rejects_amount() {
+        let pooled = UsageData {
+            plan_name: Some("Antigravity（Claude / GPT · week）".into()),
+            used: Some(38.0),
+            remaining: Some(62.0),
+            unit: Some("%".into()),
+            extra: Some(serde_json::json!({
+                "pool_id": "claude",
+                "pool_name": "Claude / GPT",
+                "window": "weekly"
+            })),
+            ..Default::default()
+        };
+        let st = ok_state(vec![pooled], NOW);
+        let script = quota_core::ProviderKind::Script(Box::new(quota_core::script::ScriptConfig {
+            code: String::new(),
+            allow_insecure: false,
+        }));
+        assert_eq!(
+            entry_lines("脚本", &st, 20, NOW, Lang::Zh, PrimaryMetric::Auto, &script),
+            ["脚本 · 剩余 62% · 刚刚"],
+            "脚本同名字段不应触发 Antigravity 的单窗口标题"
+        );
+        assert_both_metric(
+            "AGY",
+            &st,
+            quota_core::PrimaryMetric::Amount,
+            vec!["AGY · Antigravity（Claude / GPT · week） 剩余 62% · 刚刚"],
+            vec!["AGY · Antigravity（Claude / GPT · week） Left 62% · just now"],
+        );
+
+        // 与前端 providerCardView.hasPooledWindowMeta 共守边界样例（#12）：
+        // 含任一分池字段但三字段不全、空 pool_id、多余 `·`、缺少 `·` 或半截标题，均不得触发单窗池名拼接
+        for (plan, extra) in [
+            (
+                "Antigravity（自定义未闭合",
+                Some(serde_json::json!({ "pool_id": "" })),
+            ),
+            (
+                "Antigravity（Claude · 5h）",
+                Some(serde_json::json!({ "pool_id": "claude", "pool_name": "Claude" })),
+            ),
+            (
+                "Antigravity（Claude · 5h）",
+                Some(serde_json::json!({ "pool_id": "", "pool_name": "Claude", "window": "5h" })),
+            ),
+            ("Antigravity（Foo · Bar · 5h）", None),
+            ("Antigravity（只一面）", None),
+            ("Antigravity（自定义未闭合", None),
+            ("Custom（A · 5h）", None),
+            // Round 4 #12：两端统一空白定义，纯 U+0085 / U+FEFF 空白同样拒收
+            ("Antigravity（\u{0085} · 5h）", None),
+            ("Antigravity（Claude · \u{FEFF}）", None),
+            (
+                "Antigravity（Claude · 5h）",
+                Some(
+                    serde_json::json!({ "pool_id": "\u{0085}\u{FEFF}", "pool_name": "Claude", "window": "5h" }),
+                ),
+            ),
+            (
+                "Antigravity（Claude · 5h）",
+                Some(
+                    serde_json::json!({ "pool_id": "claude", "pool_name": "\u{FEFF}", "window": "5h" }),
+                ),
+            ),
+        ] {
+            let bogus = UsageData {
+                plan_name: Some(plan.into()),
+                used: Some(30.0),
+                unit: Some("%".into()),
+                extra,
+                ..Default::default()
+            };
+            let st_bogus = ok_state(vec![bogus], NOW);
+            assert_both_metric(
+                "Custom",
+                &st_bogus,
+                quota_core::PrimaryMetric::Auto,
+                vec!["Custom · 剩余 70% · 刚刚"],
+                vec!["Custom · Left 70% · just now"],
+            );
+        }
+        // 两端对带前后 U+0085/U+FEFF 的合法非空字段同步放行
+        let trimmed_valid = UsageData {
+            plan_name: Some("Antigravity（\u{FEFF}Argon\u{0085} · 5h）\u{0085}\u{FEFF}".into()),
+            used: Some(25.0),
+            unit: Some("%".into()),
+            ..Default::default()
+        };
+        let st_trimmed = ok_state(vec![trimmed_valid], NOW);
+        assert_both_metric(
+            "AGY",
+            &st_trimmed,
+            quota_core::PrimaryMetric::Auto,
+            vec!["AGY · Antigravity（\u{FEFF}Argon\u{0085} · 5h）\u{0085}\u{FEFF} 剩余 75% · 刚刚"],
+            vec![
+                "AGY · Antigravity（\u{FEFF}Argon\u{0085} · 5h）\u{0085}\u{FEFF} Left 75% · just now",
+            ],
+        );
+        // 合法含 ASCII 内嵌括号的历史规范标题（无 extra）双方仍应识别
+        let legacy_valid = UsageData {
+            plan_name: Some("Antigravity（Gemini (Argon) · week）".into()),
+            used: Some(25.0),
+            unit: Some("%".into()),
+            ..Default::default()
+        };
+        let st_legacy = ok_state(vec![legacy_valid], NOW);
+        assert_both_metric(
+            "AGY",
+            &st_legacy,
+            quota_core::PrimaryMetric::Auto,
+            vec!["AGY · Antigravity（Gemini (Argon) · week） 剩余 75% · 刚刚"],
+            vec!["AGY · Antigravity（Gemini (Argon) · week） Left 75% · just now"],
+        );
+
+        // 兼容仅填写 remaining + unit:"%" 的模板/脚本产物（即使主度量为 Amount 仍保持 62%）
+        let template_cfg: quota_core::TemplateConfig = serde_json::from_str(
+            r#"{
+                "request": { "url": "https://api.example.com/quota" },
+                "extract": { "remaining": "$.left", "unit": { "const": "%" } }
+            }"#,
+        )
+        .unwrap();
+        let extracted =
+            quota_core::template::simulate(&template_cfg, &serde_json::json!({"left": 62}))
+                .unwrap();
+        let st_tpl = ok_state(extracted, NOW);
+        assert_both_metric(
+            "Tpl",
+            &st_tpl,
+            quota_core::PrimaryMetric::Amount,
+            vec!["Tpl · 剩余 62% · 刚刚"],
+            vec!["Tpl · Left 62% · just now"],
         );
     }
 }

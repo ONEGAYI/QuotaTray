@@ -704,6 +704,7 @@ mod tests {
     /// 手工组装最小 AppState（AppState 依赖 keyring，测试绕开生产构造）。
     fn sandbox_state(dir: &Path) -> AppState {
         let paths = crate::state::DataPaths::new(Some(dir.to_path_buf())).unwrap();
+        let commit_guard = crate::state::commit_guard_for_path(paths.root());
         let catalog = quota_core::load_effective(paths.root());
         let vault = quota_core::Vault::open(&quota_core::InMemoryStore::new()).unwrap();
         let engine = quota_core::QueryEngine::with_default_client().unwrap();
@@ -716,6 +717,7 @@ mod tests {
             paths,
             settings: std::sync::RwLock::new(Settings::default()),
             results: std::sync::RwLock::new(HashMap::new()),
+            commit_guard,
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(UpdateCtlState::default()),
             last_peak: std::sync::RwLock::new(HashMap::new()),

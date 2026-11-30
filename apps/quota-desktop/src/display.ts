@@ -57,19 +57,35 @@ export function exactTime(atMs: number, lang: UiLang): string {
   }).format(new Date(atMs));
 }
 
-/** 已用百分比（0-100）：unit="%" 直读，否则 used/total 换算；数据不足返回 null。 */
+/** 已用百分比（0-100）：unit="%" 优先直读 used（缺 used 有 remaining 时按 100−remaining），
+ *  否则 used/total 换算；数据不足返回 null。 */
 export function usedPercent(d: UsageData): number | null {
-  if (d.unit === "%") return d.used ?? null;
-  if (d.used != null && d.total != null && d.total > 0) {
+  if (d.unit === "%") {
+    if (d.used != null && Number.isFinite(d.used)) return d.used;
+    if (d.remaining != null && Number.isFinite(d.remaining)) return 100 - d.remaining;
+    return null;
+  }
+  if (
+    d.used != null &&
+    d.total != null &&
+    d.total > 0 &&
+    Number.isFinite(d.used) &&
+    Number.isFinite(d.total)
+  ) {
     return (d.used / d.total) * 100;
   }
   return null;
 }
 
-/** 剩余百分比（0-100，展示口径）：100−已用百分比；数据不足返回 null。
- *  与 core model.rs 的 remaining_percent 互为镜像——两口径之和恒为 100，
+/** 剩余百分比（0-100，展示口径）：100−已用百分比（unit="%" 且仅填 remaining 时直读 remaining）；
+ *  数据不足返回 null。与 core model.rs 的 remaining_percent 互为镜像——两口径之和恒为 100，
  *  消费方不得各自局部反向换算。 */
 export function remainingPercent(d: UsageData): number | null {
+  if (d.unit === "%") {
+    if (d.used != null && Number.isFinite(d.used)) return 100 - d.used;
+    if (d.remaining != null && Number.isFinite(d.remaining)) return d.remaining;
+    return null;
+  }
   const used = usedPercent(d);
   return used == null ? null : 100 - used;
 }
@@ -112,7 +128,7 @@ export function dataSummary(
     return zh ? `剩余 ${p}` : `Left ${p}`;
   };
   const amountLine = () => {
-    if (d.remaining == null) return null;
+    if (d.remaining == null || d.unit === "%") return null;
     const amount = amountText(d.remaining) + (d.unit ? ` ${d.unit}` : "");
     return zh ? `剩余 ${amount}` : `Left ${amount}`;
   };
@@ -195,8 +211,18 @@ export function markerUnobservedText(
   return `${sign}${rounded}${suffix}`;
 }
 
+/** 单个窗口 token（week / month）双语本地化，供单窗口与多池拼接后缀复用。 */
+export function localizeWindowToken(token: string, lang: UiLang): string {
+  const zh = lang === "zh";
+  const low = token.toLowerCase();
+  if (low === "week" || low === "weekly") return zh ? "周限" : "weekly";
+  if (low === "month" || low === "monthly") return zh ? "月限" : "monthly";
+  return token;
+}
+
 /** 多窗口短标签：取 plan_name 全角括号内的窗口标注
- *  （"GLM Coding Plan（5h）" → "5h"；week/month 映射双语"周限"/"月限"）。
+ *  （"GLM Coding Plan（5h）" → "5h"；week/month 映射双语"周限"/"月限"；
+ *   "Antigravity（Gemini · week）" → "Gemini · 周限"）。
  *  无括号用全名（template 窗口名），无名回退"窗口 N"。 */
 export function windowShortLabel(
   planName: string | undefined,
@@ -204,12 +230,19 @@ export function windowShortLabel(
   lang: UiLang,
 ): string {
   const zh = lang === "zh";
-  const paren = planName?.match(/[（(]([^（）()]+)[)）]\s*$/)?.[1];
+  // 先匹配最外层全角括号（容许内层含半角括号如 "Gemini (Argon)"），再回退最外层半角括号
+  const paren =
+    planName?.match(/（([^（）]+)）\s*$/)?.[1] ??
+    planName?.match(/\(([^()]+)\)\s*$/)?.[1];
   const raw = paren ?? planName;
   if (!raw) return zh ? `窗口 ${index + 1}` : `window ${index + 1}`;
-  if (raw === "week") return zh ? "周限" : "weekly";
-  if (raw === "month") return zh ? "月限" : "monthly";
-  return raw;
+  const dotIdx = raw.lastIndexOf("·");
+  if (dotIdx !== -1) {
+    const prefix = raw.slice(0, dotIdx).trim();
+    const suffix = raw.slice(dotIdx + 1).trim();
+    if (prefix && suffix) return `${prefix} · ${localizeWindowToken(suffix, lang)}`;
+  }
+  return localizeWindowToken(raw, lang);
 }
 
 /** 主度量偏好回退检测（spec #137 T-23，纯函数）：条目偏好与各窗口数据
@@ -233,10 +266,14 @@ export function metricFallbackWindows(
   const names: string[] = [];
   windows.forEach((d, index) => {
     const missingPreferred =
-      preference === "percent" ? remainingPercent(d) == null : d.remaining == null;
+      preference === "percent"
+        ? remainingPercent(d) == null
+        : d.remaining == null || d.unit === "%";
     if (!missingPreferred) return;
     const fallbackComputable =
-      preference === "percent" ? d.remaining != null : remainingPercent(d) != null;
+      preference === "percent"
+        ? d.remaining != null && d.unit !== "%"
+        : remainingPercent(d) != null;
     if (!fallbackComputable) return;
     names.push(d.plan_name ?? (zh ? `窗口 ${index + 1}` : `window ${index + 1}`));
   });

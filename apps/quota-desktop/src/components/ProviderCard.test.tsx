@@ -11,11 +11,16 @@ const mockLang = vi.hoisted(() => ({ current: "zh" as "zh" | "en" }));
 vi.mock("../i18n", () => ({
   useLang: () => ({
     lang: mockLang.current,
-    t: (key: keyof typeof zh) => (mockLang.current === "zh" ? zh : en)[key],
+    t: (key: keyof typeof zh, params?: Record<string, string | number>) =>
+      Object.entries(params ?? {}).reduce(
+        (text, [name, value]) => text.replaceAll(`{${name}}`, String(value)),
+        (mockLang.current === "zh" ? zh : en)[key] as string,
+      ),
   }),
 }));
+const mockProviderOutcome = vi.hoisted(() => ({ current: undefined as import("../types").QueryOutcome | undefined }));
 vi.mock("../queries", () => ({
-  useProviderQuery: () => ({ data: undefined, isFetching: false }),
+  useProviderQuery: () => ({ data: mockProviderOutcome.current, isFetching: false }),
   usePeakFlipTick: () => Date.UTC(2026, 8, 10),
 }));
 
@@ -34,7 +39,7 @@ const meta: NativeMeta = {
 
 function render(model: string, suppliedMeta = meta) {
   const client = new QueryClient();
-  const entry: ProviderEntry = { id: "test", name: "账户", kind: { type: "native", provider: "deepseek" }, enabled: true, pricing: { model } };
+  const entry: ProviderEntry = { id: "test", name: "账户", kind: { type: "native", provider: suppliedMeta.id }, enabled: true, pricing: { model } };
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <ProviderCard entry={entry} nativeMeta={suppliedMeta} intervalMinutes={5} thresholdPercent={10} onEdit={() => {}} />
@@ -51,17 +56,20 @@ function renderWithSnapshot(
   data: SnapshotEntry["data"],
   thresholdPercent: number,
   primaryMetric?: ProviderEntry["primary_metric"],
+  suppliedMeta: NativeMeta = meta,
+  preferAntigravityCli = false,
 ): string {
   const client = new QueryClient();
   const entry: ProviderEntry = {
-    id: "test", name: "账户", kind: { type: "native", provider: "deepseek" }, enabled: true,
+    id: "test", name: "账户", kind: { type: "native", provider: suppliedMeta.id }, enabled: true,
     primary_metric: primaryMetric,
+    prefer_antigravity_cli: preferAntigravityCli,
   };
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
       <ProviderCard
         entry={entry}
-        nativeMeta={meta}
+        nativeMeta={suppliedMeta}
         intervalMinutes={5}
         thresholdPercent={thresholdPercent}
         snapshot={{ data, at: Date.UTC(2026, 8, 26, 12, 0, 0) }}
@@ -212,5 +220,444 @@ describe("主数值区英文措辞（PR #146 review：与 Rust i18n.rs 的 Left 
     expect(html).toContain("Left 5h");
     expect(html).toContain("Left weekly");
     expect(html).not.toContain("Remaining");
+  });
+});
+
+describe("Antigravity 多模型池 Tab 与主页报错配置指引入口", () => {
+  afterEach(() => {
+    mockProviderOutcome.current = undefined;
+    mockLang.current = "zh";
+  });
+
+  it("根据实际查询来源显示 CLI 或桌面，不把 CLI 优先配置误当作结果来源", () => {
+    const agMeta: NativeMeta = {
+      ...meta, id: "antigravity", name: "Antigravity", uses_cli_credentials: true, pricing: null,
+    };
+    const sourceData = (source: string) => [
+      { used: 20, unit: "%", extra: { antigravity_source: source, antigravity_cli_path: "C:\\Apps\\agy.exe" } },
+    ];
+    const cli = renderWithSnapshot(sourceData("cli"), 20, undefined, agMeta);
+    expect(cli).toContain('data-antigravity-source="cli"');
+    expect(cli).toContain('data-tooltip="上次额度查询来自于 CLI（C:\\Apps\\agy.exe）"');
+    expect(cli).toContain("通过官方 CLI 查询");
+    expect(cli).not.toContain("直连本机客户端");
+    const desktop = renderWithSnapshot(sourceData("desktop"), 20, undefined, agMeta, true);
+    expect(desktop).toContain('data-antigravity-source="desktop"');
+    expect(desktop).toContain('data-tooltip="上次额度查询来自于桌面客户端"');
+    expect(desktop).toContain("直连本机客户端");
+    expect(desktop).not.toContain('data-antigravity-source="cli"');
+    expect(renderWithSnapshot([
+      { used: 20, unit: "%", extra: { antigravity_source: "cli" } },
+    ], 20, undefined, agMeta)).toContain('data-tooltip="上次额度查询来自于 CLI"');
+    expect(renderWithSnapshot([
+      { used: 20, unit: "%", extra: { antigravity_source: "cli", antigravity_cli_path: "C:\\Apps\\agy.exe" } },
+      { used: 40, unit: "%", extra: { antigravity_source: "cli", antigravity_cli_path: "D:\\Other\\agy.exe" } },
+    ], 20, undefined, agMeta)).toContain('data-tooltip="上次额度查询来自于 CLI"');
+    expect(renderWithSnapshot(sourceData("unknown"), 20, undefined, agMeta))
+      .not.toContain("data-antigravity-source=");
+    expect(renderWithSnapshot([
+      { used: 20, unit: "%", extra: { antigravity_source: "cli" } },
+      { used: 40, unit: "%", extra: { antigravity_source: "desktop" } },
+    ], 20, undefined, agMeta)).not.toContain("data-antigravity-source=");
+    expect(renderWithSnapshot(sourceData("cli"), 20, undefined, meta))
+      .not.toContain("data-antigravity-source=");
+    mockLang.current = "en";
+    expect(renderWithSnapshot(sourceData("desktop"), 20, undefined, agMeta))
+      .toContain("Last quota fetched from the desktop client");
+  });
+
+  it("多模型池数据渲染卡片内紧凑分段切换 Tab 并展示首池窗口", () => {
+    const agMeta: NativeMeta = {
+      id: "antigravity",
+      name: "Antigravity",
+      supports_plan_variant: false,
+      uses_cli_credentials: true,
+      uses_api_key2: false,
+      console_url: "https://antigravity.google",
+      custom_models: [],
+      pricing_by_currency: {},
+      pricing: null,
+    };
+    const client = new QueryClient();
+    const entry: ProviderEntry = {
+      id: "ag1",
+      name: "Antigravity",
+      kind: { type: "native", provider: "antigravity" },
+      enabled: true,
+    };
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <ProviderCard
+          entry={entry}
+          nativeMeta={agMeta}
+          intervalMinutes={5}
+          thresholdPercent={20}
+          snapshot={{
+            at: Date.UTC(2026, 10, 29, 12, 0, 0),
+            data: [
+              {
+                plan_name: "Antigravity（Gemini · 5h）",
+                used: 15,
+                unit: "%",
+                extra: { pool_id: "gemini", pool_name: "Gemini", window: "5h" },
+              },
+              {
+                plan_name: "Antigravity（Gemini · week）",
+                used: 38,
+                unit: "%",
+                extra: { pool_id: "gemini", pool_name: "Gemini", window: "weekly" },
+              },
+              {
+                plan_name: "Antigravity（Claude / GPT · 5h）",
+                used: 60,
+                unit: "%",
+                extra: { pool_id: "claude", pool_name: "Claude / GPT", window: "5h" },
+              },
+            ],
+          }}
+          onEdit={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    client.clear();
+    expect(html).toContain("qt-provider-pool-tabs");
+    expect(html).toContain(">Gemini<");
+    expect(html).toContain(">Claude / GPT<");
+    expect(html).toContain("剩余 5h");
+    expect(html).toContain("剩余 周限");
+    expect(html).toContain("85%");
+    expect(html).toContain("62%");
+  });
+
+  it("登记过指引的平台报错时渲染配置方法按钮，无指引平台不渲染", () => {
+    mockProviderOutcome.current = {
+      ok: false,
+      data: null,
+      error: { kind: "deterministic", message: "未检测到调试端口 --remote-debugging-port=0" },
+      at: Date.UTC(2026, 10, 29, 12, 0, 0),
+    };
+    const agHtml = render("current", {
+      ...meta,
+      id: "antigravity",
+      name: "Antigravity",
+      uses_cli_credentials: true,
+      pricing: null,
+    });
+    expect(agHtml).toContain(zh["card.setupGuideShort"]);
+    expect(agHtml).toContain(zh["card.viewSetupGuide"]);
+
+    const aliyunHtml = render("current", { ...meta, id: "aliyun_bss", name: "阿里云", pricing: null });
+    expect(aliyunHtml).toContain(zh["card.viewSetupGuide"]);
+
+    const deepseekHtml = render("current", { ...meta, id: "deepseek", pricing: null });
+    expect(deepseekHtml).not.toContain(zh["card.viewSetupGuide"]);
+  });
+
+  it("Round 1 #12：分池卡片内只有单个窗口时仍保留窗口标签，不退化为无窗口标签的「剩余额度」", () => {
+    const agMeta: NativeMeta = {
+      ...meta,
+      id: "antigravity",
+      name: "Antigravity",
+      uses_cli_credentials: true,
+      pricing: null,
+    };
+    const singlePoolHtml = renderWithSnapshot(
+      [
+        {
+          used: 30,
+          remaining: 70,
+          unit: "%",
+          plan_name: "Antigravity（Claude / GPT · week）",
+          extra: {
+            pool_id: "claude",
+            pool_name: "Claude / GPT",
+            window: "weekly",
+          },
+        },
+      ],
+      20,
+      undefined,
+      agMeta,
+    );
+    expect(singlePoolHtml).toContain("剩余 Claude / GPT · 周限");
+    expect(singlePoolHtml).not.toContain("剩余额度");
+
+    const multiPoolSingleWinHtml = renderWithSnapshot(
+      [
+        {
+          used: 30,
+          remaining: 70,
+          unit: "%",
+          plan_name: "Antigravity（Claude / GPT · week）",
+          extra: {
+            pool_id: "claude",
+            pool_name: "Claude / GPT",
+            window: "weekly",
+          },
+        },
+        {
+          used: 15,
+          remaining: 85,
+          unit: "%",
+          plan_name: "Antigravity（Gemini · 5h）",
+          extra: {
+            pool_id: "gemini",
+            pool_name: "Gemini",
+            window: "5h",
+          },
+        },
+      ],
+      20,
+      undefined,
+      agMeta,
+    );
+    expect(multiPoolSingleWinHtml).toContain("剩余 周限");
+    expect(multiPoolSingleWinHtml).not.toContain("剩余额度");
+  });
+
+  it("Round 1 #15：超过 5 个模型池时降级为下拉选择器避免横排分段拥挤溢出", () => {
+    const agMeta: NativeMeta = {
+      ...meta,
+      id: "antigravity",
+      name: "Antigravity",
+      uses_cli_credentials: true,
+      pricing: null,
+    };
+    const sixPools = Array.from({ length: 6 }, (_, i) => ({
+      used: 10 + i,
+      remaining: 90 - i,
+      unit: "%",
+      plan_name: `Antigravity（Pool ${i + 1} · 5h）`,
+      extra: {
+        pool_id: `pool-${i + 1}`,
+        pool_name: `Pool ${i + 1}`,
+        window: "5h",
+      },
+    }));
+    const html = renderWithSnapshot(sixPools, 20, undefined, agMeta);
+    expect(html).toContain("qt-provider-pool-select");
+    expect(html).not.toContain("qt-provider-pool-tabs");
+  });
+
+  it("Round 2：Antigravity 隐藏代理开关；移动端隐藏桌面报错指引；畸形前缀维持剩余额度标签", () => {
+    const agMeta: NativeMeta = {
+      id: "antigravity",
+      name: "Antigravity",
+      supports_plan_variant: false,
+      uses_cli_credentials: true,
+      uses_api_key2: false,
+      console_url: "https://antigravity.google",
+      custom_models: [],
+      pricing_by_currency: {},
+      pricing: null,
+    };
+    const agEntry: ProviderEntry = {
+      id: "ag-card-test",
+      name: "AGY",
+      kind: { type: "native", provider: "antigravity" },
+      enabled: true,
+    };
+    const normalEntry: ProviderEntry = {
+      id: "ds-card-test",
+      name: "DeepSeek",
+      kind: { type: "native", provider: "deepseek" },
+      enabled: true,
+    };
+    mockProviderOutcome.current = {
+      ok: false,
+      data: null,
+      error: { kind: "deterministic", message: "未检测到调试端口" },
+      at: Date.UTC(2026, 10, 29, 12, 0, 0),
+    };
+    const client = new QueryClient();
+    try {
+      const agMobileHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ProviderCard
+            entry={agEntry}
+            nativeMeta={agMeta}
+            intervalMinutes={5}
+            thresholdPercent={20}
+            mobile
+            onEdit={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+      expect(agMobileHtml).not.toContain(zh["card.proxyOff"]);
+      expect(agMobileHtml).not.toContain(zh["card.proxyOn"]);
+      expect(agMobileHtml).not.toContain(zh["card.setupGuideShort"]);
+      expect(agMobileHtml).not.toContain(zh["card.viewSetupGuide"]);
+
+      const agDesktopHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ProviderCard
+            entry={agEntry}
+            nativeMeta={agMeta}
+            intervalMinutes={5}
+            thresholdPercent={20}
+            onEdit={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+      expect(agDesktopHtml).not.toContain(zh["card.proxyOff"]);
+      expect(agDesktopHtml).toContain(zh["card.setupGuideShort"]);
+      expect(agDesktopHtml).toContain(zh["card.viewSetupGuide"]);
+
+      const deepseekHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ProviderCard
+            entry={normalEntry}
+            nativeMeta={meta}
+            intervalMinutes={5}
+            thresholdPercent={20}
+            onEdit={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+      expect(deepseekHtml).toContain(zh["card.proxyOff"]);
+    } finally {
+      mockProviderOutcome.current = undefined;
+      client.clear();
+    }
+
+    const bogusHtml = renderWithSnapshot(
+      [
+        {
+          plan_name: "Antigravity（半截",
+          used: 30,
+          unit: "%",
+          extra: { pool_id: "x" },
+        },
+      ],
+      20,
+    );
+    expect(bogusHtml).toContain("剩余额度");
+  });
+
+  it("Round 3 #15：移动端长短池名混合与多窗口在可折行容器内完整渲染", () => {
+    const client = new QueryClient();
+    const agEntry: ProviderEntry = {
+      id: "ag-long-pool",
+      name: "Antigravity",
+      kind: { type: "native", provider: "antigravity" },
+      enabled: true,
+    };
+    const agMeta: NativeMeta = {
+      id: "antigravity",
+      name: "Antigravity",
+      supports_plan_variant: false,
+      uses_cli_credentials: true,
+      uses_api_key2: false,
+      console_url: "https://antigravity.google",
+      custom_models: [],
+      pricing_by_currency: {},
+      pricing: null,
+    };
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <ProviderCard
+          entry={agEntry}
+          nativeMeta={agMeta}
+          intervalMinutes={5}
+          thresholdPercent={20}
+          mobile
+          snapshot={{
+            at: Date.UTC(2026, 10, 29, 12, 0, 0),
+            data: [
+              {
+                plan_name: "Antigravity（Enterprise_Ultra_Long_Workspace_Quota_Pool_Alpha · 5h）",
+                used: 20,
+                unit: "%",
+                extra: {
+                  pool_id: "ent-alpha",
+                  pool_name: "Enterprise_Ultra_Long_Workspace_Quota_Pool_Alpha",
+                  window: "5h",
+                },
+              },
+              {
+                plan_name: "Antigravity（Enterprise_Ultra_Long_Workspace_Quota_Pool_Alpha · week）",
+                used: 35,
+                unit: "%",
+                extra: {
+                  pool_id: "ent-alpha",
+                  pool_name: "Enterprise_Ultra_Long_Workspace_Quota_Pool_Alpha",
+                  window: "weekly",
+                },
+              },
+              {
+                plan_name: "Antigravity（A · 5h）",
+                used: 10,
+                unit: "%",
+                extra: { pool_id: "a", pool_name: "A", window: "5h" },
+              },
+            ],
+          }}
+          onEdit={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    client.clear();
+    expect(html).toContain("qt-provider-balance-col");
+    expect(html).toContain("qt-provider-pool-tabs");
+    expect(html).toContain("qt-provider-balance is-multi");
+    expect(html).toContain("Enterprise_Ultra_Long_Workspace_Quota_Pool_Alpha");
+    expect(html).toContain(">A<");
+  });
+
+  it("Round 4 #15：单池单窗带超长无空格池名在桌面端与移动端均渲染入受约束单窗列内", () => {
+    const agEntry: ProviderEntry = {
+      id: "ag-single-long-pool",
+      name: "Antigravity",
+      kind: { type: "native", provider: "antigravity" },
+      enabled: true,
+    };
+    const agMeta: NativeMeta = {
+      id: "antigravity",
+      name: "Antigravity",
+      supports_plan_variant: false,
+      uses_cli_credentials: true,
+      uses_api_key2: false,
+      console_url: "https://antigravity.google",
+      custom_models: [],
+      pricing_by_currency: {},
+      pricing: null,
+    };
+    const longPoolName = "EnterpriseUltraLongWorkspacePoolWithoutAnySpaces2026";
+    const snap = {
+      at: Date.UTC(2026, 10, 29, 12, 0, 0),
+      data: [
+        {
+          plan_name: `Antigravity（${longPoolName} · 5h）`,
+          used: 20,
+          unit: "%",
+          extra: {
+            pool_id: "ent-single-long",
+            pool_name: longPoolName,
+            window: "5h",
+          },
+        },
+      ],
+    };
+    for (const mobile of [false, true]) {
+      const client = new QueryClient();
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ProviderCard
+            entry={agEntry}
+            nativeMeta={agMeta}
+            intervalMinutes={5}
+            thresholdPercent={20}
+            mobile={mobile}
+            snapshot={snap}
+            onEdit={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+      client.clear();
+      expect(html).not.toContain("qt-provider-pool-tabs");
+      expect(html).toContain("class=\"qt-provider-balance \"");
+      expect(html).not.toContain("qt-provider-balance is-multi");
+      expect(html).toContain(longPoolName);
+    }
   });
 });

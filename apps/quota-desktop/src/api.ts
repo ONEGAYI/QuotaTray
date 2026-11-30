@@ -20,6 +20,12 @@ import type {
   UpdateStateDto,
 } from "./types";
 
+export type BalanceNotice = RecoveryNotice & {
+  kind: "low-balance" | "balance-recovered";
+  /** 本进程的边沿顺序；跨重启恢复消息无序号。 */
+  seq?: number;
+};
+
 export const api = {
   /** 启动状态：pendingPortableInit=true 时前端渲染便携首启确认页。 */
   getBootState: (): Promise<BootStateDto> => invoke("get_boot_state"),
@@ -120,14 +126,6 @@ export const api = {
    *  文件信息卡数据源）。 */
   inspectTransferPackage: (path: string): Promise<TransferContainerInfo> =>
     invoke("inspect_transfer_package", { path }),
-  /** 读取跨重启待展示的恢复消息并清空队列（#132，启动消费一次：
-   * Android 后台 Worker 触发的恢复事件落盘后在此交给会话内存接管）。 */
-  takeRecoveryMessages: (): Promise<RecoveryNotice[]> =>
-    invoke("take_recovery_messages"),
-  /** 恢复消息回执：广播入列后清除盘上同条目待展示消息，防止下次启动
-   * 重复入列亮红点（幂等）。 */
-  ackRecoveryMessage: (providerId: string): Promise<void> =>
-    invoke("ack_recovery_message", { providerId }),
   /** 推送解析后的实际主题（ThemeProvider 调用，托盘圆环图标配色取用）。 */
   setResolvedTheme: (theme: "light" | "dark"): Promise<void> =>
     invoke("set_resolved_theme", { theme }),
@@ -151,8 +149,8 @@ export const api = {
     invoke("request_notification_permission"),
   /** Android：跳系统「应用通知设置」页；false = 系统无该页面（API<26）。 */
   openNotificationSettings: (): Promise<boolean> => invoke("open_notification_settings"),
-  /** 前后台状态同步（Android 通知发射条件；桌面调用无害）。 */
-  setAppForeground: (foreground: boolean): Promise<void> =>
+  /** 同步前后台；回到前台时接管尚待入列的余额消息。 */
+  setAppForeground: (foreground: boolean): Promise<BalanceNotice[]> =>
     invoke("set_app_foreground", { foreground }),
   /** 运行已下载的安装包（应用随后自动退出，NSIS 向导接管）。 */
   installUpdate: (): Promise<void> => invoke("install_update"),

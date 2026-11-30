@@ -259,6 +259,6 @@ mod tests {
                 .unwrap_or_else(|e| panic!("内置品牌 SVG 未通过白名单 {}: {e}", path.display()));
             checked += 1;
         }
-        assert_eq!(checked, 16, "应收敛到全部 16 个品牌 SVG，实际 {checked}");
+        assert_eq!(checked, 17, "应收敛到全部 17 个品牌 SVG，实际 {checked}");
     }
 }

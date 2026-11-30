@@ -5,9 +5,9 @@
 //!    是会话内存（重启即空，重启后首次查询会重复低额度提醒、且丢失
 //!    「先前已进入低额度状态」的恢复判定前提）。本文件把该登记镜像到
 //!    磁盘，进程启动（前台 init / Worker 每轮）灌入内存并集。
-//! 2. **待展示恢复消息**：Android 后台 Worker 触发的恢复事件无前端可
-//!    广播，落盘后由前台下次启动读取入列（读取即清，消息交会话内存
-//!    接管）。
+//! 2. **待展示恢复消息**：Android 后台 Worker 触发的恢复事件落盘，
+//!    由前台启动或恢复可见时读取入列（读取即清）。进程内未送达的
+//!    低额/恢复边沿另由提交守卫依据条目票据移交。
 //!
 //! 非关键数据：缺失/损坏回默认，写失败仅告警不阻断查询主链路。
 //!
@@ -33,12 +33,34 @@ pub struct RecoveryNotice {
     pub at: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum BalanceNoticeKind {
+    LowBalance,
+    BalanceRecovered,
+}
+
+/// 实时推送与回前台移交共用的 IPC 负载；仅公开用于排序的会话序号。
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BalanceNotice {
+    pub(crate) kind: BalanceNoticeKind,
+    pub provider_id: String,
+    pub name: String,
+    pub remaining_percent: f64,
+    pub at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+}
+
 /// 提醒状态文件整体。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AlertState {
     /// 处于低额度状态（已通知、未恢复）的条目 id 集合——
     /// [`crate::state::LOW_BALANCE_NOTIFIED`] 的跨重启镜像。
     pub low_balance: BTreeSet<String>,
+    /// 各低额度条目曾处于低于恢复阈值状态的窗口键（跨重启防局部返回误报恢复）。
+    #[serde(default)]
+    pub low_windows: BTreeMap<String, BTreeSet<String>>,
     /// 待展示恢复消息（按条目 id 去重，同条目新消息覆盖旧消息）。
     pub pending_recovery: BTreeMap<String, RecoveryNotice>,
 }
@@ -70,36 +92,126 @@ impl AlertState {
     }
 }
 
-/// 边沿变化落盘的告警包装（#132，前台命令路径与 Android Worker 共用
-/// 的单一实现，取代两处同签名重复）：失败仅日志（回退会话语义），
-/// 不阻断查询主链路——与快照/历史写入同口径。`log_source` 为日志
-/// 来源前缀（前台空串、Worker「后台刷新：」），用于区分调用方。
-pub fn commit_alert_edge_quietly(
-    path: &Path,
-    log_source: &str,
-    low_added: &[&str],
-    low_removed: &[&str],
-    recovery: Option<RecoveryNotice>,
-) {
-    if let Err(e) = commit_low_edge(path, low_added, low_removed, recovery) {
-        log::warn!("{log_source}提醒状态落盘失败（本次运行不跨重启保留）：{e}");
+static ALERT_STATE_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+/// 进程内 `alert_state.json` 读写与边沿判定的统一事务令牌，
+/// 确保并发刷新、`take_pending_recovery` 与回执删除串行执行、不丢受监控窗口（#9）。
+pub struct AlertTx(());
+
+pub fn transact<R>(f: impl FnOnce(&AlertTx) -> R) -> R {
+    let _guard = ALERT_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f(&AlertTx(()))
+}
+
+impl AlertTx {
+    pub fn commit_alert_edge_with_windows_quietly(
+        &self,
+        path: &Path,
+        log_source: &str,
+        low_added: &[&str],
+        low_removed: &[&str],
+        tracked_windows: Option<(&str, &BTreeSet<String>)>,
+        recovery: Option<RecoveryNotice>,
+    ) {
+        if let Err(e) = commit_low_edge_with_windows_unlocked(
+            path,
+            low_added,
+            low_removed,
+            tracked_windows,
+            recovery,
+        ) {
+            log::warn!("{log_source}提醒状态落盘失败（本次运行不跨重启保留）：{e}");
+        }
+    }
+
+    pub fn clear_provider_entries_quietly(&self, path: &Path, log_source: &str, ids: &[&str]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut state = AlertState::load(path);
+        let mut changed = false;
+        for id in ids {
+            changed |= state.low_balance.remove(*id);
+            changed |= state.low_windows.remove(*id).is_some();
+            changed |= state.pending_recovery.remove(*id).is_some();
+        }
+        if changed && let Err(e) = state.save(path) {
+            log::warn!("{log_source}清理条目提醒状态失败：{e}");
+        }
+    }
+
+    pub fn clear_all_entries_quietly(&self, path: &Path, log_source: &str) {
+        let mut state = AlertState::load(path);
+        if state.low_balance.is_empty()
+            && state.low_windows.is_empty()
+            && state.pending_recovery.is_empty()
+        {
+            return;
+        }
+        state.low_balance.clear();
+        state.low_windows.clear();
+        state.pending_recovery.clear();
+        if let Err(e) = state.save(path) {
+            log::warn!("{log_source}清空提醒状态失败：{e}");
+        }
     }
 }
 
 /// 把本进程本轮的边沿变化合并进盘上状态（读-改-写）：低额度登记增删、
 /// 恢复事件消息。失败由调用方告警（回退会话语义，不阻断查询主链路）。
+#[cfg(test)]
 pub fn commit_low_edge(
     path: &Path,
     low_added: &[&str],
     low_removed: &[&str],
     recovery: Option<RecoveryNotice>,
 ) -> Result<(), std::io::Error> {
+    commit_low_edge_with_windows(path, low_added, low_removed, None, recovery)
+}
+
+#[cfg(test)]
+pub fn commit_low_edge_with_windows(
+    path: &Path,
+    low_added: &[&str],
+    low_removed: &[&str],
+    tracked_windows: Option<(&str, &BTreeSet<String>)>,
+    recovery: Option<RecoveryNotice>,
+) -> Result<(), std::io::Error> {
+    transact(|_| {
+        commit_low_edge_with_windows_unlocked(
+            path,
+            low_added,
+            low_removed,
+            tracked_windows,
+            recovery,
+        )
+    })
+}
+
+fn commit_low_edge_with_windows_unlocked(
+    path: &Path,
+    low_added: &[&str],
+    low_removed: &[&str],
+    tracked_windows: Option<(&str, &BTreeSet<String>)>,
+    recovery: Option<RecoveryNotice>,
+) -> Result<(), std::io::Error> {
     let mut state = AlertState::load(path);
     for id in low_added {
         state.low_balance.insert((*id).to_string());
+        // 新低额边沿已取代上次恢复，回前台不能让旧恢复覆盖新低额。
+        state.pending_recovery.remove(*id);
     }
     for id in low_removed {
         state.low_balance.remove(*id);
+        state.low_windows.remove(*id);
+    }
+    if let Some((id, wins)) = tracked_windows {
+        if wins.is_empty() {
+            state.low_windows.remove(id);
+        } else {
+            state.low_windows.insert(id.to_string(), wins.clone());
+        }
     }
     if let Some(notice) = recovery {
         state
@@ -113,39 +225,36 @@ pub fn commit_low_edge(
 /// 遗留会导致下次启动重复红点）。读改写失败时返回盘上现值并告警
 /// （宁可下次重复入列也不丢失消息）。
 pub fn take_pending_recovery(path: &Path) -> Vec<RecoveryNotice> {
-    let mut state = AlertState::load(path);
-    let taken = state.pending_recovery.values().cloned().collect::<Vec<_>>();
-    if taken.is_empty() {
-        return taken;
-    }
-    state.pending_recovery.clear();
-    if let Err(e) = state.save(path) {
-        log::warn!("待展示恢复消息清除失败（下次启动可能重复入列）：{e}");
-    }
-    taken
-}
-
-/// 清除单条待展示恢复消息（前台收到 balance-recovered 广播入列后回执：
-/// Worker 抢先落盘的消息已由本会话展示，不该再等下次启动）。
-pub fn ack_pending_recovery(path: &Path, provider_id: &str) {
-    let mut state = AlertState::load(path);
-    if state.pending_recovery.remove(provider_id).is_some()
-        && let Err(e) = state.save(path)
-    {
-        log::warn!("恢复消息回执清除失败（{provider_id}）：{e}");
-    }
+    transact(|_| {
+        let mut state = AlertState::load(path);
+        let taken = state.pending_recovery.values().cloned().collect::<Vec<_>>();
+        if taken.is_empty() {
+            return taken;
+        }
+        state.pending_recovery.clear();
+        if let Err(e) = state.save(path) {
+            log::warn!("待展示恢复消息清除失败（下次启动可能重复入列）：{e}");
+        }
+        taken
+    })
 }
 
 /// 盘上低额度登记灌入会话内存（并集）：前台进程启动（AppState::init）
 /// 与 Worker 每轮刷新前调用——重启/冷启动后「先前已进入低额度状态」
 /// 的恢复判定前提与低额度防重都从盘恢复，双路共享同一防重。
 pub fn hydrate_low_balance_notified(path: &Path) {
-    let disk = AlertState::load(path);
-    if disk.low_balance.is_empty() {
-        return;
-    }
-    let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
-    notified.extend(disk.low_balance);
+    transact(|_| {
+        let disk = AlertState::load(path);
+        if disk.low_balance.is_empty() && disk.low_windows.is_empty() {
+            return;
+        }
+        let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
+        notified.extend(disk.low_balance);
+        let mut windows = crate::state::LOW_BALANCE_WINDOWS.lock().unwrap();
+        for (id, wins) in disk.low_windows {
+            windows.entry(id).or_default().extend(wins);
+        }
+    });
 }
 
 #[cfg(test)]
@@ -280,6 +389,14 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let state = AlertState {
             low_balance: ["P1".to_string(), "P2".to_string()].into_iter().collect(),
+            low_windows: [(
+                "P1".to_string(),
+                ["Antigravity::claude::5h".to_string()]
+                    .into_iter()
+                    .collect(),
+            )]
+            .into_iter()
+            .collect(),
             pending_recovery: [("P1".to_string(), notice("P1", 95.5))]
                 .into_iter()
                 .collect(),
@@ -295,29 +412,26 @@ mod tests {
     fn hydrate_unions_disk_into_session_set() {
         let path = temp_path("hydrate");
         let _ = std::fs::remove_file(&path);
-        commit_low_edge(&path, &["DISK1", "DISK2"], &[], None).unwrap();
+        let d1 = "hydrate-test-disk1";
+        let d2 = "hydrate-test-disk2";
+        let mem = "hydrate-test-mem";
+        commit_low_edge(&path, &[d1, d2], &[], None).unwrap();
 
         {
             let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
-            notified.clear();
-            notified.insert("MEM".to_string());
+            notified.insert(mem.to_string());
         }
         hydrate_low_balance_notified(&path);
-        let notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
-        let expected = ["DISK1", "DISK2", "MEM"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            notified
-                .iter()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>(),
-            expected,
-            "盘上条目并集进内存，本进程已有登记保留"
-        );
-        drop(notified);
-        crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap().clear();
+        {
+            let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
+            assert!(
+                notified.contains(d1) && notified.contains(d2) && notified.contains(mem),
+                "盘上条目并集进内存，本进程已有登记保留"
+            );
+            notified.remove(d1);
+            notified.remove(d2);
+            notified.remove(mem);
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

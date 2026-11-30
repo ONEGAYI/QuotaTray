@@ -189,12 +189,19 @@ fn wizard(ctx: &Ctx, existing_ids: &[String]) -> Result<ProviderEntry, String> {
         )
     };
 
-    // CLI 凭据型平台（订阅四家）：凭据在查询时从本机官方 CLI 的登录
-    // 文件只读获取，跳过 key 输入并打印提示行
-    let cli_cred = matches!(&kind, ProviderKind::Native { provider }
-        if quota_core::provider::uses_cli_credentials(provider));
+    // CLI 凭据型 / 本机客户端型：无需输入 API key，分别打印对应提示行
+    let native_id = match &kind {
+        ProviderKind::Native { provider } => Some(provider.as_str()),
+        _ => None,
+    };
+    let cli_cred = native_id.is_some_and(quota_core::provider::uses_cli_credentials);
     let key = if cli_cred {
-        println!("{}", t(lang, T::CliCredentialNote));
+        let note = if native_id == Some("antigravity") {
+            T::ClientCredentialNote
+        } else {
+            T::CliCredentialNote
+        };
+        println!("{}", t(lang, note));
         String::new()
     } else {
         // key 可跳过（回车空值，稍后 set-key 补配）；读取失败与主动跳过区分开
@@ -202,14 +209,20 @@ fn wizard(ctx: &Ctx, existing_ids: &[String]) -> Result<ProviderEntry, String> {
             .map_err(|e| format!("{}{e}", t(lang, T::KeyReadFail)))?
             .to_string()
     };
-    // 代理是条目级开关：目标站点被墙（如 chatgpt.com）时开启，
-    // 端口在设置的网络代理中统一配置
-    let use_proxy = Confirm::with_theme(&theme)
-        .with_prompt(t(lang, T::UseProxyPrompt))
-        .default(false)
-        .interact()
-        .map_err(|e| format!("{}{e}", t(lang, T::SelectReadFail)))?;
-    assemble_entry(
+    // 本机客户端型走本机直连，无需询问外网代理开关（引擎侧亦恒走直连）；
+    // 其余平台保留条目级代理开关（如 chatgpt.com 等站点被墙时使用）
+    let use_proxy = if native_id.is_some_and(quota_core::provider::is_local_client_provider) {
+        false
+    } else {
+        Confirm::with_theme(&theme)
+            .with_prompt(t(lang, T::UseProxyPrompt))
+            .default(false)
+            .interact()
+            .map_err(|e| format!("{}{e}", t(lang, T::SelectReadFail)))?
+    };
+    let prefer_antigravity_cli =
+        native_id == Some("antigravity") && prompt_prefer_antigravity_cli(lang, false)?;
+    let mut entry = assemble_entry(
         ctx,
         name.trim().to_string(),
         kind,
@@ -218,7 +231,17 @@ fn wizard(ctx: &Ctx, existing_ids: &[String]) -> Result<ProviderEntry, String> {
         existing_ids,
         variant,
         use_proxy,
-    )
+    )?;
+    entry.prefer_antigravity_cli = prefer_antigravity_cli;
+    Ok(entry)
+}
+
+pub(super) fn prompt_prefer_antigravity_cli(lang: Lang, current: bool) -> Result<bool, String> {
+    Confirm::with_theme(&ColorfulTheme::default())
+        .with_prompt(t(lang, T::PreferAntigravityCliPrompt))
+        .default(current)
+        .interact()
+        .map_err(|e| format!("{}{e}", t(lang, T::SelectReadFail)))
 }
 
 /// 组装向导条目。
@@ -239,6 +262,11 @@ pub fn assemble_entry(
     use_proxy: bool,
 ) -> Result<ProviderEntry, String> {
     let lang = ctx.lang;
+    let is_local_client = matches!(
+        &kind,
+        ProviderKind::Native { provider }
+            if quota_core::provider::is_local_client_provider(provider)
+    );
     let mut entry = ProviderEntry {
         id: idgen::unique_id(existing_ids).map_err(|e| format!("{}{e}", t(lang, T::IdGenFail)))?,
         name,
@@ -250,7 +278,8 @@ pub fn assemble_entry(
         pricing: None,
         plan_variant,
         primary_metric: Default::default(),
-        use_proxy,
+        prefer_antigravity_cli: false,
+        use_proxy: if is_local_client { false } else { use_proxy },
         console_url: None,
         // 头像覆盖（None = 跟随平台品牌图）
         avatar: None,
@@ -494,6 +523,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -528,6 +558,7 @@ mod tests {
                 pricing: None,
                 plan_variant: PlanVariant::Auto,
                 primary_metric: Default::default(),
+                prefer_antigravity_cli: false,
                 use_proxy: false,
                 console_url: None,
                 // 头像覆盖（None = 跟随平台品牌图）
@@ -538,5 +569,30 @@ mod tests {
                 texts::id_exists(lang, "dup")
             );
         }
+    }
+
+    #[test]
+    fn local_client_provider_forces_use_proxy_false() {
+        let dir = std::env::temp_dir().join(format!("quota-cli-add-local-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = Ctx::with_store(
+            dir.join("config.json"),
+            std::sync::Arc::new(quota_core::InMemoryStore::new()),
+        );
+        let entry = assemble_entry(
+            &ctx,
+            "AGY".into(),
+            ProviderKind::Native {
+                provider: "antigravity".into(),
+            },
+            None,
+            None,
+            &[],
+            PlanVariant::Auto,
+            true,
+        )
+        .unwrap();
+        assert!(!entry.use_proxy, "本机直连平台不得开启外网代理");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

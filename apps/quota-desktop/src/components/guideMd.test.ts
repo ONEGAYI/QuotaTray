@@ -125,4 +125,25 @@ describe("parseGuideMd", () => {
       }
     }
   });
+
+  it("契约：双语 Antigravity 指引的 Windows 步骤保持连续 5 项有序列表并含安全关闭说明", () => {
+    const docs = {
+      zh: GUIDE_DOCS.zh["antigravity-setup-guide.md"],
+      en: GUIDE_DOCS.en["antigravity-setup-guide.md"],
+    } as const;
+    for (const [lang, doc] of Object.entries(docs)) {
+      expect(doc, `语言 ${lang} 缺少 Antigravity 指引`).toBeTruthy();
+      const blocks = parseGuideMd(doc);
+      expect(blocks[0]).toMatchObject({ kind: "heading", level: 1 });
+      const orderedLists = blocks.filter(
+        (b): b is Extract<(typeof blocks)[number], { kind: "list" }> =>
+          b.kind === "list" && b.ordered,
+      );
+      expect(
+        orderedLists.some((list) => list.items.length >= 5),
+        `${lang} Windows 有序列表被代码块打断，未形成连续 5 步`,
+      ).toBe(true);
+      expect(doc).toContain("--remote-debugging-port=0");
+    }
+  });
 });

@@ -57,6 +57,7 @@ fn usage_row(detail: &Value, label: &str) -> Option<UsageData> {
         invalid_message: None,
         // 响应还含账户钱包信息，不整包透传，避免调试烟测误输出。
         extra: None,
+        ..Default::default()
     })
 }
 

@@ -30,8 +30,8 @@ pub struct Texts {
     pub no_data: &'static str,
     /// 托盘：配置读取失败提示
     pub config_error: &'static str,
-    /// is_valid=false 且平台未给原因时的兜底
-    pub no_invalid_reason: &'static str,
+    /// 托盘：确定性查询失败，只显示状态
+    pub query_failed: &'static str,
     /// 托盘子菜单标题：图标显示
     pub icon_source: &'static str,
     /// 图标显示子菜单的「自动」项
@@ -40,8 +40,8 @@ pub struct Texts {
     pub network_fluctuation: &'static str,
     /// keep-last-good 行尾附加（⟳ 前缀由调用方加）
     pub unreachable: &'static str,
-    /// 已失效行前缀（⚠ 前缀由调用方加），后接冒号与原因
-    pub invalid_prefix: &'static str,
+    /// 托盘：凭据或套餐失效，只显示状态
+    pub invalid: &'static str,
     /// 数据既无百分比也无余额时的兜底行
     pub fetched: &'static str,
 }
@@ -53,12 +53,12 @@ const ZH: Texts = Texts {
     quit: "退出",
     no_data: "尚无数据",
     config_error: "配置读取失败，请检查 config.json",
-    no_invalid_reason: "未说明原因",
+    query_failed: "查询失败",
     icon_source: "图标显示",
     icon_source_auto: "自动（第一个启用条目）",
     network_fluctuation: "网络波动",
     unreachable: "暂不可达",
-    invalid_prefix: "已失效：",
+    invalid: "已失效",
     fetched: "已获取",
 };
 
@@ -70,12 +70,12 @@ const EN: Texts = Texts {
     quit: "Quit",
     no_data: "No data yet",
     config_error: "Failed to read config.json",
-    no_invalid_reason: "No reason given",
+    query_failed: "Query failed",
     icon_source: "Icon shows",
     icon_source_auto: "Auto (first enabled entry)",
     network_fluctuation: "Network issue",
     unreachable: "Unreachable",
-    invalid_prefix: "Invalid: ",
+    invalid: "Invalid",
     fetched: "Fetched",
 };
 
@@ -219,6 +219,30 @@ impl Lang {
             Self::Zh => "该平台依赖桌面官方 CLI 的本机登录文件，Android 端无法读取".into(),
             Self::En => {
                 "This provider depends on a desktop CLI login file that Android cannot read".into()
+            }
+        }
+    }
+
+    /// 移动端受限凭据/本地客户端说明（Antigravity 与 CLI 登录文件分流）。
+    pub fn err_mobile_provider_credentials(&self, provider_id: &str) -> String {
+        if provider_id == "antigravity" {
+            return match self {
+                Self::Zh => "Antigravity 依赖本机运行中的桌面客户端，Android 端无法连接".into(),
+                Self::En => {
+                    "Antigravity depends on a locally running desktop client and is unavailable on Android"
+                        .into()
+                }
+            };
+        }
+        self.err_mobile_cli_credentials()
+    }
+
+    pub fn err_cli_provider_key_forbidden(&self) -> String {
+        match self {
+            Self::Zh => "该平台使用本机 CLI 或桌面客户端鉴权，不支持保存 API key".into(),
+            Self::En => {
+                "This provider uses local CLI or desktop client auth and cannot store an API key"
+                    .into()
             }
         }
     }
@@ -814,11 +838,7 @@ mod tests {
             ("quit", zh.quit, en.quit),
             ("no_data", zh.no_data, en.no_data),
             ("config_error", zh.config_error, en.config_error),
-            (
-                "no_invalid_reason",
-                zh.no_invalid_reason,
-                en.no_invalid_reason,
-            ),
+            ("query_failed", zh.query_failed, en.query_failed),
             ("icon_source", zh.icon_source, en.icon_source),
             ("icon_source_auto", zh.icon_source_auto, en.icon_source_auto),
             (
@@ -827,7 +847,7 @@ mod tests {
                 en.network_fluctuation,
             ),
             ("unreachable", zh.unreachable, en.unreachable),
-            ("invalid_prefix", zh.invalid_prefix, en.invalid_prefix),
+            ("invalid", zh.invalid, en.invalid),
             ("fetched", zh.fetched, en.fetched),
         ];
         for (name, z, e) in fields {

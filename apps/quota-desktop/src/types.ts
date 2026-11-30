@@ -13,18 +13,19 @@ export interface UsageData {
   is_valid?: boolean;
   invalid_message?: string;
   extra?: unknown;
+  /** 核心标记的临时匿名身份，不用作历史窗口标签或告警。 */
+  ephemeral_identity?: boolean;
 }
 
-/** 待展示的额度恢复消息（#132；后端 alert_state.json 落盘、前端启动
- * take_recovery_messages 读取即清）。字段名沿用后端 RecoveryNotice 的
- * snake_case。 */
+/** 余额消息的共用字段。恢复消息可跨重启保存在 alert_state.json，
+ * 由 set_app_foreground 在回到前台时一次性移交。 */
 export interface RecoveryNotice {
   provider_id: string;
   /** 条目显示名（触发时刻快照）。 */
   name: string;
   /** 最低剩余百分比（0-100，参与判定的 % 窗口中最保守值）。 */
   remaining_percent: number;
-  /** 恢复事件时刻（epoch 毫秒）。 */
+  /** 告警边沿发生时刻（epoch 毫秒）。 */
   at: number;
 }
 
@@ -169,6 +170,8 @@ export interface ProviderEntry {
   plan_variant?: PlanVariant;
   /** 主度量展示偏好（缺省 = auto 按可用数据推断；优先展示剩余百分比还是剩余金额） */
   primary_metric?: PrimaryMetric;
+  /** Antigravity 条目显式启用后优先调用官方 CLI，失败时回退到桌面查询。 */
+  prefer_antigravity_cli?: boolean;
   /** 查询走代理（条目级开关，缺省 false；端口取设置的网络代理端口） */
   use_proxy?: boolean;
   /** 控制台直达 URL 覆盖（明文，非敏感；缺省 = native 条目回退预置默认） */

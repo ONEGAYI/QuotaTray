@@ -600,6 +600,7 @@ fn extract_usage(extract: &ExtractSpec, ctx: &Value) -> Result<UsageData, QueryE
         is_valid: boolean(&extract.is_valid)?,
         invalid_message: text(&extract.invalid_message)?,
         extra: None,
+        ..Default::default()
     })
 }
 

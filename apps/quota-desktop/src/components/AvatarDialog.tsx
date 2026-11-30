@@ -15,7 +15,6 @@ import { RotateCcw, Upload } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { useLang } from "../i18n";
-import { invalidateProviderCaches } from "../queries";
 import {
   avatarBrandKey,
   avatarValueKind,
@@ -117,9 +116,8 @@ export function AvatarDialog({
     try {
       // draft 为 null 表示未改动：仍按当前值提交（幂等，后端对相同值直接返回）
       await api.setProviderAvatar(entryId, effective);
-      // 后端已广播 providers-changed，卡片经既有监听重取列表；
-      // 这里补一次本窗口的立即失效，避免等待事件往返造成视觉延迟
-      invalidateProviderCaches(qc, entryId);
+      // 头像事件同步其他窗口；本窗口立即更新列表，不重查额度。
+      void qc.invalidateQueries({ queryKey: ["providers"] });
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));

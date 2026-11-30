@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpRight,
+  BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -9,14 +10,16 @@ import {
   Ellipsis,
   Globe,
   KeyRound,
+  Monitor,
   Pause,
   Pencil,
   Play,
   RefreshCw,
+  TerminalSquare,
   Trash2,
   WifiOff,
 } from "lucide-react";
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import {
   exactTime,
@@ -30,7 +33,20 @@ import { useLang } from "../i18n";
 import { usePeakFlipTick, useProviderQuery } from "../queries";
 import type { DragHandleProps } from "../useCardDragSort";
 import type { NativeMeta, ProviderEntry, SnapshotEntry } from "../types";
-import { canCopyError, deriveProviderCardState, errorCopyText, primaryValue, resolveConsoleUrl } from "./providerCardView";
+import {
+  canCopyError,
+  antigravityCliPath,
+  antigravityQuerySource,
+  deriveProviderCardState,
+  errorCopyText,
+  groupUsageByPool,
+  hasPooledWindowMeta,
+  primaryValue,
+  resolveConsoleUrl,
+  type UsagePoolItem,
+} from "./providerCardView";
+import { resolveGuideDoc } from "./guideDocs";
+import { GuideViewer } from "./GuideViewer";
 import { ProviderAvatar } from "./ProviderAvatar";
 import {
   pricingModelChoices,
@@ -39,7 +55,16 @@ import {
 } from "./providerPricing";
 import { formatPrice } from "./pricingDraft";
 import { PricingProvenance } from "./PricingProvenance";
-import { Badge, Button, ConfirmDialog, DropdownMenu, IconButton, MenuItem, Tooltip } from "./ui";
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  DropdownMenu,
+  IconButton,
+  MenuItem,
+  SegmentedControl,
+  Tooltip,
+} from "./ui";
 
 interface Props {
   entry: ProviderEntry;
@@ -114,6 +139,8 @@ export const ProviderCard = memo(function ProviderCard({
   const [expanded, setExpanded] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [selectedPoolId, setSelectedPoolId] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
   useEffect(() => {
     if (!feedback) return;
@@ -127,12 +154,42 @@ export const ProviderCard = memo(function ProviderCard({
     isFetching: query.isFetching,
   });
   const configured = Boolean(entry.api_key_enc);
-  // CLI 凭据型（订阅四家）：凭据来自本机官方 CLI，不存在「配置 key」概念
+  const isAntigravity =
+    entry.kind.type === "native" && entry.kind.provider === "antigravity";
+  const antigravitySource = isAntigravity ? antigravityQuerySource(view.data) : null;
+  const cliPath = antigravitySource === "cli" ? antigravityCliPath(view.data) : null;
+  const isLastSource = view.kind === "snapshot" || view.kind === "stale" || view.kind === "disabled";
+  const sourceTooltip = antigravitySource === "cli"
+    ? cliPath
+      ? t(isLastSource ? "card.sourceCliPathLast" : "card.sourceCliPath", { path: cliPath })
+      : t(isLastSource ? "card.sourceCliLast" : "card.sourceCli")
+    : antigravitySource === "desktop"
+      ? t(isLastSource ? "card.sourceDesktopLast" : "card.sourceDesktop")
+      : "";
+  // CLI 凭据型 / 本机客户端型（订阅类）：凭据来自本机 CLI 或客户端，不存在「配置 key」概念
   const cliCredential =
     entry.kind.type === "native" && nativeMeta?.uses_cli_credentials === true;
-  const mainData = view.data[0];
-  const multiWindow = view.data.length > 1;
-  const primary = primaryValue(mainData, lang, undefined, entry.primary_metric);
+  const guideDoc =
+    entry.kind.type === "native" ? resolveGuideDoc(entry.kind.provider, lang) : null;
+  const poolGroups = useMemo(
+    () => groupUsageByPool(view.data, lang, isAntigravity),
+    [view.data, lang, isAntigravity],
+  );
+  const hasPoolTabs = poolGroups.length > 1;
+  const activePool =
+    poolGroups.find((group) => group.poolId === selectedPoolId) ?? poolGroups[0];
+  const activeItems = activePool?.items ?? [];
+  const mainData = activeItems[0]?.data ?? view.data[0];
+  const multiWindow = activeItems.length > 1;
+  // 即使选中的池或单池返回只剩 1 个窗口，仍保留其周期（或池·周期）标签，不退化成笼统「剩余额度」
+  const hasPoolMeta = isAntigravity && Boolean(mainData && hasPooledWindowMeta(mainData));
+  const singleWindowLabel = hasPoolTabs
+    ? (activeItems[0]?.windowLabel ??
+      (mainData ? windowShortLabel(mainData.plan_name, 0, lang) : undefined))
+    : hasPoolMeta && mainData
+      ? windowShortLabel(mainData.plan_name, 0, lang)
+      : undefined;
+  const primary = primaryValue(mainData, lang, singleWindowLabel, entry.primary_metric);
   const mainReset = resetCountdown(mainData?.reset_at);
   const pricingView = resolveProviderPricingView(entry, nativeMeta, peakTick, mainData?.unit);
   const modelChoices = pricingModelChoices(
@@ -169,8 +226,36 @@ export const ProviderCard = memo(function ProviderCard({
   const thresholdStates = view.data.map(
     (data) => (remainingPercent(data) ?? Infinity) <= thresholdPercent,
   );
-  const overThreshold = thresholdStates[0] ?? false;
+  const overThreshold = thresholdStates[activeItems[0]?.index ?? 0] ?? false;
   const anyOverThreshold = thresholdStates.some(Boolean);
+
+  const renderBalanceItems = (items: UsagePoolItem[]) =>
+    items.map(({ data: item, index, windowLabel }) => {
+      const itemValue = primaryValue(
+        item,
+        lang,
+        windowLabel ?? windowShortLabel(item.plan_name, index, lang),
+        entry.primary_metric,
+      );
+      const itemReset = resetCountdown(item.reset_at);
+      return (
+        <div className="qt-balance-item" key={item.plan_name ?? index}>
+          <span>{itemValue.label}</span>
+          <strong className={thresholdStates[index] ? "is-alert" : ""}>
+            {itemReset && (
+              <small
+                className="qt-balance-reset"
+                data-tooltip={t("card.resetIn", { time: itemReset })}
+              >
+                {itemReset}
+              </small>
+            )}
+            {itemValue.unit && <small>{itemValue.unit}</small>}
+            {itemValue.value}
+          </strong>
+        </div>
+      );
+    });
 
   const invalidate = () => {
     setFeedback(null);
@@ -191,7 +276,6 @@ export const ProviderCard = memo(function ProviderCard({
     mutationFn: () => api.upsertProvider({ ...entry, use_proxy: !entry.use_proxy }, null),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
-      void qc.invalidateQueries({ queryKey: ["provider", entry.id] });
       setFeedback(entry.use_proxy ? t("card.proxyOffFeedback") : t("card.proxyOnFeedback"));
     },
     onError: (error) => setFeedback(String(error)),
@@ -207,7 +291,6 @@ export const ProviderCard = memo(function ProviderCard({
     },
     onSuccess: (_, choiceValue) => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
-      void qc.invalidateQueries({ queryKey: ["provider", entry.id] });
       const choice = modelChoices.find((item) => item.value === choiceValue);
       setFeedback(t("card.modelChanged", { model: choice?.label ?? choiceValue }));
     },
@@ -218,7 +301,6 @@ export const ProviderCard = memo(function ProviderCard({
     mutationFn: () => api.removeProvider(entry.id),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
-      void qc.invalidateQueries({ queryKey: ["provider", entry.id] });
       setConfirmOpen(false);
     },
   });
@@ -303,6 +385,20 @@ export const ProviderCard = memo(function ProviderCard({
             <div className="qt-provider-name-row">
               <h2>{entry.name}</h2>
               {statusBadge}
+              {antigravitySource && (
+                <span
+                  className="qt-provider-source is-multiline"
+                  data-antigravity-source={antigravitySource}
+                  data-tooltip={sourceTooltip}
+                  aria-label={sourceTooltip}
+                  tabIndex={0}
+                >
+                  {antigravitySource === "cli"
+                    ? <TerminalSquare size={14} aria-hidden="true" />
+                    : <Monitor size={14} aria-hidden="true" />}
+                  {t(antigravitySource === "cli" ? "card.sourceCliShort" : "card.sourceDesktopShort")}
+                </span>
+              )}
               {/* 桌面：名称行内迷你图标钮；Android 改走 route 行 trailing
                   文字按钮（所有者定案，语义优先于纯图标），见下 */}
               {consoleUrl && !mobile && (
@@ -361,49 +457,73 @@ export const ProviderCard = memo(function ProviderCard({
           </div>
         </div>
 
-        <div className={`qt-provider-balance ${multiWindow ? "is-multi" : ""}`}>
-          {multiWindow ? (
-            view.data.map((item, index) => {
-              const itemValue = primaryValue(
-                item,
-                lang,
-                windowShortLabel(item.plan_name, index, lang),
-                entry.primary_metric,
-              );
-              const itemReset = resetCountdown(item.reset_at);
-              return (
-                <div className="qt-balance-item" key={item.plan_name ?? index}>
-                  <span>{itemValue.label}</span>
-                  <strong className={thresholdStates[index] ? "is-alert" : ""}>
-                    {itemReset && (
-                      <small
-                        className="qt-balance-reset"
-                        data-tooltip={t("card.resetIn", { time: itemReset })}
-                      >
-                        {itemReset}
+        {hasPoolTabs ? (
+          <div className="qt-provider-balance-col">
+            {poolGroups.length <= 5 ? (
+              <SegmentedControl
+                className="qt-provider-pool-tabs"
+                compact
+                ariaLabel={t("card.poolTabs")}
+                value={activePool.poolId}
+                options={poolGroups.map((group) => ({
+                  value: group.poolId,
+                  label: group.poolName,
+                }))}
+                onChange={setSelectedPoolId}
+              />
+            ) : (
+              <select
+                className="qt-select qt-provider-pool-select"
+                aria-label={t("card.poolTabs")}
+                value={activePool.poolId}
+                onChange={(event) => setSelectedPoolId(event.target.value)}
+              >
+                {poolGroups.map((group) => (
+                  <option key={group.poolId} value={group.poolId}>
+                    {group.poolName}
+                  </option>
+                ))}
+              </select>
+            )}
+            <div className={`qt-provider-balance ${multiWindow ? "is-multi" : ""}`}>
+              {multiWindow ? (
+                renderBalanceItems(activeItems)
+              ) : (
+                <>
+                  <span>{primary.label}</span>
+                  <strong className={overThreshold ? "is-alert" : ""}>
+                    {mainReset && (
+                      <small className="qt-balance-reset" data-tooltip={t("card.resetIn", { time: mainReset })}>
+                        {mainReset}
                       </small>
                     )}
-                    {itemValue.unit && <small>{itemValue.unit}</small>}
-                    {itemValue.value}
+                    {primary.unit && <small>{primary.unit}</small>}
+                    {primary.value}
                   </strong>
-                </div>
-              );
-            })
-          ) : (
-            <>
-              <span>{primary.label}</span>
-              <strong className={overThreshold ? "is-alert" : ""}>
-                {mainReset && (
-                  <small className="qt-balance-reset" data-tooltip={t("card.resetIn", { time: mainReset })}>
-                    {mainReset}
-                  </small>
-                )}
-                {primary.unit && <small>{primary.unit}</small>}
-                {primary.value}
-              </strong>
-            </>
-          )}
-        </div>
+                </>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className={`qt-provider-balance ${multiWindow ? "is-multi" : ""}`}>
+            {multiWindow ? (
+              renderBalanceItems(activeItems)
+            ) : (
+              <>
+                <span>{primary.label}</span>
+                <strong className={overThreshold ? "is-alert" : ""}>
+                  {mainReset && (
+                    <small className="qt-balance-reset" data-tooltip={t("card.resetIn", { time: mainReset })}>
+                      {mainReset}
+                    </small>
+                  )}
+                  {primary.unit && <small>{primary.unit}</small>}
+                  {primary.value}
+                </strong>
+              </>
+            )}
+          </div>
+        )}
 
         <div className="qt-provider-meta">
           <Tooltip text={view.at ? exactTime(view.at, lang) : timestampLabel}>
@@ -418,6 +538,16 @@ export const ProviderCard = memo(function ProviderCard({
               {timestampLabel}
             </span>
           </Tooltip>
+          {displayedError && guideDoc && !(mobile && isAntigravity) && (
+            <button
+              type="button"
+              className="qt-guide-link qt-card-guide-btn"
+              onClick={() => setGuideOpen(true)}
+            >
+              <BookOpen size={13} aria-hidden="true" />
+              {t("card.setupGuideShort")}
+            </button>
+          )}
           <button
             type="button"
             className="qt-details-toggle"
@@ -478,11 +608,17 @@ export const ProviderCard = memo(function ProviderCard({
           ) : (
             <div className="qt-provider-security">
               <KeyRound size={15} aria-hidden="true" />
-              {cliCredential
-                ? t("card.cliCredential")
-                : configured
-                  ? t("card.keyConfigured")
-                  : t("card.keyMissing")}
+              {isAntigravity
+                ? t(antigravitySource === "cli"
+                    ? "card.antigravityCliMethod"
+                    : antigravitySource === "desktop"
+                      ? "card.clientCredential"
+                      : "card.antigravityUnknownMethod")
+                : cliCredential
+                  ? t("card.cliCredential")
+                  : configured
+                    ? t("card.keyConfigured")
+                    : t("card.keyMissing")}
               <span>·</span>
               {t("card.refreshEvery", { minutes: intervalMinutes })}
             </div>
@@ -493,24 +629,37 @@ export const ProviderCard = memo(function ProviderCard({
             </p>
           )}
           {displayedError && (
-            <p
-              className={`qt-provider-error is-multiline ${
-                view.kind === "deterministic" || view.kind === "invalid" ? "is-danger" : ""
-              }`}
-              // 悬停显示完整报错（headline + 已脱敏 detail），与复制内容一致；
-              // invalid 业务失效无 detail，文案已完整展示，不挂气泡
-              data-tooltip={copyable ? errorCopyText(view) : undefined}
-            >
-              {displayedError}
-              {copyable && (
-                <IconButton
-                  icon={ClipboardCopy}
-                  label={t("card.copyError")}
-                  className="qt-provider-error-copy"
-                  onClick={copyErrorInfo}
-                />
+            <>
+              <p
+                className={`qt-provider-error is-multiline ${
+                  view.kind === "deterministic" || view.kind === "invalid" ? "is-danger" : ""
+                }`}
+                // 悬停显示完整报错（headline + 已脱敏 detail），与复制内容一致；
+                // invalid 业务失效无 detail，文案已完整展示，不挂气泡
+                data-tooltip={copyable ? errorCopyText(view) : undefined}
+              >
+                {displayedError}
+                {copyable && (
+                  <IconButton
+                    icon={ClipboardCopy}
+                    label={t("card.copyError")}
+                    className="qt-provider-error-copy"
+                    onClick={copyErrorInfo}
+                  />
+                )}
+              </p>
+              {guideDoc && !(mobile && isAntigravity) && (
+                <div className="qt-provider-error-guide">
+                  <Button
+                    variant="secondary"
+                    icon={BookOpen}
+                    onClick={() => setGuideOpen(true)}
+                  >
+                    {t("card.viewSetupGuide")}
+                  </Button>
+                </div>
               )}
-            </p>
+            </>
           )}
         </div>
 
@@ -534,18 +683,20 @@ export const ProviderCard = memo(function ProviderCard({
           >
             {entry.enabled ? t("card.disable") : t("card.enable")}
           </Button>
-          <Button
-            variant="ghost"
-            icon={Globe}
-            className={entry.use_proxy ? "is-active" : undefined}
-            disabled={toggleProxy.isPending || toggleEnabled.isPending}
-            onClick={() => {
-              setFeedback(null);
-              toggleProxy.mutate();
-            }}
-          >
-            {entry.use_proxy ? t("card.proxyOn") : t("card.proxyOff")}
-          </Button>
+          {!isAntigravity && (
+            <Button
+              variant="ghost"
+              icon={Globe}
+              className={entry.use_proxy ? "is-active" : undefined}
+              disabled={toggleProxy.isPending || toggleEnabled.isPending}
+              onClick={() => {
+                setFeedback(null);
+                toggleProxy.mutate();
+              }}
+            >
+              {entry.use_proxy ? t("card.proxyOn") : t("card.proxyOff")}
+            </Button>
+          )}
           <Button variant="ghost" icon={Pencil} onClick={() => onEdit(entry, mainData?.unit)}>
             {t("card.edit")}
           </Button>
@@ -592,6 +743,13 @@ export const ProviderCard = memo(function ProviderCard({
         onClose={() => setConfirmOpen(false)}
         onConfirm={() => remove.mutate()}
       />
+      {guideOpen && guideDoc && (
+        <GuideViewer
+          lang={guideDoc.lang}
+          docKey={guideDoc.key}
+          onClose={() => setGuideOpen(false)}
+        />
+      )}
     </article>
   );
 });

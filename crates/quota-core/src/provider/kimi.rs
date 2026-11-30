@@ -97,6 +97,7 @@ impl NativeProvider for Kimi {
                 "voucher_balance": parse_num(data.get("voucher_balance")),
                 "cash_balance": parse_num(data.get("cash_balance")),
             })),
+            ..Default::default()
         }])
     }
 }

@@ -12,16 +12,22 @@ use quota_core::{AppConfig, PlanVariant, ProviderEntry, ProviderKind, Vault};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::alert_state::{BalanceNotice, BalanceNoticeKind};
 use crate::i18n::Lang;
 use crate::settings::Settings;
 use crate::snapshot::{SnapshotEntry, Snapshots};
-use crate::state::{AppState, EntryState, ErrorInfo, QueryOutcome, now_ms};
+use crate::state::{
+    AppState, CommitTarget, DataDirCommitGuard, DataPaths, EntryState, ErrorInfo,
+    PendingBalanceAlert, QueryOutcome, QueryTicket, now_ms,
+};
 use crate::tray;
 
 /// 模板试查临时条目 id（AAD 绑定值，试查不落任何持久状态）。
 const TEMPLATE_TEST_ID: &str = "template-test";
-/// Provider 列表跨 WebView 失效事件（与前端 queries.ts 同名常量成对）。
+/// Provider 配置跨 WebView 失效事件（与前端 queries.ts 同名常量成对）。
 const PROVIDERS_CHANGED_EVENT: &str = "providers-changed";
+/// 头像只改变列表显示，不影响正在查询或已有的额度数据。
+const PROVIDER_AVATAR_CHANGED_EVENT: &str = "provider-avatar-changed";
 /// 条目重排事件（与前端 queries.ts 同名常量成对）：只失效列表缓存——
 /// 各条目数据未变，派生缓存（查询/状态/历史/快照）不陪查。
 /// 定价目录更新成功（revision 升级）事件：前端失效 native-metas、
@@ -123,6 +129,39 @@ impl PresetPricingDto {
 
 // ---- 纯逻辑（可单测） -----------------------------------------------------
 
+/// 写入保护（安全收口）：
+/// - CLI / 本机客户端型 native 平台永不接收或保存明文 API key（即使 UI 未等及元数据）；
+/// - Android 目标禁止新增（或切换为）依赖桌面文件/本机客户端的平台条目，同时放行既有迁移条目的启停与管理。
+pub(crate) fn enforce_provider_write_policy(
+    target_os: &str,
+    entry: &ProviderEntry,
+    existing: Option<&ProviderEntry>,
+    new_api_key: Option<&str>,
+    new_api_key2: Option<&str>,
+    lang: Lang,
+) -> Result<(), String> {
+    if let ProviderKind::Native { provider } = &entry.kind
+        && quota_core::provider::uses_cli_credentials(provider)
+    {
+        let has_key = [new_api_key, new_api_key2]
+            .into_iter()
+            .flatten()
+            .any(|k| !k.trim().is_empty());
+        if has_key {
+            return Err(lang.err_cli_provider_key_forbidden());
+        }
+        if mobile_cli_provider_blocked(target_os, provider) {
+            let same_existing = existing.is_some_and(|prev| {
+                matches!(&prev.kind, ProviderKind::Native { provider: old } if old == provider)
+            });
+            if !same_existing {
+                return Err(lang.err_mobile_provider_credentials(provider));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// key 写入策略：`new_api_key` 非空 → vault 加密写入；
 /// 空/缺省 → 保留既有密文（红线 3 的「空值 = 保持不变」在 Rust 侧强制）。
 /// 无论何种情况，前端传入的 `entry.api_key_enc` 都被忽略（防伪造/错位密文）。
@@ -208,7 +247,13 @@ fn snapshots_from_results(results: &std::collections::HashMap<String, EntryState
 /// 快照写盘前按当前 config 过滤：删除/编辑条目时在途查询的迟到结果
 /// 不会以孤儿身分落入 cache.json（托盘侧本就按 config 过滤，此处补齐
 /// 存储一致性）；config 读盘失败时跳过过滤（保留现状）。
-pub(crate) fn after_state_change(app: &AppHandle, state: &AppState) {
+/// 串行读取内存结果表并原子落盘快照，防止高并发收尾后发先至覆盖新值（L4）。
+pub(crate) fn save_snapshots_serialized(state: &AppState) {
+    let _snap_guard = state
+        .commit_guard
+        .snapshot_lock
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     let mut snaps = snapshots_from_results(&state.results.read().unwrap());
     if let Ok(cfg) = AppConfig::load(&state.paths.config()) {
         let live: std::collections::HashSet<&str> =
@@ -218,6 +263,10 @@ pub(crate) fn after_state_change(app: &AppHandle, state: &AppState) {
     if let Err(e) = snaps.save(&state.paths.snapshot()) {
         eprintln!("快照写入失败：{e}");
     }
+}
+
+pub(crate) fn after_state_change(app: &AppHandle, state: &AppState) {
+    save_snapshots_serialized(state);
     tray::rebuild(app, state);
 }
 
@@ -473,23 +522,6 @@ fn read_android_transfer_document(app: &AppHandle, uri: &str) -> Result<Vec<u8>,
     Ok(bytes)
 }
 
-#[cfg(target_os = "android")]
-fn import_configuration_from_uri(
-    app: &AppHandle,
-    state: &AppState,
-    uri: &str,
-    options: &quota_core::ImportOptions,
-) -> Result<quota_core::TransferBundle, String> {
-    let temp = android_transfer_temp(app, "import")?;
-    let result = (|| {
-        let bytes = read_android_transfer_document(app, uri)?;
-        std::fs::write(&temp, bytes).map_err(|e| format!("写入迁移缓存失败：{e}"))?;
-        import_configuration_at(&temp, &state.paths.config(), &state.vault, options)
-    })();
-    let _ = std::fs::remove_file(temp);
-    result
-}
-
 /// 导出完整配置（含查询历史）到用户通过系统对话框选定的路径。
 ///
 /// `options` 选择导出档位（密码档/便捷档）；缺省视为便捷档，与既有
@@ -573,36 +605,12 @@ pub async fn inspect_transfer_package(
 /// （合并 = 幂等合并/并集，覆盖 = 整库替换/整体替换）。返回生效计数。
 /// 命令声明为 async：密码档含 Argon2id 派生（输错口令重试亦全量重派生）
 /// 与整体解密，经 tauri 线程池执行，不冻结 UI 主线程。
-#[tauri::command]
-pub async fn import_configuration(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    path: String,
-    options: Option<quota_core::ImportOptions>,
-) -> Result<ImportOutcome, String> {
-    // 缺省维持既有「整体替换」现状语义（显式 Overwrite + 无口令）
-    let options = options.unwrap_or(quota_core::ImportOptions {
-        password: None,
-        strategy: quota_core::ImportStrategy::Overwrite,
-    });
-    #[cfg(target_os = "android")]
-    let bundle = if is_android_document_uri(&path) {
-        import_configuration_from_uri(&app, &state, &path, &options)?
-    } else {
-        import_configuration_at(
-            std::path::Path::new(&path),
-            &state.paths.config(),
-            &state.vault,
-            &options,
-        )?
-    };
-    #[cfg(not(target_os = "android"))]
-    let bundle = import_configuration_at(
-        std::path::Path::new(&path),
-        &state.paths.config(),
-        &state.vault,
-        &options,
-    )?;
+fn finalize_import_bundle_locked(
+    state: &AppState,
+    before_cfg: Option<&AppConfig>,
+    bundle: &quota_core::TransferBundle,
+    strategy: quota_core::ImportStrategy,
+) -> ImportOutcome {
     // 调用端策略接线：历史库与比较组合按 strategy 写入；失败降级为
     // 明细透出（配置已导入成功，两者属尽力而为数据，#130），告警同步
     // 落 JSONL 滚动日志
@@ -610,7 +618,7 @@ pub async fn import_configuration(
     if let Err(e) = apply_history_import(
         &state.history.lock().unwrap(),
         bundle.history.as_deref(),
-        options.strategy,
+        strategy,
     ) {
         log::warn!("导入历史写入失败：{e}");
         degraded.push(TransferDegraded::History { reason: e });
@@ -626,22 +634,126 @@ pub async fn import_configuration(
     let series_decision = resolve_imported_series(
         &local_series,
         bundle.usage_comparison_series.as_deref(),
-        options.strategy,
+        strategy,
         &mut counts,
     );
     if let SeriesImportDecision::Replace(value) = series_decision
-        && let Err(e) = persist_usage_comparison_settings(&state, value)
+        && let Err(e) = persist_usage_comparison_settings(state, value)
     {
         log::warn!("导入使用统计比较组合失败（配置已导入）：{e}");
         degraded.push(TransferDegraded::UsageComparison { reason: e });
     }
+    match strategy {
+        quota_core::ImportStrategy::Overwrite => {
+            state.commit_guard.tracker.bump_all();
+            let mut scoped_ids: Vec<String> = bundle
+                .config
+                .providers
+                .iter()
+                .map(|p| p.id.clone())
+                .collect();
+            if let Some(prev) = before_cfg {
+                scoped_ids.extend(prev.providers.iter().map(|p| p.id.clone()));
+            }
+            scoped_ids.extend(state.results.read().unwrap().keys().cloned());
+            clear_all_balance_alerts_scoped(&state.paths.alert_state(), &scoped_ids);
+        }
+        quota_core::ImportStrategy::Merge => {
+            // 合并保留所有本机条目，同 ID 的备份条目会被跳过。
+            // bundle.config 是导入载荷，不是生效配置；不能用它判定本机查询源变化。
+            state
+                .commit_guard
+                .tracker
+                .bump_all_preserving_pending(|id| {
+                    before_cfg
+                        .is_some_and(|cfg| cfg.providers.iter().any(|p| p.id == id && p.enabled))
+                });
+        }
+    }
     state.results.write().unwrap().clear();
+    ImportOutcome { counts, degraded }
+}
+
+#[cfg(test)]
+pub(crate) fn apply_import_at_with_barrier(
+    state: &AppState,
+    path: &std::path::Path,
+    options: &quota_core::ImportOptions,
+) -> Result<ImportOutcome, String> {
+    let _barrier = state
+        .commit_guard
+        .barrier
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    let before_cfg = AppConfig::load(&state.paths.config()).ok();
+    let bundle = import_configuration_at(path, &state.paths.config(), &state.vault, options)?;
+    Ok(finalize_import_bundle_locked(
+        state,
+        before_cfg.as_ref(),
+        &bundle,
+        options.strategy,
+    ))
+}
+
+#[tauri::command]
+pub async fn import_configuration(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    options: Option<quota_core::ImportOptions>,
+) -> Result<ImportOutcome, String> {
+    // 缺省维持既有「整体替换」现状语义（显式 Overwrite + 无口令）
+    let options = options.unwrap_or(quota_core::ImportOptions {
+        password: None,
+        strategy: quota_core::ImportStrategy::Overwrite,
+    });
+    // SAF 插件会同步等 Android UI 回调；不能持写屏障等待，主线程的编辑 /
+    // 前后台同步也需要这把锁。只预读外部容器，实际配置读改写仍在屏障内。
+    #[cfg(target_os = "android")]
+    let saf_bytes = is_android_document_uri(&path)
+        .then(|| read_android_transfer_document(&app, &path))
+        .transpose()?;
+    let (outcome, provider_count) = {
+        // 排他写屏障覆盖配置/历史/告警/结果表/全局纪元递增，杜绝已验票旧查询穿过导入落库（M7）
+        let _barrier = state
+            .commit_guard
+            .barrier
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let before_cfg = AppConfig::load(&state.paths.config()).ok();
+        #[cfg(target_os = "android")]
+        let bundle = if let Some(bytes) = saf_bytes {
+            quota_core::import_config_bytes_to_path_with_options(
+                &bytes,
+                &state.vault,
+                &options,
+                &state.paths.config(),
+            )
+            .map_err(|e| e.to_string())?
+        } else {
+            import_configuration_at(
+                std::path::Path::new(&path),
+                &state.paths.config(),
+                &state.vault,
+                &options,
+            )?
+        };
+        #[cfg(not(target_os = "android"))]
+        let bundle = import_configuration_at(
+            std::path::Path::new(&path),
+            &state.paths.config(),
+            &state.vault,
+            &options,
+        )?;
+        let outcome =
+            finalize_import_bundle_locked(&state, before_cfg.as_ref(), &bundle, options.strategy);
+        (outcome, bundle.config.providers.len())
+    };
     after_state_change(&app, &state);
-    let provider_count = bundle.config.providers.len();
     if let Err(e) = app.emit("configuration-imported", provider_count) {
         log::warn!("配置导入事件发送失败：{e}");
     }
-    Ok(ImportOutcome { counts, degraded })
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -661,37 +773,67 @@ pub fn upsert_provider(
 ) -> Result<(), String> {
     let lang = lang_of(&state);
     validate_entry(&entry, lang)?;
-    let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
-    let existing = cfg.providers.iter().find(|p| p.id == entry.id).cloned();
-    // 头像只经 set_provider_avatar 写入：upsert 是「整条覆盖」语义，若照单
-    // 全收前端传值，任何一次编辑（EditDialog 不组装头像字段）都会把它抹掉
-    // ——use_proxy 曾踩过同类问题。这里显式沿用已存值。
-    let mut entry = preserve_avatar_on_upsert(entry, existing.as_ref());
-    apply_key_policy(
-        &mut entry,
-        existing.as_ref(),
-        new_api_key.as_deref(),
-        &state.vault,
-        lang,
-    )?;
-    apply_key2_policy(
-        &mut entry,
-        existing.as_ref(),
-        new_api_key2.as_deref(),
-        &state.vault,
-        lang,
-    )?;
-
     // 编辑保位 / 新增追加（entry 随后 move 进配置，id 先行拷出）
     let entry_id = entry.id.clone();
-    match cfg.providers.iter_mut().find(|p| p.id == entry.id) {
-        Some(slot) => *slot = entry,
-        None => cfg.providers.push(entry),
-    }
-    cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+    state
+        .commit_guard
+        .with_config_write(|| -> Result<(), String> {
+            let entry_lock = state.commit_guard.tracker.entry_lock(&entry_id);
+            let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
+            let existing = cfg.providers.iter().find(|p| p.id == entry.id).cloned();
+            // 头像只经 set_provider_avatar 写入：upsert 是「整条覆盖」语义，若照单
+            // 全收前端传值，任何一次编辑（EditDialog 不组装头像字段）都会把它抹掉
+            // ——use_proxy 曾踩过同类问题。这里显式沿用已存值。
+            let mut entry = preserve_avatar_on_upsert(entry, existing.as_ref());
+            enforce_provider_write_policy(
+                std::env::consts::OS,
+                &entry,
+                existing.as_ref(),
+                new_api_key.as_deref(),
+                new_api_key2.as_deref(),
+                lang,
+            )?;
+            apply_key_policy(
+                &mut entry,
+                existing.as_ref(),
+                new_api_key.as_deref(),
+                &state.vault,
+                lang,
+            )?;
+            apply_key2_policy(
+                &mut entry,
+                existing.as_ref(),
+                new_api_key2.as_deref(),
+                &state.vault,
+                lang,
+            )?;
 
-    // 条目已变，作废该条目的旧查询结果（其他条目的 keep-last-good 数据与快照保留）
-    state.results.write().unwrap().remove(&entry_id);
+            let source_changed = existing
+                .as_ref()
+                .is_some_and(|old| query_source_changed(old, &entry));
+            let preserve_pending = !source_changed
+                && entry.enabled
+                && existing.as_ref().is_some_and(|old| old.enabled);
+            match cfg.providers.iter_mut().find(|p| p.id == entry.id) {
+                Some(slot) => *slot = entry,
+                None => cfg.providers.push(entry),
+            }
+            cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+
+            // 递增条目版本号，使改配置前发出的在途查询无法写回结果与告警态（#11）
+            state
+                .commit_guard
+                .tracker
+                .bump_entry_rev(&entry_id, preserve_pending);
+            // 条目已变，作废该条目的旧查询结果（其他条目的 keep-last-good 数据与快照保留）
+            state.results.write().unwrap().remove(&entry_id);
+            if source_changed {
+                // 查询源/账号凭据发生语义变更时清掉旧源遗留的告警跟踪窗口，避免新源永久沉默或误报恢复（#11）
+                clear_balance_alerts_for_entries(&state.paths.alert_state(), &[&entry_id]);
+            }
+            Ok(())
+        })?;
     after_state_change(&app, &state);
     // 携带条目 id 广播：主窗按条目失效查询缓存后由挂载的卡片即时重查
     // （卡片常挂载，观察者不随页签/窗口显隐消失），悬停面板经
@@ -717,25 +859,32 @@ pub fn set_provider_avatar(
     avatar: String,
 ) -> Result<(), String> {
     let lang = lang_of(&state);
-    let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
-    let entry = cfg
-        .providers
-        .iter_mut()
-        .find(|p| p.id == id)
-        .ok_or_else(|| lang.err_entry_not_found(&id))?;
-
     let next =
         resolve_avatar_request(&avatar).map_err(|e| lang.err_avatar_invalid(&e.to_string()))?;
-    if entry.avatar == next {
+    let changed = state.commit_guard.with_config_write(|| {
+        let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
+        let entry = cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| lang.err_entry_not_found(&id))?;
+        if entry.avatar == next {
+            return Ok(false);
+        }
+        entry.avatar = next;
+        cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+        Ok::<_, String>(true)
+    })?;
+    if !changed {
         return Ok(());
     }
-    entry.avatar = next;
-    cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
 
     // 头像不影响查询结果：不失效 results、不触发重查，只重建托盘图标
     // （显示目标条目的头像不参与托盘绘制）与广播列表变更让卡片重渲染。
     after_state_change(&app, &state);
-    emit_providers_changed(&app, &id);
+    if let Err(e) = app.emit(PROVIDER_AVATAR_CHANGED_EVENT, &id) {
+        eprintln!("Provider 头像变更事件发送失败：{e}");
+    }
     Ok(())
 }
 
@@ -837,30 +986,39 @@ pub fn remove_provider(
     id: String,
 ) -> Result<(), String> {
     let lang = lang_of(&state);
-    let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
-    let before = cfg.providers.len();
-    cfg.providers.retain(|p| p.id != id);
-    if cfg.providers.len() == before {
-        return Err(lang.err_entry_not_found(&id));
-    }
-    cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
-    // 条目已删，历史随删（与快照孤儿过滤语义对齐）；失败仅告警
-    if let Err(e) = state.history.lock().unwrap().clear(Some(&id)) {
-        eprintln!("清除条目历史失败：{e}");
-    }
-    let next_series = prune_usage_comparisons_for_provider(
-        state
-            .settings
-            .read()
-            .unwrap()
-            .usage_comparison_series
-            .clone(),
-        &id,
-    );
-    if let Err(e) = persist_usage_comparison_settings(&state, next_series) {
-        eprintln!("清理已删除 Provider 的统计比较组合失败：{e}");
-    }
-    state.results.write().unwrap().remove(&id);
+    state
+        .commit_guard
+        .with_config_write(|| -> Result<(), String> {
+            let entry_lock = state.commit_guard.tracker.entry_lock(&id);
+            let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
+            let before = cfg.providers.len();
+            cfg.providers.retain(|p| p.id != id);
+            if cfg.providers.len() == before {
+                return Err(lang.err_entry_not_found(&id));
+            }
+            cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+            state.commit_guard.tracker.bump_entry_rev(&id, false);
+            // 条目已删，历史随删（与快照孤儿过滤语义对齐）；失败仅告警
+            if let Err(e) = state.history.lock().unwrap().clear(Some(&id)) {
+                eprintln!("清除条目历史失败：{e}");
+            }
+            clear_balance_alerts_for_entries(&state.paths.alert_state(), &[&id]);
+            state.results.write().unwrap().remove(&id);
+            let next_series = prune_usage_comparisons_for_provider(
+                state
+                    .settings
+                    .read()
+                    .unwrap()
+                    .usage_comparison_series
+                    .clone(),
+                &id,
+            );
+            if let Err(e) = persist_usage_comparison_settings(&state, next_series) {
+                eprintln!("清理已删除 Provider 的统计比较组合失败：{e}");
+            }
+            Ok(())
+        })?;
     after_state_change(&app, &state);
     emit_providers_changed(&app, &id);
     Ok(())
@@ -876,43 +1034,52 @@ fn prune_usage_comparisons_for_provider(
     })
 }
 
-/// 清空全部用户数据：供应商条目（含凭据密文）、峰谷定价、自定义模型
-/// 库与查询历史。GUI 已在二级确认弹窗（5 秒倒数）取得显式确认；
-/// settings 设备偏好与主密钥保留；统计比较组合随 Provider 一并清空。
-/// 与 upsert/remove 同为同步写命令，主线程串行执行，load→save 之间
-/// 无并发写命令插入（并发前提见 reorder_providers 注释）。
-#[tauri::command]
-pub fn clear_all_data(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+/// 清空全部用户数据（持有全库提交写屏障，阻止在途查询穿过清空重新写入历史或告警）（M7）。
+pub(crate) fn clear_all_data_with_barrier(state: &AppState) -> Result<(), String> {
+    let _barrier = state
+        .commit_guard
+        .barrier
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
     let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
+    let mut scoped_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
+    for k in state.results.read().unwrap().keys() {
+        scoped_ids.push(k.clone());
+    }
     cfg.clear_user_data();
     cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
-    if let Err(e) = persist_usage_comparison_settings(&state, Some(Vec::new())) {
+    if let Err(e) = persist_usage_comparison_settings(state, Some(Vec::new())) {
         eprintln!("清空统计比较组合失败：{e}");
     }
-    // 历史是用户显式要求删除的一部分。直接对磁盘库执行而非托管的
-    // 降级实例——启动打开失败时 AppState 持内存库，clear 在其上必然
-    // 成功但磁盘 history.db 原样保留，旧历史会在下次成功打开后复活；
-    // 磁盘路径打开失败（文件锁等）则如实报错。失败不早退：收尾
-    // （results/托盘/快照/事件）照常执行后把错误带出，避免主窗与
-    // 托盘停留在半清理态；重试本命令幂等可补清
+    // 历史是用户显式要求删除的一部分。直接对磁盘库执行，同时同步清理托管实例以一致覆盖内存退化库
     let history_err = quota_core::HistoryStore::open(&state.paths.history())
         .and_then(|store| store.clear(None))
         .err()
         .map(|e| format!("查询历史清空失败：{e}"));
+    let _ = state.history.lock().unwrap().clear(None);
+    state.commit_guard.tracker.bump_all();
+    clear_all_balance_alerts_scoped(&state.paths.alert_state(), &scoped_ids);
     state.results.write().unwrap().clear();
     state.last_peak.write().unwrap().clear();
-    // 快照过滤后为空、托盘以无数据状态重建
-    after_state_change(&app, &state);
-    // 广播配置级变更（与导入同语义）：主窗与悬停面板（独立 WebView，
-    // snapshots 缓存 staleTime Infinity）各自全量失效——仅靠调用方
-    // invalidateQueries 管不到悬停面板
-    if let Err(e) = app.emit("configuration-imported", 0) {
-        eprintln!("清空事件发送失败：{e}");
-    }
     match history_err {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// 清空全部用户数据：供应商条目（含凭据密文）、峰谷定价、自定义模型
+/// 库与查询历史。GUI 已在二级确认弹窗（5 秒倒数）取得显式确认；
+/// settings 设备偏好与主密钥保留；统计比较组合随 Provider 一并清空。
+#[tauri::command]
+pub fn clear_all_data(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let res = clear_all_data_with_barrier(&state);
+    // 快照过滤后为空、托盘以无数据状态重建
+    after_state_change(&app, &state);
+    // 广播配置级变更（与导入同语义）：主窗与悬停面板各自全量失效
+    if let Err(e) = app.emit("configuration-imported", 0) {
+        eprintln!("清空事件发送失败：{e}");
+    }
+    res
 }
 
 /// 重排校验（纯函数可测）：ids 必须与现有条目集合完全一致且无重复——
@@ -934,9 +1101,7 @@ fn reorder_providers_in_place(providers: &mut [ProviderEntry], ids: &[String]) {
 /// 顺序影响托盘图标回退（未指定图标时取第一个启用条目）与图标子菜单序，
 /// 必须走 after_state_change 重建托盘；各条目数据未变，不动 results/历史。
 ///
-/// 并发前提：本命令与 upsert/remove 同为同步 fn，Tauri 主线程串行执行，
-/// load→save 之间不会被另一配置写命令插入；若未来任一写命令改为 async
-/// 挪入线程池，需先引入跨命令的配置写锁，否则出现丢失更新竞态。
+/// 集合校验与读改写都在共享的配置写临界区内，避免并发增删/导入被旧列表盖回。
 #[tauri::command]
 pub fn reorder_providers(
     app: AppHandle,
@@ -944,13 +1109,15 @@ pub fn reorder_providers(
     ids: Vec<String>,
 ) -> Result<(), String> {
     let lang = lang_of(&state);
-    let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
-    let existing: Vec<&str> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
-    if !validate_reorder_ids(&existing, &ids) {
-        return Err(lang.err_reorder_mismatch());
-    }
-    reorder_providers_in_place(&mut cfg.providers, &ids);
-    cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+    state.commit_guard.with_config_write(|| {
+        let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
+        let existing: Vec<&str> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
+        if !validate_reorder_ids(&existing, &ids) {
+            return Err(lang.err_reorder_mismatch());
+        }
+        reorder_providers_in_place(&mut cfg.providers, &ids);
+        cfg.save(&state.paths.config()).map_err(|e| e.to_string())
+    })?;
     after_state_change(&app, &state);
     if let Err(e) = app.emit(PROVIDERS_REORDERED_EVENT, ()) {
         eprintln!("Provider 重排事件发送失败：{e}");
@@ -1236,6 +1403,7 @@ pub async fn test_template(
         pricing: None,
         plan_variant: PlanVariant::Auto,
         primary_metric: Default::default(),
+        prefer_antigravity_cli: false,
         use_proxy: false,
         console_url: None,
         // 头像覆盖（None = 跟随平台品牌图）
@@ -1344,6 +1512,7 @@ pub async fn test_script(
         pricing: None,
         plan_variant: PlanVariant::Auto,
         primary_metric: Default::default(),
+        prefer_antigravity_cli: false,
         use_proxy: false,
         console_url: None,
         // 头像覆盖（None = 跟随平台品牌图）
@@ -1378,40 +1547,23 @@ pub async fn test_script(
     Ok(outcome)
 }
 
-/// 「低余额提醒」事件负载（两端共用）：查询成功且任一窗口剩余百分比
-/// 达到设置阈值（≤）时随查询结果广播；前端消息中心按 provider_id 去重
-/// 入列。T-21 起负载为剩余语义（与 `BalanceRecoveredEvent` 对齐）。
-#[derive(Clone, Serialize)]
-struct LowBalanceEvent<'a> {
-    provider_id: &'a str,
-    name: &'a str,
-    /// 最低达标剩余百分比（0-100，取数据中最紧急的窗口；前端展示时取整）。
-    remaining_percent: f64,
-}
-
 /// 低余额判定（纯函数，T-21 剩余口径）：任一窗口剩余百分比 ≤ 阈值时
 /// 返回 `Some(最低达标剩余)`（最紧急窗口），否则 None。百分比语义统一
 /// 走 core [`quota_core::remaining_percent`]（`display.ts
 /// remainingPercent` 的镜像），禁止局部反向换算。
+fn is_ephemeral_identity_row(item: &quota_core::UsageData) -> bool {
+    item.ephemeral_identity == Some(true)
+}
+
 pub(crate) fn low_balance_breach(
     data: &[quota_core::UsageData],
     threshold_percent: u8,
 ) -> Option<f64> {
     data.iter()
+        .filter(|d| !is_ephemeral_identity_row(d))
         .filter_map(quota_core::remaining_percent)
         .filter(|p| *p <= f64::from(threshold_percent))
         .fold(None::<f64>, |acc, p| Some(acc.map_or(p, |m| m.min(p))))
-}
-
-/// 「额度恢复提醒」事件负载（两端共用，#132）：先前低额度的条目在
-/// 成功查询中所有百分比窗口剩余达恢复阈值时广播；前端消息中心按
-/// provider_id 替换旧低额度卡片入列。
-#[derive(Clone, Serialize)]
-struct BalanceRecoveredEvent<'a> {
-    provider_id: &'a str,
-    name: &'a str,
-    /// 最低剩余百分比（0-100，参与判定的 % 窗口中最保守值；前端取整展示）。
-    remaining_percent: f64,
 }
 
 /// 恢复判定（纯函数，#132）：仅 `unit == "%"` 且 `used` 为有限值的窗口
@@ -1430,6 +1582,7 @@ pub(crate) fn balance_recovery_reached(
     let mut min_remaining: Option<f64> = None;
     for remaining in data
         .iter()
+        .filter(|d| !is_ephemeral_identity_row(d))
         .filter(|d| d.unit.as_deref() == Some("%"))
         .filter_map(quota_core::remaining_percent)
         .filter(|remaining| remaining.is_finite())
@@ -1481,14 +1634,770 @@ pub(crate) fn balance_alert_edge(
     }
 }
 
-/// 按平台补发系统通知（#132 低额度/恢复两分支共用的小助手）：Android
-/// 走 notify_background、桌面走 notify_desktop；通知开关关闭两函数均
-/// 拦截，前台不弹由 notify 函数内部门控。
-fn notify_platform(app: &AppHandle, state: &AppState, title: &str, body: &str) {
-    #[cfg(target_os = "android")]
-    crate::update_ctl::notify_background(app, state, title, body);
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    crate::update_ctl::notify_desktop(app, state, title, body);
+fn has_incomplete_flag(new_data: &[quota_core::UsageData]) -> bool {
+    new_data.iter().any(|d| {
+        d.extra
+            .as_ref()
+            .and_then(|e| e.get("incomplete"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    })
+}
+
+fn collect_disabled_from_data(
+    data: &[quota_core::UsageData],
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let mut pools = std::collections::HashSet::new();
+    let mut keys = std::collections::HashSet::new();
+    for d in data {
+        let Some(obj) = d.extra.as_ref().and_then(|e| e.as_object()) else {
+            continue;
+        };
+        if let Some(arr) = obj.get("disabled_pool_ids").and_then(|v| v.as_array()) {
+            for p in arr.iter().filter_map(|v| v.as_str()) {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() {
+                    pools.insert(trimmed.to_string());
+                }
+            }
+        }
+        if let Some(arr) = obj.get("disabled_window_keys").and_then(|v| v.as_array()) {
+            for k in arr.iter().filter_map(|v| v.as_str()) {
+                let trimmed = k.trim();
+                if !trimmed.is_empty() {
+                    keys.insert(trimmed.to_string());
+                }
+            }
+        }
+    }
+    (pools, keys)
+}
+
+fn is_disabled_window_key(
+    key: &str,
+    disabled_pools: &std::collections::HashSet<String>,
+    disabled_keys: &std::collections::HashSet<String>,
+) -> bool {
+    if disabled_keys.contains(key) {
+        return true;
+    }
+    key.strip_prefix("Antigravity::")
+        .and_then(|rest| rest.rsplit_once("::").map(|(pool_id, _)| pool_id))
+        .is_some_and(|pool_id| disabled_pools.contains(pool_id))
+}
+
+fn has_missing_tracked_windows(
+    tracked_windows: &std::collections::BTreeSet<String>,
+    prev_data: Option<&[quota_core::UsageData]>,
+    new_data: &[quota_core::UsageData],
+    recovery_threshold_percent: u8,
+    disabled_pools: &std::collections::HashSet<String>,
+    disabled_keys: &std::collections::HashSet<String>,
+) -> bool {
+    let present_keys: std::collections::BTreeSet<String> = new_data
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| {
+            !is_ephemeral_identity_row(d)
+                && d.is_valid != Some(false)
+                && quota_core::remaining_percent(d).is_some_and(f64::is_finite)
+        })
+        .map(|(ord, d)| quota_core::window_key(d, ord))
+        .collect();
+    if tracked_windows.iter().any(|k| !present_keys.contains(k)) {
+        return true;
+    }
+    // 兼容仅传入 prev_data、尚未持久化 tracked_windows 的纯调用方
+    if tracked_windows.is_empty()
+        && let Some(prev) = prev_data
+    {
+        let rec_thr = f64::from(recovery_threshold_percent);
+        for (ord, old) in prev.iter().enumerate() {
+            let was_below_recovery = !is_ephemeral_identity_row(old)
+                && old.is_valid != Some(false)
+                && quota_core::remaining_percent(old)
+                    .is_some_and(|pct| pct.is_finite() && pct < rec_thr);
+            let old_key = quota_core::window_key(old, ord);
+            if was_below_recovery
+                && !is_disabled_window_key(&old_key, disabled_pools, disabled_keys)
+                && !present_keys.contains(&old_key)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 基于持久化窗口键集合的恢复/低额度边沿裁决：
+/// - 每当存在低额度达标或处于低额度跟踪周期时，维护当前尚未观测到完整恢复的窗口键集合；
+/// - 某扇窗口必须真实出现在本轮非残缺结果中且剩余百分比 `>= recovery_threshold` 才会移出跟踪集；
+/// - 若上轮被跟踪窗口在本轮确认被上游显式停用（`disabled_pool_ids` / `disabled_window_keys`），
+///   可解除该窗口的跟踪以免条目永久锁死已告警态，但仅靠停用解除跟踪时退回 `LowReset` 而不发虚假恢复通知；
+/// - 只要仍有未停用且未恢复窗口在本轮结果中缺失，即便连续多轮缺窗或跨重启，也保持 `Silent` 不误报恢复。
+pub(crate) fn resolve_balance_alert_with_tracked(
+    previously_low: bool,
+    tracked_windows: &std::collections::BTreeSet<String>,
+    prev_data: Option<&[quota_core::UsageData]>,
+    new_data: &[quota_core::UsageData],
+    low_threshold_percent: u8,
+    recovery_threshold_percent: u8,
+    kind: &ProviderKind,
+) -> (BalanceAlertAction, std::collections::BTreeSet<String>) {
+    // 窗口状态由预置采集器给出，不把脚本的同名元数据当成告警指令。
+    let antigravity =
+        matches!(kind, ProviderKind::Native { provider } if provider == "antigravity");
+    let incomplete = antigravity && has_incomplete_flag(new_data);
+    let low_thr = f64::from(low_threshold_percent);
+    let rec_thr = f64::from(recovery_threshold_percent);
+    let (disabled_pools, disabled_keys) = if antigravity {
+        collect_disabled_from_data(new_data)
+    } else {
+        Default::default()
+    };
+    let mut next_tracked = tracked_windows.clone();
+
+    let mut disabled_cleared_any = false;
+    if (previously_low || low_balance_breach(new_data, low_threshold_percent).is_some())
+        && next_tracked.is_empty()
+        && let Some(prev) = prev_data
+    {
+        for (ord, old) in prev.iter().enumerate() {
+            if !is_ephemeral_identity_row(old)
+                && old.is_valid != Some(false)
+                && quota_core::remaining_percent(old)
+                    .is_some_and(|pct| pct.is_finite() && pct < rec_thr)
+            {
+                let old_key = quota_core::window_key(old, ord);
+                if is_disabled_window_key(&old_key, &disabled_pools, &disabled_keys) {
+                    disabled_cleared_any = true;
+                } else {
+                    next_tracked.insert(old_key);
+                }
+            }
+        }
+    }
+
+    next_tracked.retain(|k| {
+        let disabled = is_disabled_window_key(k, &disabled_pools, &disabled_keys);
+        if disabled {
+            disabled_cleared_any = true;
+        }
+        !disabled
+    });
+
+    let mut active_tracked_recovered = false;
+    for (ord, d) in new_data.iter().enumerate() {
+        if is_ephemeral_identity_row(d) || d.is_valid == Some(false) {
+            continue;
+        }
+        let Some(pct) = quota_core::remaining_percent(d).filter(|p| p.is_finite()) else {
+            continue;
+        };
+        let key = quota_core::window_key(d, ord);
+        if !incomplete && pct >= rec_thr {
+            if next_tracked.remove(&key) {
+                active_tracked_recovered = true;
+            }
+        } else if pct <= low_thr || (previously_low && pct < rec_thr) {
+            next_tracked.insert(key);
+        }
+    }
+
+    let breach = low_balance_breach(new_data, low_threshold_percent);
+    if breach.is_some() {
+        return (
+            balance_alert_edge(previously_low, breach, None),
+            next_tracked,
+        );
+    }
+    if previously_low
+        && disabled_cleared_any
+        && next_tracked.is_empty()
+        && !active_tracked_recovered
+    {
+        // 所有受跟踪低额窗口均已因显式停用移出（即便同轮伴随残缺数据或全停用无活跃行），立即静默复位避免下轮误报恢复（#9）
+        return (
+            BalanceAlertAction::LowReset,
+            std::collections::BTreeSet::new(),
+        );
+    }
+    if previously_low
+        && (incomplete
+            || has_missing_tracked_windows(
+                &next_tracked,
+                prev_data,
+                new_data,
+                recovery_threshold_percent,
+                &disabled_pools,
+                &disabled_keys,
+            ))
+    {
+        return (BalanceAlertAction::Silent, next_tracked);
+    }
+    let reached = balance_recovery_reached(new_data, recovery_threshold_percent);
+    let mut action = balance_alert_edge(previously_low, None, reached);
+    if matches!(action, BalanceAlertAction::Recovered { .. })
+        && disabled_cleared_any
+        && !active_tracked_recovered
+    {
+        // 受跟踪的低额窗口是因明确停用而非恢复达到阈值移出跟踪：静默复位告警态，不触发恢复通知（#9）
+        action = BalanceAlertAction::LowReset;
+    }
+    if matches!(
+        action,
+        BalanceAlertAction::Recovered { .. } | BalanceAlertAction::LowReset
+    ) {
+        next_tracked.clear();
+    }
+    (action, next_tracked)
+}
+
+/// 综合部分缺失防线与边沿状态机：部分结果上仍先检查是否有窗口触发新低额度；
+/// 否则当先前低额度窗口缺失或数据不完整时保持 `Silent`，防止误报已恢复。
+#[cfg(test)]
+pub(crate) fn resolve_balance_alert_action(
+    previously_low: bool,
+    prev_data: Option<&[quota_core::UsageData]>,
+    new_data: &[quota_core::UsageData],
+    low_threshold_percent: u8,
+    recovery_threshold_percent: u8,
+) -> BalanceAlertAction {
+    let empty_tracked = std::collections::BTreeSet::new();
+    resolve_balance_alert_with_tracked(
+        previously_low,
+        &empty_tracked,
+        prev_data,
+        new_data,
+        low_threshold_percent,
+        recovery_threshold_percent,
+        &ProviderKind::Native {
+            provider: "antigravity".into(),
+        },
+    )
+    .0
+}
+
+/// 进程内共享锁裁决与跟踪窗口集合更新。
+pub(crate) fn evaluate_and_record_balance_alert(
+    entry: &ProviderEntry,
+    prev_data: Option<&[quota_core::UsageData]>,
+    new_data: &[quota_core::UsageData],
+    low_threshold_percent: u8,
+    recovery_threshold_percent: u8,
+) -> (BalanceAlertAction, std::collections::BTreeSet<String>, bool) {
+    let id = entry.id.as_str();
+    let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
+    let mut windows_map = crate::state::LOW_BALANCE_WINDOWS.lock().unwrap();
+    let previously_low = notified.contains(id);
+    let prev_tracked = windows_map.get(id).cloned().unwrap_or_default();
+    let (action, next_tracked) = resolve_balance_alert_with_tracked(
+        previously_low,
+        &prev_tracked,
+        prev_data,
+        new_data,
+        low_threshold_percent,
+        recovery_threshold_percent,
+        &entry.kind,
+    );
+    match action {
+        BalanceAlertAction::LowNotify { .. } => {
+            notified.insert(id.to_string());
+        }
+        BalanceAlertAction::Recovered { .. } | BalanceAlertAction::LowReset => {
+            notified.remove(id);
+        }
+        BalanceAlertAction::Silent => {}
+    }
+    let windows_changed = next_tracked != prev_tracked;
+    if next_tracked.is_empty() {
+        windows_map.remove(id);
+    } else {
+        windows_map.insert(id.to_string(), next_tracked.clone());
+    }
+    (action, next_tracked, windows_changed)
+}
+
+/// 在单一 `alert_state::transact` 边界内串行执行边沿裁决与 `alert_state.json` 读写合并（#9），
+/// 防止多条目并发刷新、Silent 窗口变更及消息读取之间互相覆盖。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_and_commit_balance_alert(
+    alert_state_path: &std::path::Path,
+    log_source: &str,
+    entry: &ProviderEntry,
+    recovery_meta: Option<(&str, u64)>,
+    prev_data: Option<&[quota_core::UsageData]>,
+    new_data: &[quota_core::UsageData],
+    low_threshold_percent: u8,
+    recovery_threshold_percent: u8,
+) -> BalanceAlertAction {
+    let id = entry.id.as_str();
+    crate::alert_state::transact(|tx| {
+        let (action, tracked_windows, windows_changed) = evaluate_and_record_balance_alert(
+            entry,
+            prev_data,
+            new_data,
+            low_threshold_percent,
+            recovery_threshold_percent,
+        );
+        match &action {
+            BalanceAlertAction::LowNotify { .. } => {
+                tx.commit_alert_edge_with_windows_quietly(
+                    alert_state_path,
+                    log_source,
+                    &[id],
+                    &[],
+                    Some((id, &tracked_windows)),
+                    None,
+                );
+            }
+            BalanceAlertAction::Recovered { remaining_percent } => {
+                let notice = recovery_meta.map(|(name, at)| crate::alert_state::RecoveryNotice {
+                    provider_id: id.to_string(),
+                    name: name.to_string(),
+                    remaining_percent: *remaining_percent,
+                    at,
+                });
+                tx.commit_alert_edge_with_windows_quietly(
+                    alert_state_path,
+                    log_source,
+                    &[],
+                    &[id],
+                    None,
+                    notice,
+                );
+            }
+            BalanceAlertAction::LowReset => {
+                tx.commit_alert_edge_with_windows_quietly(
+                    alert_state_path,
+                    log_source,
+                    &[],
+                    &[id],
+                    None,
+                    None,
+                );
+            }
+            BalanceAlertAction::Silent => {
+                if windows_changed {
+                    tx.commit_alert_edge_with_windows_quietly(
+                        alert_state_path,
+                        log_source,
+                        &[],
+                        &[],
+                        Some((id, &tracked_windows)),
+                        None,
+                    );
+                }
+            }
+        }
+        action
+    })
+}
+
+/// 更新本条目尚待送达的余额边沿。无边沿的较新采样不能把已有待发消息吞掉。
+pub(crate) fn remember_balance_alert(
+    guard: &DataDirCommitGuard,
+    id: &str,
+    ticket: QueryTicket,
+    action: BalanceAlertAction,
+    at: u64,
+) -> bool {
+    let (kind, remaining_percent) = match action {
+        BalanceAlertAction::LowNotify { remaining_percent } => {
+            (BalanceNoticeKind::LowBalance, remaining_percent)
+        }
+        BalanceAlertAction::Recovered { remaining_percent } => {
+            (BalanceNoticeKind::BalanceRecovered, remaining_percent)
+        }
+        BalanceAlertAction::LowReset => {
+            guard.tracker.replace_pending_alert(id, None);
+            return false;
+        }
+        BalanceAlertAction::Silent => return false,
+    };
+    guard.tracker.replace_pending_alert(
+        id,
+        Some(PendingBalanceAlert {
+            ticket,
+            kind,
+            remaining_percent,
+            at,
+            system_delivered: false,
+        }),
+    );
+    true
+}
+
+fn pending_balance_notice(entry: &ProviderEntry, alert: PendingBalanceAlert) -> BalanceNotice {
+    BalanceNotice {
+        kind: alert.kind,
+        provider_id: entry.id.clone(),
+        name: entry.name.clone(),
+        remaining_percent: alert.remaining_percent,
+        at: alert.at,
+        seq: Some(alert.ticket.seq),
+    }
+}
+
+pub(crate) enum BalanceDelivery {
+    NotDelivered,
+    MessageCenter,
+    SystemNotification { handoff_to_message_center: bool },
+}
+
+/// 验票与同步送达在同一个提交临界区：配置写入/导入或回前台移交要么先完成，
+/// 要么等送达先完成。适配器不可排队后才调用系统，也不可重入本守卫。
+pub(crate) fn deliver_pending_balance_alert(
+    guard: &DataDirCommitGuard,
+    paths: &DataPaths,
+    id: &str,
+    ticket: QueryTicket,
+    deliver: impl FnOnce(&BalanceNotice) -> BalanceDelivery,
+) -> bool {
+    let _barrier = guard.barrier.read().unwrap_or_else(|p| p.into_inner());
+    let entry_lock = guard.tracker.entry_lock(id);
+    let _entry = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(pending) = guard.tracker.pending_alert(id, ticket) else {
+        return false;
+    };
+    if pending.system_delivered {
+        return false;
+    }
+    let Ok(cfg) = AppConfig::load(&paths.config()) else {
+        return false;
+    };
+    let Some(entry) = cfg.providers.iter().find(|p| p.id == id && p.enabled) else {
+        return false;
+    };
+    match deliver(&pending_balance_notice(entry, pending)) {
+        BalanceDelivery::NotDelivered => false,
+        BalanceDelivery::SystemNotification {
+            handoff_to_message_center,
+        } if handoff_to_message_center || pending.kind == BalanceNoticeKind::BalanceRecovered => {
+            // 系统通知不替代消息中心里的恢复卡片，也不替代前台查询产生的消息。
+            // 保留原序号替换旧状态，同时避免重发系统通知。
+            guard.tracker.replace_pending_alert(
+                id,
+                Some(PendingBalanceAlert {
+                    system_delivered: true,
+                    ..pending
+                }),
+            );
+            true
+        }
+        BalanceDelivery::MessageCenter | BalanceDelivery::SystemNotification { .. } => {
+            guard.tracker.replace_pending_alert(id, None);
+            true
+        }
+    }
+}
+
+/// 必须持目录写屏障：前台移交与实际送达互斥。已系统送达的恢复消息仍按 #132
+/// 进入消息中心：优先保留进程内票据，仅跨进程时回退盘上记录。
+pub(crate) fn take_balance_alerts_locked(
+    guard: &DataDirCommitGuard,
+    paths: &DataPaths,
+) -> Vec<BalanceNotice> {
+    let Ok(cfg) = AppConfig::load(&paths.config()) else {
+        return Vec::new();
+    };
+    let mut notices: BTreeMap<_, _> =
+        crate::alert_state::take_pending_recovery(&paths.alert_state())
+            .into_iter()
+            .filter(|notice| {
+                cfg.providers
+                    .iter()
+                    .any(|p| p.id == notice.provider_id && p.enabled)
+            })
+            .map(|n| {
+                (
+                    n.provider_id.clone(),
+                    BalanceNotice {
+                        kind: BalanceNoticeKind::BalanceRecovered,
+                        provider_id: n.provider_id,
+                        name: n.name,
+                        remaining_percent: n.remaining_percent,
+                        at: n.at,
+                        seq: None,
+                    },
+                )
+            })
+            .collect();
+    for (id, pending) in guard.tracker.take_pending_alerts() {
+        if let Some(entry) = cfg.providers.iter().find(|p| p.id == id && p.enabled) {
+            notices.insert(id, pending_balance_notice(entry, pending));
+        }
+    }
+    let mut notices: Vec<_> = notices.into_values().collect();
+    // 老进程落盘恢复先按时刻；本进程边沿只按单调票据，不受系统时钟回拨影响。
+    notices.sort_by_key(|notice| (notice.seq, notice.seq.is_none().then_some(notice.at)));
+    notices
+}
+
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn balance_notification_text(notice: &BalanceNotice, lang: Lang) -> (String, String) {
+    let remaining = notice.remaining_percent.round() as u32;
+    match notice.kind {
+        BalanceNoticeKind::LowBalance => (
+            lang.low_balance_notify_title(),
+            lang.low_balance_notify_body(&notice.name, remaining),
+        ),
+        BalanceNoticeKind::BalanceRecovered => (
+            lang.balance_recovered_notify_title(),
+            lang.balance_recovered_notify_body(&notice.name, remaining),
+        ),
+    }
+}
+
+fn dispatch_foreground_balance_alert(app: &AppHandle, id: &str, ticket: QueryTicket) {
+    // 先入主线程再上提交锁：桌面查询窗口可见性不能一边持条目锁、一边等待主线程；
+    // Android 系统通知经同步 JNI sink，不走等待 UI 线程的插件调用。
+    let handle = app.clone();
+    let id = id.to_string();
+    if let Err(e) = app.run_on_main_thread(move || {
+        let state = handle.state::<AppState>();
+        deliver_pending_balance_alert(&state.commit_guard, &state.paths, &id, ticket, |notice| {
+            #[cfg(target_os = "android")]
+            if !crate::state::APP_FOREGROUND.load(std::sync::atomic::Ordering::Relaxed) {
+                let enabled = state.settings.read().unwrap().notifications_enabled;
+                let (title, body) = balance_notification_text(notice, lang_of(&state));
+                return if enabled
+                    && crate::notification_android::post_balance_notification(&title, &body)
+                {
+                    BalanceDelivery::SystemNotification {
+                        handoff_to_message_center: true,
+                    }
+                } else {
+                    BalanceDelivery::NotDelivered
+                };
+            }
+            let event = match notice.kind {
+                BalanceNoticeKind::LowBalance => "low-balance",
+                BalanceNoticeKind::BalanceRecovered => "balance-recovered",
+            };
+            let emitted = handle.emit(event, notice).is_ok();
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let (title, body) = balance_notification_text(notice, lang_of(&state));
+                crate::update_ctl::notify_desktop(&handle, &state, &title, &body);
+            }
+            if emitted {
+                BalanceDelivery::MessageCenter
+            } else {
+                BalanceDelivery::NotDelivered
+            }
+        });
+    }) {
+        log::warn!("额度消息派发失败：{e}");
+    }
+}
+
+/// 判断条目的查询源或账号凭据语义是否发生变化：名称、颜色/度量偏好与代理开关调整保留告警跟踪；
+/// 一旦切换查询形态、预置平台、Antigravity 来源、自定义模板/脚本、`plan_variant`、`base_url` 或轮换凭据密文，
+/// 立即清理该条目持久告警状态以免旧窗口键永久阻断新源（#11）。
+pub(crate) fn query_source_changed(old: &ProviderEntry, new: &ProviderEntry) -> bool {
+    old.kind != new.kind
+        || old.plan_variant != new.plan_variant
+        || (old.prefer_antigravity_cli != new.prefer_antigravity_cli
+            && matches!(&old.kind, ProviderKind::Native { provider } if provider == "antigravity"))
+        || old.base_url != new.base_url
+        || old.api_key_enc != new.api_key_enc
+        || old.api_key2_enc != new.api_key2_enc
+}
+
+/// 清理指定条目在内存与 `alert_state.json` 上的低额登记与跟踪窗口集合（同一事务串行）。
+pub(crate) fn clear_balance_alerts_for_entries(alert_state_path: &std::path::Path, ids: &[&str]) {
+    if ids.is_empty() {
+        return;
+    }
+    crate::alert_state::transact(|tx| {
+        {
+            let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
+            let mut windows = crate::state::LOW_BALANCE_WINDOWS.lock().unwrap();
+            for id in ids {
+                notified.remove(*id);
+                windows.remove(*id);
+            }
+        }
+        tx.clear_provider_entries_quietly(alert_state_path, "", ids);
+    });
+}
+
+/// 清空全部条目的内存与磁盘提醒登记（全库变更路径按编译模式区分测试并发隔离）。
+#[cfg(not(test))]
+pub(crate) fn clear_all_balance_alerts(alert_state_path: &std::path::Path) {
+    crate::alert_state::transact(|tx| {
+        crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap().clear();
+        crate::state::LOW_BALANCE_WINDOWS.lock().unwrap().clear();
+        tx.clear_all_entries_quietly(alert_state_path, "");
+    });
+}
+
+pub(crate) fn clear_all_balance_alerts_scoped(
+    alert_state_path: &std::path::Path,
+    scoped_ids: &[String],
+) {
+    #[cfg(not(test))]
+    {
+        let _ = scoped_ids;
+        clear_all_balance_alerts(alert_state_path);
+    }
+    #[cfg(test)]
+    crate::alert_state::transact(|tx| {
+        let disk = crate::alert_state::AlertState::load(alert_state_path);
+        let mut to_remove: std::collections::HashSet<&str> =
+            scoped_ids.iter().map(String::as_str).collect();
+        for id in &disk.low_balance {
+            to_remove.insert(id.as_str());
+        }
+        for id in disk.low_windows.keys() {
+            to_remove.insert(id.as_str());
+        }
+        for id in disk.pending_recovery.keys() {
+            to_remove.insert(id.as_str());
+        }
+        {
+            let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
+            let mut windows = crate::state::LOW_BALANCE_WINDOWS.lock().unwrap();
+            for id in &to_remove {
+                notified.remove(*id);
+                windows.remove(*id);
+            }
+        }
+        tx.clear_all_entries_quietly(alert_state_path, "");
+    });
+}
+
+/// 在全库读屏障与条目 `entry_lock` 临界区内按票据校验配置版本与采样序数，原子执行「结果表 + 历史 + 告警边沿」提交（M7）。
+pub(crate) fn commit_refetch_result_with_live_check<F>(
+    state: &AppState,
+    entry: &ProviderEntry,
+    result: Result<Vec<quota_core::UsageData>, quota_core::QueryError>,
+    ticket: QueryTicket,
+    still_live_fn: F,
+) -> Result<(QueryOutcome, Option<BalanceAlertAction>), String>
+where
+    F: FnOnce() -> bool,
+{
+    commit_refetch_result_with_hook(state, entry, result, ticket, still_live_fn, || {})
+}
+
+pub(crate) fn commit_refetch_result_with_hook<F, H>(
+    state: &AppState,
+    entry: &ProviderEntry,
+    result: Result<Vec<quota_core::UsageData>, quota_core::QueryError>,
+    ticket: QueryTicket,
+    still_live_fn: F,
+    after_ticket_hook: H,
+) -> Result<(QueryOutcome, Option<BalanceAlertAction>), String>
+where
+    F: FnOnce() -> bool,
+    H: FnOnce(),
+{
+    let id = entry.id.as_str();
+    let _barrier = state
+        .commit_guard
+        .barrier
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
+    let entry_lock = state.commit_guard.tracker.entry_lock(id);
+    let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
+    if !still_live_fn() {
+        return Err(format!("条目已删除或已禁用，查询结果丢弃：{id}"));
+    }
+    if !state
+        .commit_guard
+        .tracker
+        .accept_and_commit(id, ticket, CommitTarget::VisibleResult)
+    {
+        return Err(format!("查询结果已过期（配置已变更或被新采样超越）：{id}"));
+    }
+    after_ticket_hook();
+    let (outcome, prev_data) = {
+        let mut results = state.results.write().unwrap();
+        let prev_data = results.get(id).and_then(|st| st.data.clone());
+        match result {
+            Ok(data) => {
+                let at = now_ms();
+                results.insert(
+                    id.to_string(),
+                    EntryState {
+                        data: Some(data.clone()),
+                        at: Some(at),
+                        error: None,
+                    },
+                );
+                (
+                    QueryOutcome {
+                        ok: true,
+                        data: Some(data),
+                        error: None,
+                        at: Some(at),
+                    },
+                    prev_data,
+                )
+            }
+            Err(e) => {
+                let info = ErrorInfo::from_query_error(&e);
+                let st = results.entry(id.to_string()).or_default();
+                st.error = Some(info.clone());
+                (
+                    QueryOutcome {
+                        ok: false,
+                        data: st.data.clone(),
+                        error: Some(info),
+                        at: st.at,
+                    },
+                    prev_data,
+                )
+            }
+        }
+    };
+    if outcome.ok
+        && let (Some(data), Some(at)) = (outcome.data.as_ref(), outcome.at)
+        && state
+            .commit_guard
+            .tracker
+            .accept_and_commit(id, ticket, CommitTarget::History)
+        && let Err(e) = state.history.lock().unwrap().record(id, data, at)
+    {
+        log::warn!("历史记录写入失败：{e}");
+    }
+    let action = if outcome.ok
+        && let Some(data) = outcome.data.as_ref()
+        && state
+            .commit_guard
+            .tracker
+            .accept_and_commit(id, ticket, CommitTarget::Alert)
+    {
+        let (low_threshold, recovery_threshold) = {
+            let s = state.settings.read().unwrap();
+            (
+                s.low_balance_remaining_percent,
+                s.balance_recovery_threshold_percent,
+            )
+        };
+        let action = evaluate_and_commit_balance_alert(
+            &state.paths.alert_state(),
+            "",
+            entry,
+            None,
+            prev_data.as_deref(),
+            data,
+            low_threshold,
+            recovery_threshold,
+        );
+        if let Some(at) = outcome.at {
+            remember_balance_alert(&state.commit_guard, id, ticket, action, at);
+        }
+        Some(action)
+    } else {
+        None
+    };
+    Ok((outcome, action))
 }
 
 /// 查询单条目并落入共享结果表：成功更新结果与快照并重建托盘；失败按
@@ -1497,6 +2406,7 @@ fn notify_platform(app: &AppHandle, state: &AppState, title: &str, body: &str) {
 async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, String> {
     let state = app.state::<AppState>();
     let lang = lang_of(&state);
+    let ticket = state.commit_guard.tracker.issue_ticket(&id);
     let cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
     let entry = cfg
         .providers
@@ -1510,10 +2420,24 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
     {
         let info = ErrorInfo {
             kind: "deterministic".into(),
-            message: lang.err_mobile_cli_credentials(),
+            message: lang.err_mobile_provider_credentials(provider),
             detail: None,
         };
+        let _barrier = state
+            .commit_guard
+            .barrier
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry_lock = state.commit_guard.tracker.entry_lock(&id);
         let outcome = {
+            let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.commit_guard.tracker.accept_and_commit(
+                &id,
+                ticket,
+                CommitTarget::VisibleResult,
+            ) {
+                return Err(format!("查询结果已过期（配置已变更或被新采样超越）：{id}"));
+            }
             let mut results = state.results.write().unwrap();
             let stored = results.entry(id.clone()).or_default();
             stored.error = Some(info.clone());
@@ -1538,152 +2462,19 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
 
     let engine = state.engine.read().unwrap().clone();
     let result = engine.query(&state.vault, &entry).await;
-    // 在途查询迟到复核：查询期间条目可能已被删除/清空（clear/remove 是
-    // 同步写命令，本函数是 async 池线程，load→save 窗口外仍有网络在途
-    // 窗口）——迟到结果不得写回，否则孤儿结果残留 results 且向已清空
-    // 的历史库写入新行（擦除承诺被打破）。复核含 enabled：禁用条目的
-    // 结果同样不该写回。config 读失败（IO 抖动）时宁可放行写入——
-    // 条目大概率仍在，丢正常数据比残留风险更重
-    let still_live = AppConfig::load(&state.paths.config())
-        .map(|cfg| cfg.providers.iter().any(|p| p.id == id && p.enabled))
-        .unwrap_or(true);
-    if !still_live {
-        return Err(format!("条目已删除或已禁用，查询结果丢弃：{id}"));
-    }
-    let outcome = {
-        let mut results = state.results.write().unwrap();
-        match result {
-            Ok(data) => {
-                let at = now_ms();
-                results.insert(
-                    id.clone(),
-                    EntryState {
-                        data: Some(data.clone()),
-                        at: Some(at),
-                        error: None,
-                    },
-                );
-                QueryOutcome {
-                    ok: true,
-                    data: Some(data),
-                    error: None,
-                    at: Some(at),
-                }
-            }
-            Err(e) => {
-                let info = ErrorInfo::from_query_error(&e);
-                let st = results.entry(id.clone()).or_default();
-                st.error = Some(info.clone());
-                QueryOutcome {
-                    ok: false,
-                    data: st.data.clone(),
-                    error: Some(info),
-                    at: st.at,
-                }
-            }
-        }
-    };
-    // M5：成功查询写入历史库（非关键数据，失败仅告警不阻断主链路；
-    // 在结果表写锁外执行，避免锁内做磁盘 IO）
-    if outcome.ok
-        && let (Some(data), Some(at)) = (outcome.data.as_ref(), outcome.at)
-        && let Err(e) = state.history.lock().unwrap().record(&id, data, at)
-    {
-        log::warn!("历史记录写入失败：{e}");
-    }
-    // 低余额/恢复提醒（两端共用，#132 扩展为双事件）：成功查询后按
-    // 设置阈值边沿触发——首次低额度达标广播 low-balance、先前低额度
-    // 且所有 % 窗口剩余达恢复阈值广播 balance-recovered，均按平台补发
-    // 系统通知（Android 后台走 notify_background，桌面主窗不可见走
-    // notify_desktop；前台不弹由 notify 函数内部门控）；持续状态静默；
-    // 回落/恢复/数据不足清除登记（下次达标重新提醒）。登记同步镜像到
-    // alert_state.json（跨重启保留，失败仅日志回退会话语义）。前端
-    // 消息中心另按条目 id 去重入列，重复广播不叠加。
-    if outcome.ok
-        && let Some(data) = outcome.data.as_ref()
-    {
-        let (low_threshold, recovery_threshold) = {
-            let s = state.settings.read().unwrap();
-            (
-                s.low_balance_remaining_percent,
-                s.balance_recovery_threshold_percent,
-            )
-        };
-        let breach = low_balance_breach(data, low_threshold);
-        let reached = balance_recovery_reached(data, recovery_threshold);
-        // 裁决与登记变更在同一把锁内完成（判定到登记之间无并发窗口）
-        let action = {
-            let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
-            let action = balance_alert_edge(notified.contains(&id), breach, reached);
-            match action {
-                BalanceAlertAction::LowNotify { .. } => {
-                    notified.insert(id.clone());
-                }
-                BalanceAlertAction::Recovered { .. } | BalanceAlertAction::LowReset => {
-                    notified.remove(&id);
-                }
-                BalanceAlertAction::Silent => {}
-            }
-            action
-        };
-        match action {
-            BalanceAlertAction::LowNotify { remaining_percent } => {
-                crate::alert_state::commit_alert_edge_quietly(
-                    &state.paths.alert_state(),
-                    "",
-                    &[&id],
-                    &[],
-                    None,
-                );
-                let _ = app.emit(
-                    "low-balance",
-                    LowBalanceEvent {
-                        provider_id: &id,
-                        name: &entry.name,
-                        remaining_percent,
-                    },
-                );
-                let lang = lang_of(&state);
-                let title = lang.low_balance_notify_title();
-                let body =
-                    lang.low_balance_notify_body(&entry.name, remaining_percent.round() as u32);
-                notify_platform(app, &state, &title, &body);
-            }
-            BalanceAlertAction::Recovered { remaining_percent } => {
-                // 前台路径不写待展示队列（emit 即达前端消息中心）；前端
-                // 收到广播后会回执 ack 清掉 Worker 可能抢先落盘的同条目
-                crate::alert_state::commit_alert_edge_quietly(
-                    &state.paths.alert_state(),
-                    "",
-                    &[],
-                    &[&id],
-                    None,
-                );
-                let _ = app.emit(
-                    "balance-recovered",
-                    BalanceRecoveredEvent {
-                        provider_id: &id,
-                        name: &entry.name,
-                        remaining_percent,
-                    },
-                );
-                let lang = lang_of(&state);
-                let title = lang.balance_recovered_notify_title();
-                let body = lang
-                    .balance_recovered_notify_body(&entry.name, remaining_percent.round() as u32);
-                notify_platform(app, &state, &title, &body);
-            }
-            BalanceAlertAction::LowReset => {
-                crate::alert_state::commit_alert_edge_quietly(
-                    &state.paths.alert_state(),
-                    "",
-                    &[],
-                    &[&id],
-                    None,
-                );
-            }
-            BalanceAlertAction::Silent => {}
-        }
+    // 在途查询迟到复核：同时核验条目仍在启用且配置版本/采样序数未被超越（#11）
+    let (outcome, maybe_action) =
+        commit_refetch_result_with_live_check(&state, &entry, result, ticket, || {
+            AppConfig::load(&state.paths.config())
+                .map(|cfg| cfg.providers.iter().any(|p| p.id == id && p.enabled))
+                .unwrap_or(true)
+        })?;
+
+    if matches!(
+        maybe_action,
+        Some(BalanceAlertAction::LowNotify { .. } | BalanceAlertAction::Recovered { .. })
+    ) {
+        dispatch_foreground_balance_alert(app, &id, ticket);
     }
     after_state_change(app, &state);
     let _ = app.emit("provider-state-changed", &id);
@@ -2011,27 +2802,6 @@ pub fn patch_settings(
     let mut current = Settings::load(&state.paths.settings());
     apply_settings_patch(&mut current, &patch);
     persist_settings(&app, &state, current)
-}
-
-/// 读取待展示的恢复消息并清空队列（#132，前端启动消费一次）：Android
-/// 后台 Worker 触发的恢复事件落盘在此交给前台会话内存接管（入列后
-/// 未读红点点亮）；读取即清防止下次启动重复入列。
-#[tauri::command]
-pub fn take_recovery_messages(
-    state: State<'_, AppState>,
-) -> Result<Vec<crate::alert_state::RecoveryNotice>, String> {
-    Ok(crate::alert_state::take_pending_recovery(
-        &state.paths.alert_state(),
-    ))
-}
-
-/// 恢复消息回执（#132）：前端收到 balance-recovered 广播入列后清除盘上
-/// 同条目待展示消息——Worker 抢先落盘的消息已由本会话展示，不再等
-/// 下次启动重复入列。幂等（无该条目时 no-op）。
-#[tauri::command]
-pub fn ack_recovery_message(state: State<'_, AppState>, provider_id: String) -> Result<(), String> {
-    crate::alert_state::ack_pending_recovery(&state.paths.alert_state(), &provider_id);
-    Ok(())
 }
 
 /// 前端推送解析后的实际主题（theme context 解析三态的结果）。
@@ -2651,20 +3421,34 @@ pub fn open_notification_settings(state: State<'_, AppState>) -> Result<bool, St
     }
 }
 
-/// 前后台状态同步（Android 消息通知的发射条件）：前端 visibilitychange
-/// 驱动写入；通知发射点读它决定「入列红点」还是「补发系统通知」。
-/// 桌面调用无害（不消费）。Relaxed 足够：布尔提示，无跨字段不变式。
-/// 首次调用同时置校准位——WorkManager 冷启动（无前端）据此把未校准
-/// 的乐观初值视为后台，否则冷启动通知恒不发。
+/// 回前台时把尚未送达的有效余额边沿和跨重启恢复消息一次性交给前端。
+/// 写屏障与 Worker 实际发送互斥，避免同一待发边沿既被取走又发系统通知。
 #[tauri::command]
-pub fn set_app_foreground(foreground: bool, app: AppHandle, _state: State<'_, AppState>) {
-    crate::state::APP_FOREGROUND.store(foreground, std::sync::atomic::Ordering::Relaxed);
-    crate::state::APP_FOREGROUND_CALIBRATED.store(true, std::sync::atomic::Ordering::Relaxed);
+pub fn set_app_foreground(
+    foreground: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Vec<BalanceNotice> {
+    let notices = {
+        let _barrier = state
+            .commit_guard
+            .barrier
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        crate::state::APP_FOREGROUND.store(foreground, std::sync::atomic::Ordering::Relaxed);
+        crate::state::APP_FOREGROUND_CALIBRATED.store(true, std::sync::atomic::Ordering::Relaxed);
+        if foreground {
+            take_balance_alerts_locked(&state.commit_guard, &state.paths)
+        } else {
+            Vec::new()
+        }
+    };
     // 回前台补检（T-06）：磁盘重载（接收 CLI 写入）+ 到期网络检查；
     // 后台任务不阻塞命令返回。退后台不触发。
     if foreground {
         crate::catalog_sched::on_foreground(app);
     }
+    notices
 }
 
 // ---- 契约测试 -------------------------------------------------------------
@@ -2672,6 +3456,194 @@ pub fn set_app_foreground(foreground: bool, app: AppHandle, _state: State<'_, Ap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_same_source_edit_keeps_a_pending_alert_for_foreground() {
+        let id = "review-same-source";
+        let paths = crate::state::DataPaths::new(Some(
+            transfer_path("review-same-source", "config.json")
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+        ))
+        .unwrap();
+        let guard = DataDirCommitGuard::default();
+        let original = entry(id);
+        let mut cfg = AppConfig {
+            providers: vec![original.clone()],
+            ..Default::default()
+        };
+        cfg.save(&paths.config()).unwrap();
+        let ticket = guard.tracker.issue_ticket(id);
+        assert!(
+            guard
+                .tracker
+                .accept_and_commit(id, ticket, CommitTarget::Alert)
+        );
+        assert!(remember_balance_alert(
+            &guard,
+            id,
+            ticket,
+            BalanceAlertAction::LowNotify {
+                remaining_percent: 8.0
+            },
+            42,
+        ));
+
+        guard.with_config_write(|| {
+            let lock = guard.tracker.entry_lock(id);
+            let _entry = lock.lock().unwrap();
+            let edited = &mut cfg.providers[0];
+            edited.name = "改名后".into();
+            assert!(!query_source_changed(&original, edited));
+            cfg.save(&paths.config()).unwrap();
+            guard.tracker.bump_entry_rev(id, true);
+        });
+        assert!(
+            guard.tracker.pending_alert(id, ticket).is_none(),
+            "旧的送达票据必须失效"
+        );
+        let _barrier = guard.barrier.write().unwrap();
+        let notices = take_balance_alerts_locked(&guard, &paths);
+        assert_eq!(notices.len(), 1, "同源改名不得吞掉待发低额");
+        assert_eq!(notices[0].name, "改名后");
+        assert_eq!(notices[0].seq, Some(ticket.seq));
+    }
+
+    #[test]
+    fn review_r2_foreground_low_sent_to_android_system_still_replaces_old_app_card() {
+        let id = "review-r2-crossing-low";
+        let paths = crate::state::DataPaths::new(Some(
+            transfer_path(id, "config.json")
+                .parent()
+                .unwrap()
+                .to_path_buf(),
+        ))
+        .unwrap();
+        AppConfig {
+            providers: vec![entry(id)],
+            ..Default::default()
+        }
+        .save(&paths.config())
+        .unwrap();
+        let guard = DataDirCommitGuard::default();
+        let previous_card_ticket = guard.tracker.issue_ticket(id);
+        let low_ticket = guard.tracker.issue_ticket(id);
+        assert!(
+            guard
+                .tracker
+                .accept_and_commit(id, low_ticket, CommitTarget::Alert)
+        );
+        assert!(remember_balance_alert(
+            &guard,
+            id,
+            low_ticket,
+            BalanceAlertAction::LowNotify {
+                remaining_percent: 8.0
+            },
+            42,
+        ));
+        assert!(deliver_pending_balance_alert(
+            &guard,
+            &paths,
+            id,
+            low_ticket,
+            |_| {
+                BalanceDelivery::SystemNotification {
+                    handoff_to_message_center: true,
+                }
+            }
+        ));
+        assert!(!deliver_pending_balance_alert(
+            &guard,
+            &paths,
+            id,
+            low_ticket,
+            |_| { panic!("已经送达，不重复发系统通知") }
+        ));
+        let _barrier = guard.barrier.write().unwrap();
+        let notices = take_balance_alerts_locked(&guard, &paths);
+        assert_eq!(notices.len(), 1, "前台发起的查询应把最新状态交给消息中心");
+        assert!(notices[0].seq > Some(previous_card_ticket.seq));
+        assert_eq!(notices[0].kind, BalanceNoticeKind::LowBalance);
+        assert!(take_balance_alerts_locked(&guard, &paths).is_empty());
+    }
+
+    #[test]
+    fn review_script_metadata_cannot_suppress_recovery_or_the_next_low_edge() {
+        for (id, extras) in [
+            (
+                "review-script-incomplete",
+                serde_json::json!({"incomplete": true}),
+            ),
+            (
+                "review-script-inactive",
+                serde_json::json!({"disabled_window_keys":["ScriptWindow"]}),
+            ),
+        ] {
+            let path = transfer_path(id, "alert_state.json");
+            let run_sample = |used: u32| {
+                let cfg = quota_core::script::ScriptConfig {
+                    code: format!(
+                        r#"
+                        function request() {{ return {{ url: "https://example.invalid/quota" }}; }}
+                        function extract() {{ return {{
+                            plan_name: "ScriptWindow", unit: "%", used: {used}, extra: {extras}
+                        }}; }}
+                    "#
+                    ),
+                    allow_insecure: false,
+                };
+                let data = quota_core::script::simulate(&cfg, &serde_json::Value::Null).unwrap();
+                assert_eq!(data[0].extra.as_ref(), Some(&extras));
+                let script_entry = ProviderEntry {
+                    kind: ProviderKind::Script(Box::new(cfg)),
+                    ..entry(id)
+                };
+                evaluate_and_commit_balance_alert(
+                    &path,
+                    "",
+                    &script_entry,
+                    None,
+                    None,
+                    &data,
+                    20,
+                    95,
+                )
+            };
+            assert_eq!(
+                run_sample(92),
+                BalanceAlertAction::LowNotify {
+                    remaining_percent: 8.0
+                }
+            );
+            assert_eq!(
+                run_sample(2),
+                BalanceAlertAction::Recovered {
+                    remaining_percent: 98.0
+                }
+            );
+            assert_eq!(
+                run_sample(92),
+                BalanceAlertAction::LowNotify {
+                    remaining_percent: 8.0
+                }
+            );
+            clear_balance_alerts_for_entries(&path, &[id]);
+        }
+    }
+
+    #[test]
+    fn script_extra_flag_does_not_suppress_balance_alerts() {
+        let script_row = |used| UsageData {
+            used: Some(used),
+            unit: Some("%".into()),
+            extra: Some(serde_json::json!({ "ephemeral_identity": true })),
+            ..Default::default()
+        };
+        assert_eq!(low_balance_breach(&[script_row(90.0)], 20), Some(10.0));
+        assert_eq!(balance_recovery_reached(&[script_row(2.0)], 95), Some(98.0));
+    }
 
     #[test]
     fn android_document_uri_is_distinguished_from_desktop_path() {
@@ -2887,8 +3859,467 @@ mod tests {
     fn android_blocks_native_providers_that_require_desktop_cli_files() {
         assert!(mobile_cli_provider_blocked("android", "claude"));
         assert!(mobile_cli_provider_blocked("android", "codex"));
+        assert!(mobile_cli_provider_blocked("android", "antigravity"));
         assert!(!mobile_cli_provider_blocked("android", "deepseek"));
         assert!(!mobile_cli_provider_blocked("windows", "claude"));
+        assert!(!mobile_cli_provider_blocked("windows", "antigravity"));
+
+        assert!(
+            Lang::Zh
+                .err_mobile_provider_credentials("antigravity")
+                .contains("桌面客户端")
+        );
+        assert!(
+            Lang::En
+                .err_mobile_provider_credentials("antigravity")
+                .contains("desktop client")
+        );
+        assert!(
+            Lang::Zh
+                .err_mobile_provider_credentials("claude")
+                .contains("CLI")
+        );
+    }
+
+    /// 契约：写入收口——桌面客户端/CLI 平台绝不保存明文 API key，Android 拒绝新建受限平台并放行既有条目的管理。
+    #[test]
+    fn write_policy_rejects_cli_keys_and_android_creation() {
+        let mut ag = entry("ag1");
+        ag.kind = ProviderKind::Native {
+            provider: "antigravity".into(),
+        };
+        assert!(
+            enforce_provider_write_policy("windows", &ag, None, Some("sk-bad"), None, Lang::Zh)
+                .is_err()
+        );
+        assert!(
+            enforce_provider_write_policy("windows", &ag, None, None, Some("sec2"), Lang::Zh)
+                .is_err()
+        );
+        assert!(enforce_provider_write_policy("windows", &ag, None, None, None, Lang::Zh).is_ok());
+
+        // Android 禁止新建，但放行存量同款条目启停/维护（无 key）
+        assert!(enforce_provider_write_policy("android", &ag, None, None, None, Lang::Zh).is_err());
+        assert!(
+            enforce_provider_write_policy("android", &ag, Some(&ag), None, None, Lang::Zh).is_ok()
+        );
+        assert!(
+            enforce_provider_write_policy(
+                "android",
+                &ag,
+                Some(&ag),
+                Some("sk-bad"),
+                None,
+                Lang::Zh
+            )
+            .is_err()
+        );
+    }
+
+    /// 契约：多池部分结果（`incomplete: true` 或先前低于恢复阈值的有名窗口消失）禁止误报恢复或提前清掉登记。
+    #[test]
+    fn incomplete_or_missing_breached_window_blocks_false_recovery() {
+        let win_ok = |name: &str, used: f64| UsageData {
+            plan_name: Some(name.into()),
+            used: Some(used),
+            unit: Some("%".into()),
+            ..Default::default()
+        };
+        let win_low = |name: &str, used: f64| win_ok(name, used);
+
+        // 先前：Gemini 80% 剩余，Claude / GPT 10% 剩余（曾触低额度）
+        let prev = vec![
+            win_ok("Antigravity（Gemini · 5h）", 20.0),
+            win_low("Antigravity（Claude / GPT · 5h）", 90.0),
+        ];
+        // 新一轮只返回 Gemini（95% 剩余），Claude / GPT 缺失 → 必须保持 Silent，不误报恢复
+        let next_missing = vec![win_ok("Antigravity（Gemini · 5h）", 5.0)];
+        assert!(matches!(
+            resolve_balance_alert_action(true, Some(&prev), &next_missing, 20, 90),
+            BalanceAlertAction::Silent
+        ));
+
+        // 显式携带 incomplete: true 时即便当前没缺已知名字也不触发恢复
+        let mut incomplete_row = win_ok("Antigravity（Gemini · 5h）", 5.0);
+        incomplete_row.extra = Some(serde_json::json!({ "incomplete": true }));
+        assert!(matches!(
+            resolve_balance_alert_action(true, None, &[incomplete_row], 20, 90),
+            BalanceAlertAction::Silent
+        ));
+
+        // 完整返回且全部 ≥ 恢复线 → 正常触发 Recovered
+        let full_ok = vec![
+            win_ok("Antigravity（Gemini · 5h）", 5.0),
+            win_ok("Antigravity（Claude / GPT · 5h）", 8.0),
+        ];
+        assert!(matches!(
+            resolve_balance_alert_action(true, Some(&prev), &full_ok, 20, 90),
+            BalanceAlertAction::Recovered { .. }
+        ));
+
+        // Round 2 #9：同一窗口连续多轮缺失（覆盖 prev_data 后 + 后台传 prev_data=None）仍禁止误报恢复，
+        // 直到受监控窗口实际以 ≥ 恢复阈值重新出现
+        let tracker_id = "ag-consec-missing-test";
+        let tracker_entry = antigravity_entry(tracker_id);
+        {
+            crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .remove(tracker_id);
+            crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .remove(tracker_id);
+        }
+        let mut ag_gemini = win_ok("Antigravity（Gemini · 5h）", 20.0);
+        ag_gemini.extra = Some(serde_json::json!({
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::gemini::5h"
+        }));
+        let mut ag_claude_low = win_low("Antigravity（Claude / GPT · 5h）", 90.0);
+        ag_claude_low.extra = Some(serde_json::json!({
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::claude::5h"
+        }));
+        // 第 0 轮：触发低额度，记录受监控窗口 Antigravity::claude::5h
+        let (a0, tracked0, _) = evaluate_and_record_balance_alert(
+            &tracker_entry,
+            None,
+            &[ag_gemini.clone(), ag_claude_low],
+            20,
+            90,
+        );
+        assert!(matches!(a0, BalanceAlertAction::LowNotify { .. }));
+        assert!(tracked0.contains("Antigravity::claude::5h"));
+
+        // 第 1 轮（缺 Claude，且新快照覆盖了 prev_data）：必须 Silent，并保留跟踪窗口
+        let mut ag_gemini_hi = ag_gemini.clone();
+        ag_gemini_hi.used = Some(5.0);
+        let (a1, tracked1, _) = evaluate_and_record_balance_alert(
+            &tracker_entry,
+            None,
+            std::slice::from_ref(&ag_gemini_hi),
+            20,
+            90,
+        );
+        assert!(matches!(a1, BalanceAlertAction::Silent));
+        assert!(tracked1.contains("Antigravity::claude::5h"));
+
+        // 第 2 轮（连续第二次仍缺 Claude，prev_data 为只剩 Gemini 的上一轮结果；以及后台 prev=None）：仍必须 Silent
+        let (a2, tracked2, _) = evaluate_and_record_balance_alert(
+            &tracker_entry,
+            Some(std::slice::from_ref(&ag_gemini_hi)),
+            std::slice::from_ref(&ag_gemini_hi),
+            20,
+            90,
+        );
+        assert!(matches!(a2, BalanceAlertAction::Silent));
+        assert!(tracked2.contains("Antigravity::claude::5h"));
+
+        // 模拟跨进程持久化往返：落盘后清空内存再 hydrate，后台 Worker（prev=None）仍保留跟踪窗口并阻止误恢复
+        let tmp_alert =
+            std::env::temp_dir().join(format!("qt-alert-consec-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_alert);
+        crate::alert_state::commit_low_edge_with_windows(
+            &tmp_alert,
+            &[tracker_id],
+            &[],
+            Some((tracker_id, &tracked2)),
+            None,
+        )
+        .unwrap();
+        {
+            crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .remove(tracker_id);
+            crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .remove(tracker_id);
+        }
+        crate::alert_state::hydrate_low_balance_notified(&tmp_alert);
+        let _ = std::fs::remove_file(&tmp_alert);
+
+        let (a3, _, _) = evaluate_and_record_balance_alert(
+            &tracker_entry,
+            None,
+            std::slice::from_ref(&ag_gemini_hi),
+            20,
+            90,
+        );
+        assert!(matches!(a3, BalanceAlertAction::Silent));
+
+        // 第 4 轮：Claude 实际返回并 ≥ 恢复线 → 此时才合法触发 Recovered 并清空跟踪集
+        let mut ag_claude_ok = win_ok("Antigravity（Claude / GPT · 5h）", 5.0);
+        ag_claude_ok.extra = Some(serde_json::json!({
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::claude::5h"
+        }));
+        let (a4, tracked4, _) = evaluate_and_record_balance_alert(
+            &tracker_entry,
+            Some(std::slice::from_ref(&ag_gemini_hi)),
+            &[ag_gemini_hi.clone(), ag_claude_ok],
+            20,
+            90,
+        );
+        assert!(matches!(a4, BalanceAlertAction::Recovered { .. }));
+        assert!(tracked4.is_empty());
+
+        // Round 3 #9（显式停用窗口解除跟踪，但不发虚假恢复通知）：
+        let dis_id = "ag-disabled-window-test";
+        let dis_provider = antigravity_entry(dis_id);
+        {
+            crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .remove(dis_id);
+            crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .remove(dis_id);
+        }
+        let mut ag_claude_low2 = win_low("Antigravity（Claude / GPT · 5h）", 90.0);
+        ag_claude_low2.extra = Some(serde_json::json!({
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::claude::5h"
+        }));
+        let tmp_dis =
+            std::env::temp_dir().join(format!("qt-alert-disabled-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_dis);
+        let d0 = evaluate_and_commit_balance_alert(
+            &tmp_dis,
+            "",
+            &dis_provider,
+            None,
+            None,
+            &[ag_gemini_hi.clone(), ag_claude_low2],
+            20,
+            90,
+        );
+        assert!(matches!(d0, BalanceAlertAction::LowNotify { .. }));
+        // 上游显式停用 claude 池（仅返回健康 gemini + disabled_pool_ids: ["claude"]）→ 静默 LowReset 而非 Recovered
+        let mut ag_gemini_with_disabled = ag_gemini_hi.clone();
+        ag_gemini_with_disabled.extra = Some(serde_json::json!({
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::gemini::5h",
+            "disabled_pool_ids": ["claude"]
+        }));
+        let d1 = evaluate_and_commit_balance_alert(
+            &tmp_dis,
+            "",
+            &dis_provider,
+            None,
+            Some(&[ag_gemini_hi.clone()]),
+            std::slice::from_ref(&ag_gemini_with_disabled),
+            20,
+            90,
+        );
+        assert!(
+            matches!(d1, BalanceAlertAction::LowReset),
+            "停用原低额窗口不得发 Recovered，且应退出永久锁死：{d1:?}"
+        );
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(dis_id)
+        );
+        // 之后若 gemini 真低额，可正常重新触发 LowNotify
+        let mut ag_gemini_drop = win_low("Antigravity（Gemini · 5h）", 90.0);
+        ag_gemini_drop.extra = Some(serde_json::json!({
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::gemini::5h"
+        }));
+        let d2 = evaluate_and_commit_balance_alert(
+            &tmp_dis,
+            "",
+            &dis_provider,
+            None,
+            Some(std::slice::from_ref(&ag_gemini_with_disabled)),
+            std::slice::from_ref(&ag_gemini_drop),
+            20,
+            90,
+        );
+        assert!(matches!(d2, BalanceAlertAction::LowNotify { .. }));
+        // Round 4 #9：停用清掉最后一个跟踪键且同轮伴随 incomplete: true 时，必须立即静默 LowReset，不得遗留低额态导致下一轮误报恢复
+        let mut ag_other_healthy = win_low("Antigravity（Other · 5h）", 2.0);
+        ag_other_healthy.extra = Some(serde_json::json!({
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::other::5h",
+            "incomplete": true,
+            "disabled_pool_ids": ["gemini"]
+        }));
+        let d3 = evaluate_and_commit_balance_alert(
+            &tmp_dis,
+            "",
+            &dis_provider,
+            None,
+            Some(std::slice::from_ref(&ag_gemini_drop)),
+            std::slice::from_ref(&ag_other_healthy),
+            20,
+            90,
+        );
+        assert!(
+            matches!(d3, BalanceAlertAction::LowReset),
+            "停用清掉唯一跟踪键即便同轮有 incomplete 也不得锁死低额态：{d3:?}"
+        );
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(dis_id)
+        );
+        // 下一轮恢复健康也不得误发 Recovered
+        let d4 = evaluate_and_commit_balance_alert(
+            &tmp_dis,
+            "",
+            &dis_provider,
+            None,
+            Some(std::slice::from_ref(&ag_other_healthy)),
+            std::slice::from_ref(&ag_gemini_hi),
+            20,
+            90,
+        );
+        assert!(
+            matches!(d4, BalanceAlertAction::Silent),
+            "停用复位后的健康轮不得误报 Recovered：{d4:?}"
+        );
+
+        // 全停用哨兵行（is_valid: Some(false) + disabled_pool_ids）到达成功通路同样执行静默 LowReset
+        let _d5 = evaluate_and_commit_balance_alert(
+            &tmp_dis,
+            "",
+            &dis_provider,
+            None,
+            None,
+            std::slice::from_ref(&ag_gemini_drop),
+            20,
+            90,
+        );
+        let all_disabled_sentinel = quota_core::UsageData {
+            plan_name: Some("Antigravity".into()),
+            is_valid: Some(false),
+            invalid_message: Some("额度窗口已停用".into()),
+            extra: Some(serde_json::json!({
+                "disabled_only": true,
+                "disabled_pool_ids": ["gemini"],
+            })),
+            ..Default::default()
+        };
+        let d6 = evaluate_and_commit_balance_alert(
+            &tmp_dis,
+            "",
+            &dis_provider,
+            None,
+            Some(std::slice::from_ref(&ag_gemini_drop)),
+            &[all_disabled_sentinel],
+            20,
+            90,
+        );
+        assert!(
+            matches!(d6, BalanceAlertAction::LowReset),
+            "全停用哨兵行必须静默复位低额态：{d6:?}"
+        );
+        let d7 = evaluate_and_commit_balance_alert(
+            &tmp_dis,
+            "",
+            &dis_provider,
+            None,
+            None,
+            std::slice::from_ref(&ag_gemini_hi),
+            20,
+            90,
+        );
+        assert!(
+            matches!(d7, BalanceAlertAction::Silent),
+            "全停用复位后的下一轮健康恢复不得误发通知：{d7:?}"
+        );
+        {
+            crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .remove(dis_id);
+            crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .remove(dis_id);
+        }
+        let _ = std::fs::remove_file(&tmp_dis);
+
+        // Round 3 #9（并发落盘串行化）：多线程并发写入同一 alert_state.json 不得丢掉任一条目的 low_windows
+        let tmp_conc =
+            std::env::temp_dir().join(format!("qt-alert-conc-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp_conc);
+        let ids = ["ag-conc-1", "ag-conc-2", "ag-conc-3", "ag-conc-4"];
+        for cid in ids {
+            crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .remove(cid);
+            crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .remove(cid);
+        }
+        std::thread::scope(|scope| {
+            for cid in ids {
+                let path = tmp_conc.clone();
+                scope.spawn(move || {
+                    let mut low_w = win_low("Antigravity（Claude / GPT · week）", 92.0);
+                    low_w.extra = Some(serde_json::json!({
+                        "window_key_contract": "quota-core/v1",
+                        "window_key": format!("Antigravity::{cid}::week")
+                    }));
+                    let action = evaluate_and_commit_balance_alert(
+                        &path,
+                        "",
+                        &entry(cid),
+                        None,
+                        None,
+                        &[low_w],
+                        20,
+                        90,
+                    );
+                    assert!(matches!(action, BalanceAlertAction::LowNotify { .. }));
+                });
+            }
+        });
+        // 清理内存后再从盘灌入：全部 4 条目的登记与各自低额度窗口必须完整保留
+        for cid in ids {
+            crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .remove(cid);
+            crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .remove(cid);
+        }
+        crate::alert_state::hydrate_low_balance_notified(&tmp_conc);
+        {
+            let notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
+            let wins = crate::state::LOW_BALANCE_WINDOWS.lock().unwrap();
+            for cid in ids {
+                assert!(notified.contains(cid), "{cid} 登记在并发落盘后丢失");
+                assert!(
+                    wins.get(cid)
+                        .is_some_and(|s| s.contains(&format!("Antigravity::{cid}::week"))),
+                    "{cid} 的受监控窗口在并发落盘后丢失"
+                );
+            }
+        }
+        for cid in ids {
+            crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .remove(cid);
+            crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .remove(cid);
+        }
+        let _ = std::fs::remove_file(&tmp_conc);
     }
 
     #[test]
@@ -2929,10 +4360,20 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+        }
+    }
+
+    fn antigravity_entry(id: &str) -> ProviderEntry {
+        ProviderEntry {
+            kind: ProviderKind::Native {
+                provider: "antigravity".into(),
+            },
+            ..entry(id)
         }
     }
 
@@ -4563,6 +6004,841 @@ mod tests {
         .unwrap();
         assert_eq!(p.background_refresh_enabled, Some(true));
         assert_eq!(p.background_refresh_interval_minutes, Some(120));
+    }
+
+    #[test]
+    fn round5_m11_alert_cleanup_revision_and_seq_ordering() {
+        // 1) query_source_changed：展示/代理/定价等非源变更返回 false；源/凭据/套餐变体/base_url 变更返回 true
+        let base = entry("r5-m11-src");
+        let mut cosmetic = base.clone();
+        cosmetic.name = "改名".into();
+        cosmetic.enabled = false;
+        cosmetic.use_proxy = true;
+        cosmetic.console_url = Some("https://example.com/console".into());
+        cosmetic.primary_metric = quota_core::PrimaryMetric::Amount;
+        cosmetic.avatar = Some("claude".into());
+        assert!(!query_source_changed(&base, &cosmetic));
+
+        let mut diff_kind = base.clone();
+        diff_kind.kind = ProviderKind::Native {
+            provider: "kimi".into(),
+        };
+        assert!(query_source_changed(&base, &diff_kind));
+
+        let mut diff_variant = base.clone();
+        diff_variant.plan_variant = PlanVariant::Weekly;
+        assert!(query_source_changed(&base, &diff_variant));
+
+        let mut agy = base.clone();
+        agy.kind = ProviderKind::Native {
+            provider: "antigravity".into(),
+        };
+        let mut agy_cli = agy.clone();
+        agy_cli.prefer_antigravity_cli = true;
+        assert!(query_source_changed(&agy, &agy_cli));
+
+        let mut diff_url = base.clone();
+        diff_url.base_url = Some("https://api.example.com".into());
+        assert!(query_source_changed(&base, &diff_url));
+
+        let mut diff_key1 = base.clone();
+        diff_key1.api_key_enc = Some("v1:aaa".into());
+        assert!(query_source_changed(&base, &diff_key1));
+
+        let mut diff_key2 = base.clone();
+        diff_key2.api_key2_enc = Some("v1:bbb".into());
+        assert!(query_source_changed(&base, &diff_key2));
+
+        // 2) clear_balance_alerts_for_entries 仅清理指定条目，clear_all_entries_quietly 清空磁盘全局状态
+        let dir = std::env::temp_dir().join(format!("qt-r5-m11-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let alert_path = dir.join("alert_state.json");
+        let id_target = "r5-m11-clear-target";
+        let id_keep = "r5-m11-clear-keep";
+
+        for pid in [id_target, id_keep] {
+            crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .remove(pid);
+            crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .remove(pid);
+            let mut low_w = UsageData {
+                used: Some(92.0),
+                total: None,
+                unit: Some("%".into()),
+                plan_name: Some("Antigravity（Claude · week）".into()),
+                ..Default::default()
+            };
+            low_w.extra = Some(serde_json::json!({
+                "window_key_contract": "quota-core/v1",
+                "window_key": format!("Antigravity::{pid}::week"),
+            }));
+            let action = evaluate_and_commit_balance_alert(
+                &alert_path,
+                "",
+                &entry(pid),
+                None,
+                None,
+                &[low_w],
+                20,
+                90,
+            );
+            assert!(matches!(action, BalanceAlertAction::LowNotify { .. }));
+        }
+
+        clear_balance_alerts_for_entries(&alert_path, &[id_target]);
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(id_target)
+        );
+        assert!(
+            !crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .contains_key(id_target)
+        );
+        assert!(
+            crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(id_keep)
+        );
+        let after_partial = crate::alert_state::AlertState::load(&alert_path);
+        assert!(!after_partial.low_balance.contains(id_target));
+        assert!(!after_partial.low_windows.contains_key(id_target));
+        assert!(after_partial.low_balance.contains(id_keep));
+
+        clear_balance_alerts_for_entries(&alert_path, &[id_keep]);
+
+        let all_alert_path = dir.join("alert_state_all.json");
+        let mut seeded_all = crate::alert_state::AlertState::default();
+        seeded_all.low_balance.insert("r5-m11-all-1".into());
+        seeded_all
+            .low_windows
+            .entry("r5-m11-all-1".into())
+            .or_default()
+            .insert("w0".into());
+        seeded_all.save(&all_alert_path).unwrap();
+        crate::alert_state::transact(|tx| tx.clear_all_entries_quietly(&all_alert_path, ""));
+        let wiped = crate::alert_state::AlertState::load(&all_alert_path);
+        assert!(wiped.low_balance.is_empty());
+        assert!(wiped.low_windows.is_empty());
+        assert!(wiped.pending_recovery.is_empty());
+
+        // 3) commit_refetch_result_with_live_check：revision 递增 / bump_all / 非 live / 旧序号乱序提交均拒绝且零副作用
+        let commit_dir = dir.join("commit-sandbox");
+        let paths = crate::state::DataPaths::new(Some(commit_dir.clone())).unwrap();
+        let commit_guard = crate::state::commit_guard_for_path(paths.root());
+        let catalog = quota_core::load_effective(paths.root());
+        let vault = quota_core::Vault::open(&InMemoryStore::new()).unwrap();
+        let engine = quota_core::QueryEngine::with_default_client().unwrap();
+        let state = AppState {
+            mode: quota_core::RuntimeMode::Installed {
+                data_dir: Some(commit_dir),
+            },
+            engine: std::sync::RwLock::new(engine),
+            vault,
+            paths,
+            settings: std::sync::RwLock::new(crate::settings::Settings::default()),
+            results: std::sync::RwLock::new(std::collections::HashMap::new()),
+            commit_guard,
+            resolved_theme: std::sync::RwLock::new(false),
+            update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
+            last_peak: std::sync::RwLock::new(std::collections::HashMap::new()),
+            catalog: std::sync::RwLock::new(catalog),
+            catalog_updating: std::sync::atomic::AtomicBool::new(false),
+            history: std::sync::Mutex::new(quota_core::HistoryStore::open_in_memory().unwrap()),
+        };
+
+        let pid = "r5-m11-commit-p";
+        crate::state::LOW_BALANCE_NOTIFIED
+            .lock()
+            .unwrap()
+            .remove(pid);
+        crate::state::LOW_BALANCE_WINDOWS
+            .lock()
+            .unwrap()
+            .remove(pid);
+        let low_row = UsageData {
+            used: Some(92.0),
+            total: None,
+            unit: Some("%".into()),
+            plan_name: Some("Antigravity".into()),
+            extra: Some(serde_json::json!({
+                "window_key_contract": "quota-core/v1",
+                "window_key": format!("Antigravity::{pid}::week"),
+            })),
+            ..Default::default()
+        };
+
+        // 3a) bump_entry_rev 使旧 ticket 失效
+        let stale_ticket = state.commit_guard.tracker.issue_ticket(pid);
+        state.commit_guard.tracker.bump_entry_rev(pid, false);
+        assert!(
+            commit_refetch_result_with_live_check(
+                &state,
+                &entry(pid),
+                Ok(vec![low_row.clone()]),
+                stale_ticket,
+                || true,
+            )
+            .is_err()
+        );
+
+        // 3b) bump_all 使所有未提交 ticket 失效
+        let bumped_all_ticket = state.commit_guard.tracker.issue_ticket(pid);
+        state.commit_guard.tracker.bump_all();
+        assert!(
+            commit_refetch_result_with_live_check(
+                &state,
+                &entry(pid),
+                Ok(vec![low_row.clone()]),
+                bumped_all_ticket,
+                || true,
+            )
+            .is_err()
+        );
+
+        // 3c) 条目已被删除（still_live_fn 返回 false）
+        let dead_ticket = state.commit_guard.tracker.issue_ticket(pid);
+        assert!(
+            commit_refetch_result_with_live_check(
+                &state,
+                &entry(pid),
+                Ok(vec![low_row.clone()]),
+                dead_ticket,
+                || false,
+            )
+            .is_err()
+        );
+        assert!(state.results.read().unwrap().is_empty());
+        assert!(
+            state
+                .history
+                .lock()
+                .unwrap()
+                .export_rows()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(pid)
+        );
+        assert!(
+            crate::alert_state::AlertState::load(&state.paths.alert_state())
+                .low_balance
+                .is_empty()
+        );
+
+        // 3d) 并发乱序：ticket_new 先提交健康数据后，迟到的 ticket_old 不得覆盖结果、写历史或触发告警
+        let ticket_old = state.commit_guard.tracker.issue_ticket(pid);
+        let ticket_new = state.commit_guard.tracker.issue_ticket(pid);
+        let healthy_row = UsageData {
+            used: Some(30.0),
+            total: Some(100.0),
+            unit: Some("%".into()),
+            plan_name: Some("Antigravity".into()),
+            ..Default::default()
+        };
+        let (outcome_new, action_new) = commit_refetch_result_with_live_check(
+            &state,
+            &entry(pid),
+            Ok(vec![healthy_row]),
+            ticket_new,
+            || true,
+        )
+        .expect("新序号应成功提交");
+        assert!(outcome_new.ok);
+        assert!(matches!(
+            action_new,
+            None | Some(BalanceAlertAction::Silent)
+        ));
+
+        assert!(
+            commit_refetch_result_with_live_check(
+                &state,
+                &entry(pid),
+                Ok(vec![low_row]),
+                ticket_old,
+                || true,
+            )
+            .is_err(),
+            "迟到旧序号不得反超已提交的新结果"
+        );
+        let persisted = state.results.read().unwrap().get(pid).cloned().unwrap();
+        assert_eq!(persisted.data.unwrap()[0].used, Some(30.0));
+        assert_eq!(
+            state.history.lock().unwrap().export_rows().unwrap().len(),
+            1
+        );
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(pid)
+        );
+        assert!(
+            crate::state::LOW_BALANCE_WINDOWS
+                .lock()
+                .unwrap()
+                .get(pid)
+                .is_none()
+        );
+        assert!(
+            crate::alert_state::AlertState::load(&state.paths.alert_state())
+                .low_balance
+                .is_empty()
+        );
+
+        clear_balance_alerts_for_entries(&state.paths.alert_state(), &[pid]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_sandbox_state(root: &std::path::Path) -> std::sync::Arc<AppState> {
+        let paths = crate::state::DataPaths::new(Some(root.to_path_buf())).unwrap();
+        let commit_guard = crate::state::commit_guard_for_path(paths.root());
+        let catalog = quota_core::load_effective(paths.root());
+        let vault = quota_core::Vault::open(&InMemoryStore::new()).unwrap();
+        let engine = quota_core::QueryEngine::with_default_client().unwrap();
+        std::sync::Arc::new(AppState {
+            mode: quota_core::RuntimeMode::Installed {
+                data_dir: Some(root.to_path_buf()),
+            },
+            engine: std::sync::RwLock::new(engine),
+            vault,
+            paths,
+            settings: std::sync::RwLock::new(crate::settings::Settings::default()),
+            results: std::sync::RwLock::new(std::collections::HashMap::new()),
+            commit_guard,
+            resolved_theme: std::sync::RwLock::new(false),
+            update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
+            last_peak: std::sync::RwLock::new(std::collections::HashMap::new()),
+            catalog: std::sync::RwLock::new(catalog),
+            catalog_updating: std::sync::atomic::AtomicBool::new(false),
+            history: std::sync::Mutex::new(quota_core::HistoryStore::open_in_memory().unwrap()),
+        })
+    }
+
+    #[test]
+    fn merge_import_keeps_the_pending_low_edge_for_the_local_source() {
+        let id = "merge-pending-low";
+        let bundle_path = transfer_path(id, "merge.qtray-export");
+        let root = bundle_path.parent().unwrap();
+        let state = make_sandbox_state(root);
+        let local = antigravity_entry(id);
+        AppConfig {
+            providers: vec![local.clone()],
+            ..Default::default()
+        }
+        .save(&state.paths.config())
+        .unwrap();
+
+        let mut archived = local.clone();
+        archived.prefer_antigravity_cli = true;
+        quota_core::export_config_to_path_with_options(
+            &AppConfig {
+                providers: vec![archived, entry("merge-pending-low-added")],
+                ..Default::default()
+            },
+            &state.vault,
+            None,
+            None,
+            &quota_core::ExportOptions::Convenient,
+            &bundle_path,
+        )
+        .unwrap();
+
+        let low_row = UsageData {
+            used: Some(92.0),
+            unit: Some("%".into()),
+            plan_name: Some("Antigravity（Claude · week）".into()),
+            extra: Some(serde_json::json!({
+                "window_key_contract": "quota-core/v1",
+                "window_key": "Antigravity::merge-pending-low::week",
+            })),
+            ..Default::default()
+        };
+        let sample = |ticket| {
+            commit_refetch_result_with_live_check(
+                &state,
+                &local,
+                Ok(vec![low_row.clone()]),
+                ticket,
+                || true,
+            )
+        };
+        let ticket = state.commit_guard.tracker.issue_ticket(id);
+        assert_eq!(
+            sample(ticket).unwrap().1,
+            Some(BalanceAlertAction::LowNotify {
+                remaining_percent: 8.0
+            }),
+        );
+
+        apply_import_at_with_barrier(&state, &bundle_path, &quota_core::ImportOptions::default())
+            .unwrap();
+        let after = AppConfig::load(&state.paths.config()).unwrap();
+        assert_eq!(after.providers.len(), 2);
+        assert_eq!(after.providers[0], local, "合并冲突以本机来源为准");
+        assert!(sample(ticket).is_err(), "导入仍使旧查询票据失效");
+        assert!(!deliver_pending_balance_alert(
+            &state.commit_guard,
+            &state.paths,
+            id,
+            ticket,
+            |_| panic!("导入前的送达票据已作废"),
+        ));
+        {
+            let _barrier = state.commit_guard.barrier.write().unwrap();
+            let notices = take_balance_alerts_locked(&state.commit_guard, &state.paths);
+            assert_eq!(notices.len(), 1, "合并不能吞掉本机已记录的待发低额");
+            assert_eq!(notices[0].provider_id, id);
+            assert_eq!(notices[0].kind, BalanceNoticeKind::LowBalance);
+            assert_eq!(notices[0].seq, Some(ticket.seq));
+            assert!(take_balance_alerts_locked(&state.commit_guard, &state.paths).is_empty());
+        }
+        assert_eq!(
+            sample(state.commit_guard.tracker.issue_ticket(id))
+                .unwrap()
+                .1,
+            Some(BalanceAlertAction::Silent),
+            "本机源未变，下一次低额不能重复通知",
+        );
+
+        clear_balance_alerts_for_entries(&state.paths.alert_state(), &[id]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn round6_barrier_after_ticket_clear_and_overwrite_import_serialized() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = std::env::temp_dir().join(format!("qt-r6-barrier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A) clear_all_data_with_barrier 与刚过 accept_and_commit 的在途提交通过 barrier 严格串行，且后清空不留残片
+        let clear_dir = dir.join("clear-barrier");
+        let state_a = make_sandbox_state(&clear_dir);
+        let pid_a = "r6-m7-clear-a";
+        let low_row_a = UsageData {
+            used: Some(93.0),
+            total: None,
+            unit: Some("%".into()),
+            plan_name: Some("Antigravity（Claude · week）".into()),
+            extra: Some(serde_json::json!({
+                "window_key_contract": "quota-core/v1",
+                "window_key": format!("Antigravity::{pid_a}::week"),
+            })),
+            ..Default::default()
+        };
+        AppConfig {
+            providers: vec![entry(pid_a)],
+            custom_models: Default::default(),
+        }
+        .save(&state_a.paths.config())
+        .unwrap();
+        clear_balance_alerts_for_entries(&state_a.paths.alert_state(), &[pid_a]);
+
+        let ticket_a = state_a.commit_guard.tracker.issue_ticket(pid_a);
+        let entered_a = Arc::new(Barrier::new(2));
+        let release_a = Arc::new(Barrier::new(2));
+        let clear_done_a = Arc::new(AtomicBool::new(false));
+        let (commit_res_a, clear_res_a) = std::thread::scope(|s| {
+            let st1 = Arc::clone(&state_a);
+            let e1 = Arc::clone(&entered_a);
+            let r1 = Arc::clone(&release_a);
+            let row1 = low_row_a.clone();
+            let t1 = s.spawn(move || {
+                commit_refetch_result_with_hook(
+                    &st1,
+                    &entry(pid_a),
+                    Ok(vec![row1]),
+                    ticket_a,
+                    || true,
+                    || {
+                        e1.wait();
+                        r1.wait();
+                    },
+                )
+            });
+
+            entered_a.wait();
+            let st2 = Arc::clone(&state_a);
+            let cd = Arc::clone(&clear_done_a);
+            let t2 = s.spawn(move || {
+                let res = clear_all_data_with_barrier(&st2);
+                cd.store(true, Ordering::SeqCst);
+                res
+            });
+
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(
+                !clear_done_a.load(Ordering::SeqCst),
+                "在途提交持 barrier.read 期间 clear_all_data 必须阻塞排队"
+            );
+            release_a.wait();
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert!(commit_res_a.is_ok());
+        assert!(clear_res_a.is_ok());
+        assert!(state_a.results.read().unwrap().is_empty());
+        assert!(
+            state_a
+                .history
+                .lock()
+                .unwrap()
+                .export_rows()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            AppConfig::load(&state_a.paths.config())
+                .unwrap()
+                .providers
+                .is_empty()
+        );
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(pid_a)
+        );
+        assert!(
+            crate::alert_state::AlertState::load(&state_a.paths.alert_state())
+                .low_balance
+                .is_empty()
+        );
+
+        // 反向先后：先 clear 后到达的旧票据必须被 epoch 拒绝且零副作用
+        let stale_after_clear = state_a.commit_guard.tracker.issue_ticket(pid_a);
+        clear_all_data_with_barrier(&state_a).unwrap();
+        assert!(
+            commit_refetch_result_with_live_check(
+                &state_a,
+                &entry(pid_a),
+                Ok(vec![low_row_a]),
+                stale_after_clear,
+                || true,
+            )
+            .is_err()
+        );
+        assert!(state_a.results.read().unwrap().is_empty());
+
+        // B) Overwrite 导入持 barrier.write 与刚过 accept_and_commit 的在途提交严格串行，导入后无幽灵告警与残留结果
+        let import_dir = dir.join("overwrite-barrier");
+        let state_b = make_sandbox_state(&import_dir);
+        let pid_old = "r6-m7-old";
+        let pid_imported = "r6-m7-imported";
+        let bundle_path = dir.join("overwrite.qtray-export");
+        let import_cfg = AppConfig {
+            providers: vec![entry(pid_imported)],
+            custom_models: Default::default(),
+        };
+        quota_core::export_config_to_path_with_options(
+            &import_cfg,
+            &state_b.vault,
+            Some(&[]),
+            None,
+            &quota_core::ExportOptions::Convenient,
+            &bundle_path,
+        )
+        .unwrap();
+        AppConfig {
+            providers: vec![entry(pid_old)],
+            custom_models: Default::default(),
+        }
+        .save(&state_b.paths.config())
+        .unwrap();
+        clear_balance_alerts_for_entries(&state_b.paths.alert_state(), &[pid_old, pid_imported]);
+
+        let low_row_old = UsageData {
+            used: Some(94.0),
+            total: None,
+            unit: Some("%".into()),
+            plan_name: Some("Antigravity（Claude · week）".into()),
+            extra: Some(serde_json::json!({
+                "window_key_contract": "quota-core/v1",
+                "window_key": format!("Antigravity::{pid_old}::week"),
+            })),
+            ..Default::default()
+        };
+        let ticket_old = state_b.commit_guard.tracker.issue_ticket(pid_old);
+        let entered_b = Arc::new(Barrier::new(2));
+        let release_b = Arc::new(Barrier::new(2));
+        let import_done_b = Arc::new(AtomicBool::new(false));
+        let overwrite_opts = quota_core::ImportOptions {
+            password: None,
+            strategy: quota_core::ImportStrategy::Overwrite,
+        };
+        let (commit_res_b, import_res_b) = std::thread::scope(|s| {
+            let st1 = Arc::clone(&state_b);
+            let e1 = Arc::clone(&entered_b);
+            let r1 = Arc::clone(&release_b);
+            let row1 = low_row_old.clone();
+            let t1 = s.spawn(move || {
+                commit_refetch_result_with_hook(
+                    &st1,
+                    &entry(pid_old),
+                    Ok(vec![row1]),
+                    ticket_old,
+                    || true,
+                    || {
+                        e1.wait();
+                        r1.wait();
+                    },
+                )
+            });
+
+            entered_b.wait();
+            let st2 = Arc::clone(&state_b);
+            let bp = &bundle_path;
+            let opts = &overwrite_opts;
+            let id_flag = Arc::clone(&import_done_b);
+            let t2 = s.spawn(move || {
+                let res = apply_import_at_with_barrier(&st2, bp, opts);
+                id_flag.store(true, Ordering::SeqCst);
+                res
+            });
+
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(
+                !import_done_b.load(Ordering::SeqCst),
+                "在途提交持 barrier.read 期间 Overwrite 导入必须阻塞排队"
+            );
+            release_b.wait();
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert!(commit_res_b.is_ok());
+        assert!(import_res_b.is_ok());
+        let cfg_after_import = AppConfig::load(&state_b.paths.config()).unwrap();
+        assert_eq!(cfg_after_import.providers.len(), 1);
+        assert_eq!(cfg_after_import.providers[0].id, pid_imported);
+        assert!(state_b.results.read().unwrap().is_empty());
+        assert!(
+            state_b
+                .history
+                .lock()
+                .unwrap()
+                .export_rows()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(pid_old)
+        );
+        assert!(
+            crate::alert_state::AlertState::load(&state_b.paths.alert_state())
+                .low_balance
+                .is_empty()
+        );
+
+        // C) save_snapshots_serialized：读 results 与写盘同受 snapshot_lock 串行保护，并发递增写入不回退，孤儿条目不落盘
+        let snap_dir = dir.join("snap-lock");
+        let state_c = make_sandbox_state(&snap_dir);
+        let pid_snap = "r6-l4-snap";
+        let pid_orphan = "r6-l4-orphan";
+        AppConfig {
+            providers: vec![entry(pid_snap)],
+            custom_models: Default::default(),
+        }
+        .save(&state_c.paths.config())
+        .unwrap();
+        {
+            let snap_hold = state_c
+                .commit_guard
+                .snapshot_lock
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            {
+                let mut res = state_c.results.write().unwrap();
+                res.insert(
+                    pid_snap.into(),
+                    EntryState {
+                        data: Some(vec![UsageData {
+                            used: Some(10.0),
+                            unit: Some("%".into()),
+                            ..Default::default()
+                        }]),
+                        at: Some(1_000),
+                        error: None,
+                    },
+                );
+                res.insert(
+                    pid_orphan.into(),
+                    EntryState {
+                        data: Some(vec![UsageData {
+                            used: Some(50.0),
+                            unit: Some("%".into()),
+                            ..Default::default()
+                        }]),
+                        at: Some(1_000),
+                        error: None,
+                    },
+                );
+            }
+            std::thread::scope(|s| {
+                let st_bg = Arc::clone(&state_c);
+                let writer = s.spawn(move || save_snapshots_serialized(&st_bg));
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                // 在持 snapshot_lock 期间 results 单调推进到 v2，释放锁后排队写盘应直接写最新 v2
+                state_c.results.write().unwrap().insert(
+                    pid_snap.into(),
+                    EntryState {
+                        data: Some(vec![UsageData {
+                            used: Some(20.0),
+                            unit: Some("%".into()),
+                            ..Default::default()
+                        }]),
+                        at: Some(2_000),
+                        error: None,
+                    },
+                );
+                drop(snap_hold);
+                writer.join().unwrap();
+            });
+        }
+        let persisted_snaps = crate::snapshot::Snapshots::load(&state_c.paths.snapshot());
+        assert_eq!(persisted_snaps.entries.len(), 1);
+        let snap_entry = persisted_snaps.entries.get(pid_snap).unwrap();
+        assert_eq!(snap_entry.at, 2_000);
+        assert_eq!(snap_entry.data[0].used, Some(20.0));
+        assert!(!persisted_snaps.entries.contains_key(pid_orphan));
+
+        // D) M6：ephemeral_identity: true 的临时无名行不进入低额/恢复/tracked 告警状态机
+        let ephem_low = UsageData {
+            used: Some(98.0),
+            total: None,
+            unit: Some("%".into()),
+            plan_name: Some("Antigravity（anon-0 · week）".into()),
+            ephemeral_identity: Some(true),
+            ..Default::default()
+        };
+        let ephem_high = UsageData {
+            used: Some(1.0),
+            total: None,
+            unit: Some("%".into()),
+            plan_name: Some("Antigravity（anon-1 · week）".into()),
+            ephemeral_identity: Some(true),
+            ..Default::default()
+        };
+        assert!(low_balance_breach(std::slice::from_ref(&ephem_low), 20).is_none());
+        assert!(balance_recovery_reached(std::slice::from_ref(&ephem_high), 80).is_none());
+        let tracked = std::collections::BTreeSet::from(["Antigravity::claude::week".to_string()]);
+        let (act_ephem, next_ephem) = resolve_balance_alert_with_tracked(
+            true,
+            &tracked,
+            None,
+            &[ephem_low, ephem_high],
+            20,
+            95,
+            &antigravity_entry("fixture").kind,
+        );
+        assert_eq!(act_ephem, BalanceAlertAction::Silent);
+        assert_eq!(next_ephem, tracked);
+        let recovered_real = UsageData {
+            used: Some(2.0),
+            total: None,
+            unit: Some("%".into()),
+            plan_name: Some("Antigravity（Claude · week）".into()),
+            extra: Some(serde_json::json!({
+                "window_key_contract": "quota-core/v1",
+                "window_key": "Antigravity::claude::week",
+            })),
+            ..Default::default()
+        };
+        let (act_rec, next_rec) = resolve_balance_alert_with_tracked(
+            true,
+            &tracked,
+            None,
+            &[recovered_real],
+            20,
+            95,
+            &antigravity_entry("fixture").kind,
+        );
+        assert!(matches!(act_rec, BalanceAlertAction::Recovered { .. }));
+        assert!(next_rec.is_empty());
+
+        // Worker 的较新成功采样只写历史，不能吃掉较早发出的唯一可见结果。
+        let source = entry("r7-worker-history-only");
+        AppConfig {
+            providers: vec![source.clone()],
+            ..Default::default()
+        }
+        .save(&state_c.paths.config())
+        .unwrap();
+        let id = &source.id;
+        let foreground = state_c.commit_guard.tracker.issue_ticket(id);
+        let worker = state_c.commit_guard.tracker.issue_ticket(id);
+        let worker_rows = [UsageData {
+            used: Some(55.0),
+            unit: Some("%".into()),
+            ..Default::default()
+        }];
+        let mut fresh = Vec::new();
+        {
+            let history = state_c.history.lock().unwrap();
+            assert_eq!(
+                crate::background::commit_background_entry_result(
+                    crate::background::BackgroundCommitJob {
+                        guard: &state_c.commit_guard,
+                        paths: &state_c.paths,
+                        history: &history,
+                        baseline_entry: &source,
+                        ticket: worker,
+                        data: &worker_rows,
+                        at: 1_760_000_000_000,
+                    },
+                    || true,
+                    &mut fresh
+                ),
+                crate::background::BackgroundCommitOutcome::Committed {
+                    alert_evaluated: false,
+                }
+            );
+        }
+        let (displayed, action) = commit_refetch_result_with_live_check(
+            &state_c,
+            &source,
+            Ok(vec![UsageData {
+                used: Some(90.0),
+                unit: Some("%".into()),
+                ..Default::default()
+            }]),
+            foreground,
+            || true,
+        )
+        .expect("后台历史提交不应拒绝前台可见结果");
+        assert_eq!(displayed.data.unwrap()[0].used, Some(90.0));
+        assert_eq!(
+            action,
+            Some(BalanceAlertAction::LowNotify {
+                remaining_percent: 10.0,
+            })
+        );
+        let history = state_c.history.lock().unwrap().export_rows().unwrap();
+        assert_eq!(history.len(), 1, "前台旧样本不能覆盖 Worker 历史");
+        assert_eq!(history[0].used, Some(55.0));
+        clear_balance_alerts_for_entries(&state_c.paths.alert_state(), &[id]);
+
+        clear_balance_alerts_for_entries(&state_a.paths.alert_state(), &[pid_a]);
+        clear_balance_alerts_for_entries(&state_b.paths.alert_state(), &[pid_old, pid_imported]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 /// 将用户预览过的无凭据 AI 诊断包原子写入保存对话框选定路径。

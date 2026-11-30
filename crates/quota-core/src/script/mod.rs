@@ -267,6 +267,11 @@ fn parse_usage_output(json: &str) -> Result<Vec<UsageData>, QueryError> {
                 .and_then(Value::as_str)
                 .map(std::borrow::ToOwned::to_owned)
         };
+        let mut extra = obj.get("extra").cloned();
+        if let Some(Value::Object(map)) = extra.as_mut() {
+            // 脚本 `extra` 属于用户任意元数据，禁止激活核心历史保留键契约，防止改写既有脚本曲线
+            map.remove("window_key_contract");
+        }
         let data = UsageData {
             plan_name: text("plan_name"),
             total: num("total"),
@@ -276,7 +281,8 @@ fn parse_usage_output(json: &str) -> Result<Vec<UsageData>, QueryError> {
             reset_at: obj.get("reset_at").and_then(crate::provider::parse_int),
             is_valid: obj.get("is_valid").and_then(Value::as_bool),
             invalid_message: text("invalid_message"),
-            extra: obj.get("extra").cloned(),
+            extra,
+            ..Default::default()
         };
         // 与模板 check_extract 同语义：至少一个数值字段，防手误返回空壳
         if data.total.is_none() && data.used.is_none() && data.remaining.is_none() {
@@ -986,5 +992,28 @@ mod tests {
 
         // 合法脚本通过
         assert!(validate(&config(OK_SCRIPT)).is_ok());
+    }
+
+    /// 契约：脚本返回的 `extra.window_key` 与伪造契约字段不得改写历史窗口键，原用户附加字段照常保留。
+    #[test]
+    fn script_extra_window_key_does_not_override_history_key() {
+        let rows = parse_usage_output(
+            r#"{"plan_name":"weekly","remaining":10,"extra":{"window_key":"user-custom","window_key_contract":"quota-core/v1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(crate::window_key(&rows[0], 0), "weekly");
+        assert_eq!(
+            rows[0].extra.as_ref().unwrap().get("window_key"),
+            Some(&Value::String("user-custom".into()))
+        );
+        assert!(
+            rows[0]
+                .extra
+                .as_ref()
+                .unwrap()
+                .get("window_key_contract")
+                .is_none()
+        );
     }
 }

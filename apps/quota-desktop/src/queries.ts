@@ -1,5 +1,5 @@
 // React Query hooks：轮询调度（GUI-spec §3 查询调度在前端实现）。
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
@@ -8,6 +8,7 @@ import type { UpdateStateDto } from "./types";
 export const PROVIDERS_CHANGED_EVENT = "providers-changed";
 /** 条目重排事件：各条目数据未变，只失效列表缓存（与后端常量成对）。 */
 export const PROVIDERS_REORDERED_EVENT = "providers-reordered";
+const PROVIDER_AVATAR_CHANGED_EVENT = "provider-avatar-changed";
 /** 定价目录更新成功事件：失效 native-metas（模型/价格随新目录刷新）；
  * 已打开编辑页保留草稿，仅提示重新打开可用新数据（spec §7）。 */
 export const CATALOG_CHANGED_EVENT = "pricing-catalog-changed";
@@ -25,18 +26,19 @@ export function invalidateDisplaySettingsCache(qc: QueryInvalidator) {
  * entryId 缺省时全量失效（配置导入等所有条目都可能变化的场景）；
  * 单条目变更（新增/编辑/启停/删除）只失效该条目的派生缓存，
  * 其余条目的查询继续沿用各自轮询周期，不陪查。 */
-export function invalidateProviderCaches(qc: QueryInvalidator, entryId?: string) {
+export function invalidateProviderCaches(
+  qc: QueryInvalidator & Pick<QueryClient, "cancelQueries">,
+  entryId?: string,
+) {
   void qc.invalidateQueries({ queryKey: ["providers"] });
   // 悬停面板多条目列表的整表状态：条目增删/启停/重命名会改变行集合与身份，
   // 即使余额本身未变也要重取（单条 provider-state 失效覆盖不到整表缓存）。
   void qc.invalidateQueries({ queryKey: ["provider-states"] });
-  if (entryId) {
-    void qc.invalidateQueries({ queryKey: ["provider", entryId] });
-    void qc.invalidateQueries({ queryKey: ["history", entryId] });
-  } else {
-    void qc.invalidateQueries({ queryKey: ["provider"] });
-    void qc.invalidateQueries({ queryKey: ["history"] });
-  }
+  const providerKey = entryId ? ["provider", entryId] : ["provider"];
+  // 首次查询尚无缓存时，单独失效会复用旧 Promise；旧配置的在途结果已无法通过后端验票。
+  void qc.cancelQueries({ queryKey: providerKey, predicate: (query) => query.state.data === undefined });
+  void qc.invalidateQueries({ queryKey: providerKey });
+  void qc.invalidateQueries({ queryKey: entryId ? ["history", entryId] : ["history"] });
   void qc.invalidateQueries({ queryKey: ["snapshots"] });
 }
 
@@ -46,10 +48,12 @@ export function useProviders() {
     const unlistenProviders = listen<string>(PROVIDERS_CHANGED_EVENT, (event) => {
       invalidateProviderCaches(qc, event.payload);
     });
-    // 重排只动顺序不动数据：仅列表失效，派生缓存继续沿用各自轮询周期
-    const unlistenReordered = listen(PROVIDERS_REORDERED_EVENT, () => {
+    // 重排和头像只影响列表显示，不重启余额查询。
+    const invalidateList = () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
-    });
+    };
+    const unlistenReordered = listen(PROVIDERS_REORDERED_EVENT, invalidateList);
+    const unlistenAvatar = listen(PROVIDER_AVATAR_CHANGED_EVENT, invalidateList);
     const unlistenImport = listen<number>("configuration-imported", () => {
       invalidateProviderCaches(qc);
       void qc.invalidateQueries({ queryKey: ["native-metas"] });
@@ -64,6 +68,7 @@ export function useProviders() {
       void Promise.all([
         unlistenProviders,
         unlistenReordered,
+        unlistenAvatar,
         unlistenImport,
         unlistenCatalog,
       ]).then((unlisten) => {
@@ -205,6 +210,8 @@ export function useHistories(ids: string[], spanMs: number) {
     const unlisten = listen<string>("provider-state-changed", (event) => {
       if (ids.includes(event.payload)) {
         void qc.invalidateQueries({ queryKey: ["history", event.payload] });
+        void qc.invalidateQueries({ queryKey: ["provider-states"] });
+        void qc.invalidateQueries({ queryKey: ["snapshots"] });
       }
     }).catch((err) => {
       console.error("provider-state-changed 多历史失效监听失败：", err);
@@ -223,13 +230,14 @@ export function useHistories(ids: string[], spanMs: number) {
   });
 }
 
-/** 后端任一查询完成后刷新对应共享结果视图。 */
+/** 后端任一查询完成后刷新对应共享结果与快照标签视图。 */
 export function useProviderStateEvents() {
   const qc = useQueryClient();
   useEffect(() => {
     const unlisten = listen<string>("provider-state-changed", () => {
       // 多条目列表的整表视图：一次事件可能对应任一条目
       void qc.invalidateQueries({ queryKey: ["provider-states"] });
+      void qc.invalidateQueries({ queryKey: ["snapshots"] });
     }).catch((err) => {
       console.error("provider-state-changed 事件监听失败：", err);
       return () => {};

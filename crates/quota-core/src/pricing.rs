@@ -1449,6 +1449,7 @@ mod tests {
             ("claude", "CNY"),
             ("codex", "CNY"),
             ("gemini", "CNY"),
+            ("antigravity", "CNY"),
             ("grok", "CNY"),
         ] {
             assert_eq!(default_currency(id), expect, "{id}");
@@ -1475,6 +1476,7 @@ mod tests {
             "claude",
             "codex",
             "gemini",
+            "antigravity",
             "grok",
         ]
         .into_iter()
@@ -1502,6 +1504,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -1769,6 +1772,7 @@ mod tests {
             pricing,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -1801,6 +1805,7 @@ mod tests {
             pricing,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）

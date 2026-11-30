@@ -90,6 +90,7 @@ fn window_row(usage: &Value, name: &str, field: &str, label: &str) -> Option<Usa
         is_valid: None,
         invalid_message: None,
         extra: None,
+        ..Default::default()
     })
 }
 

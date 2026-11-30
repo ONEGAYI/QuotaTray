@@ -490,11 +490,16 @@ body.qt-mobile-runtime .qt-usage-marker-readout { min-height: 112px; }
 .qt-provider-card.is-warning { border-color: color-mix(in srgb, var(--qt-warning) 52%, var(--qt-border)); }
 .qt-provider-card.has-balance-alert { border-color: color-mix(in srgb, var(--qt-danger) 58%, var(--qt-border)); }
 .qt-provider-card.is-disabled { opacity: .62; }
-.qt-provider-primary { display: grid; grid-template-columns: minmax(240px, 1fr) max-content max-content; min-height: 98px; align-items: center; gap: 20px; padding: 16px 18px 16px 27px; }
+/* 额度列给出 fit-content(300px) 弹性上限：普通 1–3 窗横向并排不换行，超长池名或宽屏多窗可折行不撑破卡片（#15） */
+.qt-provider-primary { display: grid; grid-template-columns: minmax(180px, 1fr) fit-content(300px) max-content; min-height: 98px; align-items: center; gap: 20px; padding: 16px 18px 16px 27px; }
 .qt-provider-identity { display: flex; min-width: 0; align-items: center; gap: 12px; }
 .qt-provider-heading { min-width: 0; }
 .qt-provider-name-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .qt-provider-name-row h2 { overflow: hidden; margin: 0; font-size: 17px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.qt-provider-source { position: relative; display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: var(--qt-radius-xs); background: var(--qt-surface-soft); color: var(--qt-text-soft); font-size: 12px; line-height: 1.4; white-space: nowrap; }
+.qt-provider-source svg { flex: none; }
+.qt-provider-source:focus-visible { outline: 2px solid var(--qt-accent); outline-offset: 2px; }
+.qt-provider-source.is-multiline::after { overflow-wrap: anywhere; text-align: left; }
 /* route 行 grid 同格叠放：label 与模型下拉常驻占位、hover 只切
    visibility——display 互切会让 primary 高度瞬时跳 ±9.5px（空 Tooltip
    壳 strut 与下拉框高度不同），压线悬停时形成 hover 自持震荡
@@ -505,19 +510,25 @@ body.qt-mobile-runtime .qt-usage-marker-readout { min-height: 112px; }
 .qt-provider-model-select { display: block; visibility: hidden; width: min(100%, 230px); min-height: 29px; padding-top: 3px; padding-bottom: 3px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .qt-provider-card:hover .qt-provider-route-label, .qt-provider-card:focus-within .qt-provider-route-label, .qt-provider-card.is-expanded .qt-provider-route-label { visibility: hidden; }
 .qt-provider-card:hover .qt-provider-model-select, .qt-provider-card:focus-within .qt-provider-model-select, .qt-provider-card.is-expanded .qt-provider-model-select { visibility: visible; }
-.qt-provider-balance { display: flex; width: 138px; justify-self: end; flex-direction: column; align-items: flex-end; text-align: right; }
-.qt-provider-balance span { color: var(--qt-text-soft); font-size: 12px; }
+/* 单窗与多窗共用弹性限宽与任意断行，防止超长无空格池名越界侵入左侧栏（#15） */
+.qt-provider-balance { display: flex; width: auto; min-width: min(138px, 100%); max-width: 100%; justify-self: end; flex-direction: column; align-items: flex-end; text-align: right; }
+.qt-provider-balance span { max-width: 100%; color: var(--qt-text-soft); font-size: 12px; overflow-wrap: anywhere; text-align: right; }
 .qt-provider-balance strong { display: inline-flex; align-items: baseline; gap: 4px; margin-top: 3px; color: var(--qt-text); font-size: 20px; font-variant-numeric: tabular-nums; letter-spacing: -.02em; white-space: nowrap; }
 .qt-provider-balance strong.is-alert { color: var(--qt-danger); }
 .qt-provider-balance small { color: var(--qt-text-soft); font-size: 11px; font-weight: 500; }
 /* 多窗口（如智谱 5h/周限/MCP）：窗口横向并排，倒计时贴各自数值左下 */
-.qt-provider-balance.is-multi { width: max-content; flex-direction: row; align-items: flex-start; justify-content: flex-end; gap: 16px; }
-.qt-balance-item { display: flex; flex-direction: column; align-items: flex-end; }
+.qt-provider-balance-col { display: flex; min-width: 0; max-width: 100%; flex-direction: column; align-items: flex-end; justify-self: end; gap: 7px; }
+.qt-provider-pool-tabs { max-width: 100%; overflow-x: auto; }
+.qt-provider-pool-select { width: auto; max-width: 100%; min-height: 30px; padding: 3px 26px 3px 9px; font-size: 12px; }
+.qt-provider-balance.is-multi { width: auto; max-width: 100%; min-width: 0; flex-direction: row; flex-wrap: wrap; align-items: flex-start; justify-content: flex-end; gap: 8px 16px; }
+.qt-balance-item { display: flex; min-width: 0; max-width: 100%; flex-direction: column; align-items: flex-end; }
+.qt-balance-item > span { max-width: 100%; overflow-wrap: anywhere; text-align: right; }
 .qt-balance-item strong { font-size: 17px; margin-top: 1px; }
 .qt-balance-reset { position: relative; align-self: flex-end; color: var(--qt-text-soft); font-size: 11px; font-variant-numeric: tabular-nums; }
 .qt-provider-meta { display: flex; flex-direction: column; align-items: flex-end; gap: 7px; color: var(--qt-text-soft); font-size: 12px; }
 .qt-provider-meta .qt-tooltip-anchor > span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .qt-provider-meta .is-warning { color: var(--qt-warning); }
+.qt-card-guide-btn { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
 .qt-details-toggle { display: none; align-items: center; gap: 3px; border: 0; padding: 3px 0; background: transparent; color: var(--qt-accent-strong); }
 .qt-provider-secondary { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 18px; max-height: 0; padding: 0 18px; overflow: hidden; border-top: 1px solid transparent; opacity: 0; transition: max-height var(--qt-dur-4) ease, padding var(--qt-dur-4) ease, opacity var(--qt-dur-2) ease, border-color var(--qt-dur-4) ease; }
 .qt-provider-card:hover .qt-provider-secondary, .qt-provider-card:focus-within .qt-provider-secondary, .qt-provider-card.is-expanded .qt-provider-secondary { max-height: 1400px; padding-top: 12px; padding-bottom: 12px; overflow: visible; border-top-color: var(--qt-border); opacity: 1; }
@@ -546,6 +557,8 @@ body.qt-mobile-runtime .qt-usage-marker-readout { min-height: 112px; }
 }
 .qt-provider-error .qt-provider-error-copy svg { width: 13px; height: 13px; }
 .qt-provider-error .qt-provider-error-copy:hover { color: var(--qt-text); }
+.qt-provider-error-guide { margin-top: 8px; }
+.qt-provider-error-guide .qt-btn { min-height: 30px; padding: 5px 10px; font-size: 12px; }
 .qt-provider-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
 .qt-provider-actions .qt-btn { min-height: 32px; padding: 6px 8px; font-size: 12px; }
 .qt-provider-menu-anchor { position: relative; }
@@ -554,10 +567,13 @@ body.qt-mobile-runtime .qt-usage-marker-readout { min-height: 112px; }
 .qt-provider-feedback { padding: 7px 18px; border-top: 1px solid var(--qt-border); background: var(--qt-accent-soft); color: var(--qt-accent-strong); font-size: 12px; }
 
 @media (max-width: 700px) {
-  .qt-provider-primary { grid-template-columns: minmax(210px, 1fr) auto; gap: 13px; }
-  .qt-provider-meta { grid-column: 1 / -1; flex-direction: row; align-items: center; justify-content: space-between; }
+  .qt-provider-primary { grid-template-columns: minmax(0, 1fr) fit-content(52%); gap: 13px; }
+  .qt-provider-balance { min-width: 0; }
+  .qt-provider-meta { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
   .qt-details-toggle { display: inline-flex; }
   .qt-provider-secondary { grid-template-columns: 1fr; gap: 10px; }
+  .qt-provider-card:not(.is-expanded) .qt-provider-secondary { visibility: hidden; pointer-events: none; }
+  .qt-provider-card.is-expanded .qt-provider-secondary { visibility: visible; pointer-events: auto; }
   .qt-provider-card:hover .qt-provider-secondary, .qt-provider-card:focus-within .qt-provider-secondary { max-height: 0; padding-top: 0; padding-bottom: 0; border-top-color: transparent; opacity: 0; }
   .qt-provider-card.is-expanded .qt-provider-secondary { max-height: 1400px; padding-top: 12px; padding-bottom: 12px; overflow: visible; border-top-color: var(--qt-border); opacity: 1; }
   .qt-provider-card:hover .qt-provider-route-label, .qt-provider-card:focus-within .qt-provider-route-label { visibility: visible; }
@@ -568,12 +584,22 @@ body.qt-mobile-runtime .qt-usage-marker-readout { min-height: 112px; }
 }
 
 @media (max-width: 560px) {
-  .qt-provider-primary { grid-template-columns: 1fr; }
-  .qt-provider-balance { width: auto; justify-self: stretch; align-items: flex-start; padding-left: 54px; text-align: left; }
-  .qt-provider-balance.is-multi { justify-content: flex-start; }
-  .qt-provider-meta { padding-left: 54px; }
+  .qt-provider-primary { grid-template-columns: minmax(0, 1fr); }
+  .qt-provider-balance-col { min-width: 0; max-width: 100%; justify-self: stretch; align-items: flex-start; padding-left: 54px; }
+  .qt-provider-balance { width: 100%; min-width: 0; max-width: 100%; justify-self: stretch; align-items: flex-start; padding-left: 54px; text-align: left; }
+  .qt-provider-balance span { text-align: left; }
+  .qt-provider-balance-col .qt-provider-balance { padding-left: 0; }
+  .qt-provider-balance.is-multi { width: 100%; flex-wrap: wrap; justify-content: flex-start; gap: 8px 16px; }
+  .qt-balance-item { align-items: flex-start; text-align: left; }
+  .qt-balance-item > span { text-align: left; }
+  .qt-provider-meta { padding-left: 0; }
+  .qt-provider-meta .qt-tooltip-anchor > span { white-space: normal; }
   .qt-provider-prices { grid-template-columns: 1fr; }
   .qt-provider-actions { flex-wrap: wrap; }
+}
+@media (max-width: 420px) {
+  .qt-provider-balance-col,
+  .qt-provider-balance { padding-left: 0; }
 }
 
 .qt-btn {
@@ -1468,7 +1494,7 @@ body.qt-mobile-runtime .qt-native-picker-option { min-height: 48px; }
    .qt-page-tabs::before），独立成行链接（qt-settings-manual-link）直接
    撑到 44px。桌面不受本段影响。 */
 body.qt-mobile-runtime .qt-select { min-height: 44px; }
-body.qt-mobile-runtime .qt-segmented button { min-height: 44px; }
+body.qt-mobile-runtime .qt-segmented button { min-height: 44px; min-width: 44px; }
 /* 试查回退 toast 关闭钮（#137 T-23）：移动端直接加高（视觉即热区，
    T-010 定案同款），小卡警告随之撑高属预期 */
 body.qt-mobile-runtime .qt-fallback-toast-close { width: 44px; height: 44px; }
@@ -1551,6 +1577,17 @@ body.qt-mobile-runtime .qt-usage-chart-head { flex-flow: row wrap; align-items: 
 
 /* 官方模型资料：卡片正文与编辑页均提供完整触摸命中区。 */
 body.qt-mobile-runtime .qt-pricing-provenance .qt-btn { min-height: 44px; min-width: 44px; }
+/* 主页卡片配置指引入口（T-010/T-012）：meta 行避开相邻 详情 钮用直接加高，错误区按钮同理 44px；补触摸按压态与折叠区 Tab 隔离。 */
+body.qt-mobile-runtime .qt-provider-meta { flex-wrap: wrap; gap: 6px 12px; }
+body.qt-mobile-runtime .qt-card-guide-btn { min-height: 44px; padding: 0 8px; }
+body.qt-mobile-runtime .qt-card-guide-btn::before { content: none; }
+body.qt-mobile-runtime .qt-card-guide-btn:not(:disabled):active,
+body.qt-mobile-runtime .qt-guide-link:not(:disabled):active,
+body.qt-mobile-runtime .qt-details-toggle:not(:disabled):active { opacity: .72; }
+body.qt-mobile-runtime .qt-provider-error-guide .qt-btn { min-height: 44px; }
+body.qt-mobile-runtime .qt-provider-pool-select { min-height: 44px; }
+body.qt-mobile-runtime .qt-provider-card:not(.is-expanded) .qt-provider-secondary { visibility: hidden; pointer-events: none; }
+body.qt-mobile-runtime .qt-provider-card.is-expanded .qt-provider-secondary { visibility: visible; pointer-events: auto; }
 
 /* ---- 条目头像（自定义更换） ----------------------------------------
  * 卡片用 ProviderAvatar（外层可交互壳 + 内层 chip + 遮罩与齿轮浮层）；

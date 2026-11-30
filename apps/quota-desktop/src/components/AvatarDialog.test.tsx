@@ -18,7 +18,6 @@ vi.mock("../i18n", () => ({
 vi.mock("../api", () => ({
   api: { setProviderAvatar: vi.fn(), prepareProviderAvatar: vi.fn() },
 }));
-vi.mock("../queries", () => ({ invalidateProviderCaches: vi.fn() }));
 vi.mock("./ui", async () => {
   const actual = await vi.importActual<typeof import("./ui")>("./ui");
   return {

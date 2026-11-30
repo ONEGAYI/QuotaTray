@@ -64,10 +64,14 @@ impl QueryEngine {
         Ok(Self::new(Arc::new(http), DEFAULT_TIMEOUT))
     }
 
-    /// 按条目的代理开关选择通道：开启但引擎无代理通道（未配全局
-    /// 端口）→ 确定性引导；其余走直连。
+    /// 按条目的代理开关选择通道：本机回环客户端平台始终直连且不受
+    /// `use_proxy` 门控；其余条目开启代理但未配全局端口 → 确定性引导。
     fn route_http(&self, entry: &ProviderEntry) -> Result<&dyn HttpClient, QueryError> {
-        if entry.use_proxy {
+        let local_only = matches!(
+            &entry.kind,
+            ProviderKind::Native { provider } if provider::is_local_client_provider(provider)
+        );
+        if entry.use_proxy && !local_only {
             self.http_proxied.as_deref().ok_or_else(|| {
                 QueryError::deterministic(
                     "该条目开启了查询代理，但设置中未配置网络代理端口——请前往设置填写或在条目上关闭代理",
@@ -95,21 +99,33 @@ impl QueryEngine {
         vault: &Vault,
         entry: &ProviderEntry,
     ) -> Result<Vec<UsageData>, QueryError> {
+        self.query_with_retry_if(vault, entry, || true).await
+    }
+
+    /// 在退避结束后复核是否仍可重发；拒绝重试时返回首个错误，不取消已开始的查询。
+    pub async fn query_with_retry_if(
+        &self,
+        vault: &Vault,
+        entry: &ProviderEntry,
+        can_retry: impl FnOnce() -> bool,
+    ) -> Result<Vec<UsageData>, QueryError> {
         let started = std::time::Instant::now();
         let mut attempt = 1u32;
         let mut result = self.query_once(vault, entry).await;
         if let Err(e) = &result
             && e.is_transient()
         {
-            attempt = 2;
-            crate::qt_event!(warn, "query_retry", {
-                "entry": entry.id,
-                "name": entry.name,
-                "attempt": attempt,
-                "reason": e.message().to_string(),
-            });
             tokio::time::sleep(TRANSIENT_RETRY_DELAY).await;
-            result = self.query_once(vault, entry).await;
+            if can_retry() {
+                attempt = 2;
+                crate::qt_event!(warn, "query_retry", {
+                    "entry": entry.id,
+                    "name": entry.name,
+                    "attempt": attempt,
+                    "reason": e.message().to_string(),
+                });
+                result = self.query_once(vault, entry).await;
+            }
         }
         log_query_done(
             entry,
@@ -129,6 +145,11 @@ impl QueryEngine {
         let http = self.route_http(entry)?;
         match &entry.kind {
             ProviderKind::Native { provider: id } => {
+                if id == "antigravity" && entry.prefer_antigravity_cli {
+                    return self
+                        .with_timeout(provider::query_antigravity_with_cli())
+                        .await;
+                }
                 let native = provider::find(id)
                     .ok_or_else(|| QueryError::deterministic(format!("未知的预置平台 id：{id}")))?;
                 // CLI 凭据型平台（订阅四家）：凭据由 provider 查询时从本机
@@ -179,7 +200,15 @@ fn log_query_done(
     attempt: u32,
     elapsed_ms: u64,
 ) {
-    let channel = if entry.use_proxy { "proxied" } else { "direct" };
+    let local_only = matches!(
+        &entry.kind,
+        ProviderKind::Native { provider } if provider::is_local_client_provider(provider)
+    );
+    let channel = if entry.use_proxy && !local_only {
+        "proxied"
+    } else {
+        "direct"
+    };
     match result {
         Ok(data) => crate::qt_event!(info, "query_done", {
             "entry": entry.id,
@@ -226,6 +255,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -458,6 +488,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -498,6 +529,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -517,5 +549,22 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "X-Key" && v == "sk-scr")
         );
+    }
+
+    /// 契约：本机回环客户端（antigravity）即便条目开启 use_proxy 且未配置
+    /// 全局代理端口，也直接走直连通道而不被路由层阻断。
+    #[test]
+    fn local_client_provider_bypasses_proxy_gate() {
+        let mut ag = entry("antigravity");
+        ag.use_proxy = true;
+        let engine = QueryEngine::new(Arc::new(MockHttp::ok("{}")), DEFAULT_TIMEOUT);
+        assert!(engine.route_http(&ag).is_ok());
+
+        let deep = {
+            let mut e = entry("deepseek");
+            e.use_proxy = true;
+            e
+        };
+        assert!(engine.route_http(&deep).is_err());
     }
 }

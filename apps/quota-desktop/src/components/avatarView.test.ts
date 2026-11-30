@@ -108,17 +108,17 @@ describe("builtinAvatarChoices", () => {
     }
   });
 
-  it("收敛到 16 个品牌资产文件，而非 22 个 native id", () => {
+  it("收敛到 17 个品牌资产文件，而非 23 个 native id", () => {
     // 品牌图按文件去重（4 个 Kimi 变体共用 kimi.svg），挑图面板里只该出现一次
     const slugs = builtinAvatarChoices().map((c) => c.slug);
-    expect(slugs).toHaveLength(16);
+    expect(slugs).toHaveLength(17);
     // 逐个核对，不靠 Set 去重后再比长度（那与上一行同源，恒真）
     expect(slugs.every((slug) => slug.length > 0)).toBe(true);
   });
 
   it("每个 native id 用的品牌图都在可选项里", () => {
     // 反向锁：新增品牌资产若忘了加进 BRAND_ICON_URLS，挑图面板就会漏项
-    for (const slug of ["deepseek", "kimi", "stepfun", "openrouter", "zhipu", "zai"]) {
+    for (const slug of ["deepseek", "kimi", "stepfun", "openrouter", "zhipu", "zai", "antigravity"]) {
       expect(builtinAvatarChoices().some((c) => c.slug === slug)).toBe(true);
     }
   });

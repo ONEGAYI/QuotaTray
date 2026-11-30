@@ -268,10 +268,10 @@ test("后台刷新三件套：冷启动补调 ndk-context、渠道幂等建、�
   // + loadLibrary 与 tauri 运行时加载同一 so
   assert.match(source, /object Native \{/);
   assert.match(source, /System\.loadLibrary\("quota_desktop_lib"\)/);
-  assert.match(source, /external fun backgroundRefresh\(dataDir: String\): String/);
+  assert.match(source, /external fun backgroundRefresh\(dataDir: String\)\s*\}/);
   // 冷启动（WorkManager 拉起已死进程）必须先补调 initializeNdkContext
   // （幂等），且先于 JNI 刷新调用——Rust 侧 vault 经 ndk-context 取 Context
-  const doWork = source.slice(source.indexOf("override fun doWork"), source.indexOf("private fun dispatchNotifications"));
+  const doWork = source.slice(source.indexOf("override fun doWork"), source.indexOf("companion object"));
   // 存在性先于顺序：删掉 initializeNdkContext 后 indexOf 得 -1，
   // -1 < 正数使顺序断言弱通过
   assert.match(doWork, /Keyring\.initializeNdkContext/);
@@ -280,11 +280,7 @@ test("后台刷新三件套：冷启动补调 ndk-context、渠道幂等建、�
       doWork.indexOf("Native.backgroundRefresh"),
     "initializeNdkContext 必须先于 backgroundRefresh",
   );
-  // Rust 侧 new_string 兜底仍失败会返回 null：Kotlin 必须显式判空，
-  // 不得把 null 直接喂 JSONObject（NPE 兜底吞掉诊断线索——模拟器
-  // 验收 2026-08-30 抓出后补防御与日志）
-  assert.match(doWork, /json == null/);
-  assert.match(doWork, /JNI 调用异常/);
+  assert.match(doWork, /catch \(e: Throwable\)/);
   // dataDir 与 tauri app_data_dir 同源（PathPlugin 经 activity.dataDir
   // 解析）；filesDir 会错位一级目录，Worker 读不到 settings.json——
   // 负向断言防回归（审查 M1；注释中提及 filesDir 的说明文字不算）
@@ -292,11 +288,6 @@ test("后台刷新三件套：冷启动补调 ndk-context、渠道幂等建、�
   assert.doesNotMatch(source, /applicationContext\.filesDir/);
   // Worker 永不 retry：失败也 success（下个周期自然重试，Rust 侧已静默）
   assert.doesNotMatch(source, /Result\.retry/);
-  // 通知直发：渠道幂等创建（API 26+ 守卫）+ 未授权整体跳过
-  // （areNotificationsEnabled 覆盖 Android 13+ 运行时权限与更早系统开关）
-  assert.match(source, /createNotificationChannel/);
-  assert.match(source, /Build\.VERSION\.SDK_INT >= 26/);
-  assert.match(source, /areNotificationsEnabled\(\)/);
   // 插值必须精确匹配（产出 \${...} 时 Kotlin 得到字面量不插值，
   // 运行时日志错误但编译通过）
   assert.match(source, /失败：\$\{e\.message\}/);
@@ -323,6 +314,26 @@ test("后台调度入口：UPDATE 策略、网络约束、15 分钟双保险与�
   assert.match(scheduler, /coerceAtLeast\(15\)/);
   // 红线：不出现前台服务/精确闹钟/电池优化豁免（所有者定案与权限克制）
   assert.doesNotMatch(source, /FOREGROUND_SERVICE|setExact|SCHEDULE_EXACT_ALARM|REQUEST_IGNORE_BATTERY/);
+});
+
+test("余额通知只由 Rust 验票后的同步 Kotlin sink 送达，Worker 不二次派送旧文本", () => {
+  const worker = androidBackgroundWorkerSource();
+  const helper = androidNotificationHelperSource();
+  assert.match(worker, /Native\.backgroundRefresh\(dataDir\)/);
+  assert.doesNotMatch(worker, /dispatchNotifications|compat\.notify|optJSONArray/);
+  const channel = helper.slice(helper.indexOf("fun ensureBalanceChannel"), helper.indexOf("fun openNotificationSettings"));
+  assert.match(channel, /Build\.VERSION\.SDK_INT >= 26/);
+  assert.match(channel, /createNotificationChannel/);
+  assert.match(
+    helper,
+    /fun postBalanceNotification\(context: Context, channelId: String, notificationId: Int, title: String, body: String\): Boolean/,
+  );
+  const send = helper.slice(helper.indexOf("fun postBalanceNotification"));
+  assert.match(send, /if \(!compat\.areNotificationsEnabled\(\)\) return false/);
+  assert.match(send, /IMPORTANCE_NONE\) return false/);
+  assert.match(send, /compat\.notify\(notificationId/);
+  assert.ok(send.indexOf("areNotificationsEnabled") < send.indexOf("compat.notify"));
+  assert.doesNotMatch(send, /runOnUiThread|postDelayed/);
 });
 
 test("WorkManager 依赖注入幂等且锚点漂移拒绝", () => {
@@ -381,5 +392,6 @@ test("通知设置页 helper 跳系统授权页且不触碰通知权限声明", 
   // helper 只负责引导用户到系统页手动授权）
   assert.doesNotMatch(source, /POST_NOTIFICATIONS/);
   assert.doesNotMatch(source, /requestPermissions\(/);
-  assert.doesNotMatch(source, /NotificationChannel|NotificationCompat/);
+  const settings = source.slice(source.indexOf("fun openNotificationSettings"), source.indexOf("fun postBalanceNotification"));
+  assert.doesNotMatch(settings, /NotificationChannel|NotificationManagerCompat/);
 });

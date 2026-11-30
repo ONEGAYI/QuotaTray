@@ -171,6 +171,9 @@ QuotaTray/
 │       │   │   └── sync.rs # 目录同步与持久缓存
 │       │   ├── provider/        # 预置平台查询
 │       │   │   ├── aliyun_bss.rs    # 阿里云余额查询 provider
+│       │   │   ├── antigravity/     # AGY 查询适配
+│       │   │   │   └── official_cli.rs # 官方 CLI 额度读取
+│       │   │   ├── antigravity.rs   # Antigravity 订阅用量查询
 │       │   │   ├── claude.rs        # Claude 订阅查询
 │       │   │   ├── codex.rs         # Codex 订阅查询
 │       │   │   ├── deepseek.rs      # /user/balance 单站双币
@@ -224,9 +227,11 @@ QuotaTray/
 │   │       └── quota-desktop.md # quota-desktop 子树视图
 │   ├── guide/           # 平台配置指引（zh/en 语言子目录）
 │   │   ├── en/ # 英文版配置指引
-│   │   │   └── aliyun-balance-setup-guide.md # 阿里云余额监控配置指引（英文版）
+│   │   │   ├── aliyun-balance-setup-guide.md # 阿里云余额监控配置指引（英文版）
+│   │   │   └── antigravity-setup-guide.md    # Antigravity 指引（英文版）
 │   │   └── zh/ # 中文版配置指引
-│   │       └── aliyun-balance-setup-guide.md # 阿里云余额监控配置指引（中文版）
+│   │       ├── aliyun-balance-setup-guide.md # 阿里云余额监控配置指引（中文版）
+│   │       └── antigravity-setup-guide.md    # Antigravity 指引（中文版）
 │   ├── specs/           # 规格文档
 │   │   ├── CLI-spec.md          # CLI 规格（M2b）
 │   │   ├── console-link-spec.md # 控制台直达规格（#59）

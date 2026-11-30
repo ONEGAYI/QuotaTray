@@ -118,6 +118,275 @@ pub struct QueryOutcome {
     pub at: Option<u64>,
 }
 
+/// 单条查询票据：绑定查询开始时刻的配置全局纪元、条目配置版本号与递增采样序号（#11）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryTicket {
+    pub epoch: u64,
+    pub rev: u64,
+    pub seq: u64,
+}
+
+/// 同一张采样票据可以分别提交三类产物；只写历史的 Worker 不推进可见结果或告警的游标。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CommitTarget {
+    VisibleResult,
+    History,
+    Alert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PendingBalanceAlert {
+    pub ticket: QueryTicket,
+    pub kind: crate::alert_state::BalanceNoticeKind,
+    pub remaining_percent: f64,
+    pub at: u64,
+    pub system_delivered: bool,
+}
+
+#[derive(Debug, Default)]
+struct EntryOrderState {
+    rev: u64,
+    visible_seq: u64,
+    history_seq: u64,
+    alert_seq: u64,
+    pending_alert: Option<PendingBalanceAlert>,
+}
+
+#[derive(Debug, Default)]
+struct TrackerInner {
+    epoch: u64,
+    entries: HashMap<String, EntryOrderState>,
+}
+
+/// 条目提交顺序与配置版本守卫：
+/// 1. 每条目独立 `entry_lock` 串行化「结果表 + 历史 + 告警边沿」的同步提交；
+/// 2. `epoch/rev` 拦截跨越删除、导入或查询源切换的在途迟到结果；
+/// 3. 单调递增 `seq` 拒收同一版本内并发乱序先发后到的旧采样（#11）。
+#[derive(Debug, Default)]
+pub struct EntryCommitTracker {
+    next_seq: std::sync::atomic::AtomicU64,
+    inner: Mutex<TrackerInner>,
+    locks: Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>,
+}
+
+impl EntryCommitTracker {
+    pub fn entry_lock(&self, id: &str) -> std::sync::Arc<Mutex<()>> {
+        let mut guard = self.locks.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entry(id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn issue_ticket(&self, id: &str) -> QueryTicket {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let rev = guard.entries.get(id).map(|e| e.rev).unwrap_or(0);
+        let seq = self
+            .next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        QueryTicket {
+            epoch: guard.epoch,
+            rev,
+            seq,
+        }
+    }
+
+    /// 配置修改始终作废旧查询与送达票据；启用的同源条目可将现有边沿
+    /// 重新绑定新版本，保留给前台交接。
+    pub fn bump_entry_rev(&self, id: &str, preserve_pending_alert: bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = guard.entries.entry(id.to_string()).or_default();
+        entry.rev = entry.rev.wrapping_add(1);
+        if !preserve_pending_alert {
+            entry.pending_alert = None;
+        } else if let Some(alert) = &mut entry.pending_alert {
+            alert.ticket.rev = entry.rev;
+        }
+    }
+
+    pub fn bump_all(&self) {
+        self.bump_all_preserving_pending(|_| false);
+    }
+
+    /// 全库变更仍使所有旧查询/送达票据失效；只将合并后仍有效的边沿绑定到新版本。
+    pub(crate) fn bump_all_preserving_pending(&self, preserve_pending: impl Fn(&str) -> bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.epoch = guard.epoch.wrapping_add(1);
+        let epoch = guard.epoch;
+        for (id, entry) in &mut guard.entries {
+            entry.rev = entry.rev.wrapping_add(1);
+            match &mut entry.pending_alert {
+                Some(alert) if preserve_pending(id) => {
+                    alert.ticket.epoch = epoch;
+                    alert.ticket.rev = entry.rev;
+                }
+                _ => entry.pending_alert = None,
+            }
+        }
+    }
+
+    /// 只复核配置版本，不认领任何提交游标；重试沿用原查询的采样序号。
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn is_config_current(&self, id: &str, ticket: QueryTicket) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        ticket.epoch == guard.epoch
+            && ticket.rev == guard.entries.get(id).map_or(0, |entry| entry.rev)
+    }
+
+    pub(crate) fn accept_and_commit(
+        &self,
+        id: &str,
+        ticket: QueryTicket,
+        target: CommitTarget,
+    ) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if ticket.epoch != guard.epoch {
+            return false;
+        }
+        let entry = guard.entries.entry(id.to_string()).or_default();
+        let seq = match target {
+            CommitTarget::VisibleResult => &mut entry.visible_seq,
+            CommitTarget::History => &mut entry.history_seq,
+            CommitTarget::Alert => &mut entry.alert_seq,
+        };
+        if ticket.rev != entry.rev || ticket.seq <= *seq {
+            return false;
+        }
+        *seq = ticket.seq;
+        true
+    }
+
+    // 调用方持 barrier 和条目锁。同版本的 Silent 采样推进 alert_seq，但不吞掉未送达的边沿。
+    pub(crate) fn replace_pending_alert(&self, id: &str, alert: Option<PendingBalanceAlert>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entries
+            .entry(id.to_string())
+            .or_default()
+            .pending_alert = alert;
+    }
+
+    pub(crate) fn pending_alert(
+        &self,
+        id: &str,
+        ticket: QueryTicket,
+    ) -> Option<PendingBalanceAlert> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .entries
+            .get(id)?
+            .pending_alert
+            .filter(|alert| alert.ticket == ticket)
+    }
+
+    /// 回前台移交由 barrier 写锁覆盖整个取出动作，不与 Worker 验票送达交错。
+    pub(crate) fn take_pending_alerts(&self) -> Vec<(String, PendingBalanceAlert)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut items: Vec<_> = guard
+            .entries
+            .iter_mut()
+            .filter_map(|(id, e)| e.pending_alert.take().map(|alert| (id.clone(), alert)))
+            .collect();
+        items.sort_by_key(|(_, alert)| alert.ticket.seq);
+        items
+    }
+}
+
+/// 同一数据目录（规范化真实路径）的前台与 Android 后台 Worker 共享提交屏障（M7/M8/L4）。
+#[derive(Debug, Default)]
+pub struct DataDirCommitGuard {
+    pub barrier: RwLock<()>,
+    pub tracker: EntryCommitTracker,
+    pub snapshot_lock: Mutex<()>,
+    config_write: Mutex<()>,
+}
+
+impl DataDirCommitGuard {
+    /// 固定顺序：barrier → 全配置写锁 →（需要时）条目锁。
+    /// 导入/清库持 barrier 写锁，不能在普通编辑的 load 与 save 之间插入。
+    pub(crate) fn with_config_write<R>(&self, write: impl FnOnce() -> R) -> R {
+        let _barrier = self.barrier.read().unwrap_or_else(|p| p.into_inner());
+        let _config = self.config_write.lock().unwrap_or_else(|p| p.into_inner());
+        write()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn config_edit_locks_its_read_modify_write_against_import_and_other_edits() {
+    let guard = DataDirCommitGuard::default();
+    guard.with_config_write(|| {
+        assert!(matches!(
+            guard.barrier.try_write(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        assert!(matches!(
+            guard.config_write.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+    });
+    assert!(guard.barrier.try_write().is_ok(), "副作用发射前须释放屏障");
+    assert!(guard.config_write.try_lock().is_ok());
+}
+
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        let s = p.to_string_lossy();
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    p
+}
+
+fn normalize_guard_path(root: &std::path::Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(root) {
+        return strip_verbatim(canon);
+    }
+    let abs = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(root))
+            .unwrap_or_else(|_| root.to_path_buf())
+    };
+    let mut cur = abs.as_path();
+    let mut suffix: Vec<&std::ffi::OsStr> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if cur.exists() {
+            break;
+        }
+        if let Some(name) = cur.file_name() {
+            suffix.push(name);
+        }
+        cur = parent;
+    }
+    let mut base = std::fs::canonicalize(cur)
+        .map(strip_verbatim)
+        .unwrap_or_else(|_| cur.to_path_buf());
+    for comp in suffix.into_iter().rev() {
+        base.push(comp);
+    }
+    base
+}
+
+static DATA_DIR_GUARDS: std::sync::LazyLock<
+    Mutex<HashMap<PathBuf, std::sync::Arc<DataDirCommitGuard>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn commit_guard_for_path(root: &std::path::Path) -> std::sync::Arc<DataDirCommitGuard> {
+    let key = normalize_guard_path(root);
+    let mut map = DATA_DIR_GUARDS.lock().unwrap_or_else(|p| p.into_inner());
+    map.entry(key)
+        .or_insert_with(|| std::sync::Arc::new(DataDirCommitGuard::default()))
+        .clone()
+}
+
 /// 全局应用状态（Tauri manage 托管）。
 pub struct AppState {
     /// 查询引擎：代理端口设置变更时热重建（save_settings），
@@ -130,6 +399,7 @@ pub struct AppState {
     pub mode: quota_core::RuntimeMode,
     pub settings: RwLock<Settings>,
     pub results: RwLock<HashMap<String, EntryState>>,
+    pub commit_guard: std::sync::Arc<DataDirCommitGuard>,
     /// 解析后的实际主题（true = dark）。前端 theme context 解析三态后推送
     /// （system 跟随 matchMedia 变化时同样推送），托盘圆环图标配色取用。
     /// 初始 false：跨平台无轻量取系统主题的 Rust API，前端首帧即推送
@@ -180,6 +450,12 @@ pub static APP_FOREGROUND_CALIBRATED: std::sync::atomic::AtomicBool =
 /// `HashSet::new` 非 const，用 [`LazyLock`] 延迟构造。
 pub static LOW_BALANCE_NOTIFIED: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// 低余额条目触发时的受监控 `%` 窗口键集合（跨轮次与跨重启保留）：
+/// 防止局部缺失窗口的结果连续多次返回后用缺失快照覆盖 `prev_data` 而误报已恢复。
+pub static LOW_BALANCE_WINDOWS: std::sync::LazyLock<
+    Mutex<HashMap<String, std::collections::BTreeSet<String>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// 启动门控：便携形态首次运行（`portable.key` 缺失）时，setup 阶段
 /// 不初始化 AppState/托盘/调度器，前端先渲染首启安全确认页；用户确认
@@ -378,11 +654,13 @@ impl AppState {
                 "data_dir": paths.root.display().to_string(),
             }
         );
+        let commit_guard = commit_guard_for_path(paths.root());
         Ok(Self {
             engine: std::sync::RwLock::new(engine),
             vault,
             settings: RwLock::new(settings),
             results: RwLock::new(results),
+            commit_guard,
             paths,
             mode,
             resolved_theme: RwLock::new(false),
@@ -526,6 +804,7 @@ mod tests {
         let catalog = quota_core::load_effective(paths.root());
         let vault = quota_core::Vault::open(&quota_core::InMemoryStore::new()).unwrap();
         let engine = quota_core::QueryEngine::with_default_client().unwrap();
+        let commit_guard = commit_guard_for_path(paths.root());
         AppState {
             mode: quota_core::RuntimeMode::Installed {
                 data_dir: Some(dir.to_path_buf()),
@@ -535,6 +814,7 @@ mod tests {
             paths,
             settings: RwLock::new(Settings::default()),
             results: RwLock::new(HashMap::new()),
+            commit_guard,
             resolved_theme: RwLock::new(false),
             update_ctl: RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             last_peak: RwLock::new(HashMap::new()),
