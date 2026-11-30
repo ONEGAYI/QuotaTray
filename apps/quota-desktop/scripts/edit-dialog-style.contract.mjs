@@ -89,10 +89,19 @@ test("三形态字段序：凭据（key）优先，控制台地址次之，主�
     2,
     "模板与脚本的 provider 子页应为 baseUrl→凭据→控制台→主度量→定价",
   );
-  // native 分支：凭据（CLI/普通 + 第二槽）→ 控制台 → 主度量 → 定价
+  // native 分支：必填卡片的凭据 → 可选额度来源 → 控制台 → 主度量 → 定价
   assert.match(
     editDialog,
-    /: credentialField\}\s*\{nativeKey2Required && credential2Field\}\s*<\/div>\s*\{consoleUrlField\}\s*\{primaryMetricField\}\s*\{pricingSection\}/,
+    /: credentialField\}\s*\{nativeKey2Required && credential2Field\}\s*<\/div>\s*\{antigravitySourceField\}\s*\{consoleUrlField\}\s*\{primaryMetricField\}\s*\{pricingSection\}/,
+  );
+});
+
+test("Antigravity 的额度来源是桌面专用可选字段，位于必填卡片下方", () => {
+  const sourceField = /const antigravitySourceField = isAntigravity && !mobile && \([\s\S]*?<select[\s\S]*?edit\.antigravitySourceDesktop[\s\S]*?edit\.antigravitySourceCli/;
+  assert.ok(sourceField.test(editDialog), "仅桌面 Antigravity 提供额度来源下拉框");
+  assert.ok(
+    /\{nativeKey2Required && credential2Field\}\s*<\/div>\s*\{antigravitySourceField\}/.test(editDialog),
+    "额度来源必须位于必填字段卡片之后",
   );
 });
 

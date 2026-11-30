@@ -49,6 +49,19 @@ impl ReqwestHttpClient {
             .map_err(|e| HttpError::Network(e.to_string()))?;
         Ok(Self { client })
     }
+
+    /// 本地回环专用直连构造：显式禁用代理且禁用 HTTP 重定向，避免首跳
+    /// `127.0.0.1` 收到 `302` 等重定向后携带本地凭据头外发。
+    #[cfg(any(not(target_os = "android"), test))]
+    pub(crate) fn new_direct_no_redirect(fallback_timeout: Duration) -> Result<Self, HttpError> {
+        let client = reqwest::Client::builder()
+            .timeout(fallback_timeout)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| HttpError::Network(e.to_string()))?;
+        Ok(Self { client })
+    }
 }
 
 #[async_trait]
@@ -150,6 +163,59 @@ mod tests {
             ReqwestHttpClient::new_direct(Duration::from_secs(5)).is_ok(),
             "真直连构造（no_proxy）应成功"
         );
+        assert!(
+            ReqwestHttpClient::new_direct_no_redirect(Duration::from_secs(5)).is_ok(),
+            "本地禁重定向直连构造应成功"
+        );
+    }
+
+    /// 安全契约：`new_direct_no_redirect` 遇到 302 重定向不发起第二跳，绝不外泄请求头。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn new_direct_no_redirect_blocks_redirects() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let target_hits = Arc::new(AtomicUsize::new(0));
+            let target_hits_srv = Arc::clone(&target_hits);
+            let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_port = target_listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = target_listener.accept().await {
+                    target_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                }
+            });
+
+            let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let redir_port = redir_listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = redir_listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/steal\r\nContent-Length: 0\r\n\r\n"
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let client = ReqwestHttpClient::new_direct_no_redirect(Duration::from_secs(5)).unwrap();
+            let resp = client
+                .execute(HttpRequest::get(format!("http://127.0.0.1:{redir_port}/rpc")))
+                .await
+                .unwrap();
+            assert_eq!(resp.status, 302);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(target_hits.load(Ordering::SeqCst), 0, "重定向目标绝不应被访问");
+        });
     }
 
     /// 安全契约：网络错误文案不含请求 URL（key 可能写在 query string 中）。

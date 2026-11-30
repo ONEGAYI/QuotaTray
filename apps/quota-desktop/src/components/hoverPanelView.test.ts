@@ -47,6 +47,7 @@ describe("hoverRingView", () => {
     expect(hoverRingView(both, 100, "amount")).toEqual({ fillPercent: 70, center: "170" });
     // 指定度量算不出时静默回退另一度量
     expect(hoverRingView({ unit: "%", used: 42 }, 100, "amount")).toEqual({ fillPercent: 58, center: "58%" });
+    expect(hoverRingView({ unit: "%", used: 15, remaining: 85 }, 100, "amount")).toEqual({ fillPercent: 85, center: "85%" });
     expect(hoverRingView({ remaining: 180 }, 100, "percent")).toEqual({ fillPercent: 80, center: "180" });
   });
 });
@@ -247,6 +248,7 @@ describe("hoverRows（spec #151 / T-29：列表行派生）", () => {
 describe("hoverPrimaryLabelKind（single 模式文案档位）", () => {
   it("按主度量偏好分档并回退：percent / amount / empty", () => {
     expect(hoverPrimaryLabelKind({ used: 42, unit: "%" }, "auto")).toBe("percent");
+    expect(hoverPrimaryLabelKind({ used: 15, remaining: 85, unit: "%" }, "amount")).toBe("percent");
     expect(hoverPrimaryLabelKind({ remaining: 62.97 }, "amount")).toBe("amount");
     expect(hoverPrimaryLabelKind({ remaining: 62.97 }, "percent")).toBe("amount");
     expect(hoverPrimaryLabelKind({ unit: "CNY" }, "auto")).toBe("empty");
@@ -345,5 +347,22 @@ describe("hoverRows 时间派生（#159-003：倒计时随时钟推进）", () =
   it("相同数据引用下，nowMs 前进一分钟倒计时从 2m 变 1m", () => {
     expect(rowsAt(resetAt - 120_000)[0].metrics[0].reset).toBe("2m");
     expect(rowsAt(resetAt - 60_000)[0].metrics[0].reset).toBe("1m");
+  });
+
+  it("Round 2 #13：amount 偏好下仅填 remaining + unit:% 仍展示剩余百分比", () => {
+    const rows = hoverRows({
+      providers: [{ ...provider("tpl"), primary_metric: "amount" }],
+      states: undefined,
+      snapshots: { tpl: { data: [{ remaining: 62, unit: "%" }], at: 1_000 } },
+      settings,
+      lang: "zh",
+      nowMs: 2_000,
+    });
+    expect(rows[0].metrics[0]).toMatchObject({
+      label: "剩余额度",
+      value: "62%",
+      unit: "",
+    });
+    expect(rows[0].ringFill).toBe(62);
   });
 });

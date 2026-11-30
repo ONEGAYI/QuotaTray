@@ -10,7 +10,7 @@ import { useMemo, useRef, useState } from "react";
 import { api, newEntryId } from "../api";
 import { dataSummary } from "../display";
 import { useLang, type TextKey } from "../i18n";
-import { invalidateProviderCaches, useNativeMetas } from "../queries";
+import { useNativeMetas } from "../queries";
 import { useTheme } from "../theme";
 import type {
   NativeMeta,
@@ -53,6 +53,15 @@ const DEFAULT_SCRIPT = `function request() {
 function extract(resp) {
   return { remaining: resp.data.balance, unit: "CNY" };
 }`;
+
+/** 仅桌面客户端支持的官方/本地登录 provider（Android 端需即时禁用且隐藏凭据输入框）。 */
+const DESKTOP_ONLY_NATIVE_IDS = new Set([
+  "claude",
+  "codex",
+  "gemini",
+  "antigravity",
+  "grok",
+]);
 
 type Tab = "native" | "template" | "script";
 /** template 分支的二级子页：运营商信息/计价模型 与 模板编辑。 */
@@ -100,6 +109,9 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
   );
   const [planVariant, setPlanVariant] = useState<PlanVariant>(
     initial?.plan_variant ?? "auto",
+  );
+  const [preferAntigravityCli, setPreferAntigravityCli] = useState(
+    initial?.prefer_antigravity_cli ?? false,
   );
   // 主度量展示偏好（spec #137）：三段控件读写，缺省 auto
   const [primaryMetric, setPrimaryMetric] = useState<PrimaryMetric>(
@@ -149,11 +161,19 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
     if (tab !== "native") return null;
     return availableNativeMetas.find((m) => m.id === nativeProvider) ?? null;
   }, [availableNativeMetas, tab, nativeProvider]);
-  const mobileCliUnsupported = mobile && Boolean(selectedNativeMeta?.uses_cli_credentials);
+  const isAntigravity = tab === "native" && (selectedNativeMeta?.id ?? nativeProvider) === "antigravity";
+  const desktopNativeCred =
+    tab === "native" &&
+    (Boolean(selectedNativeMeta?.uses_cli_credentials) ||
+      DESKTOP_ONLY_NATIVE_IDS.has(nativeProvider));
+  const mobileNativePolicyPending =
+    mobile && tab === "native" && Boolean(nativeProvider) && !selectedNativeMeta;
+  const mobileCliUnsupported = mobile && desktopNativeCred;
   // 双凭据 native 平台（如阿里云余额：api_key=AccessKey ID、api_key2=Secret）
   const nativeKey2Required = tab === "native" && Boolean(selectedNativeMeta?.uses_api_key2);
   // 指引文档按 UI 语言解析（请求语言文件缺失时回退另一语言，guideDocs 纯函数）
-  const guideDoc = selectedNativeMeta ? resolveGuideDoc(selectedNativeMeta.id, lang) : null;
+  const guideDocId = tab === "native" ? (selectedNativeMeta?.id ?? nativeProvider) : "";
+  const guideDoc = guideDocId ? resolveGuideDoc(guideDocId, lang) : null;
   const selectedPreset = (
     usageCurrency
       ? selectedNativeMeta?.pricing_by_currency?.[usageCurrency.trim().toUpperCase()]
@@ -170,7 +190,12 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
         if (tab === "script") setScriptSub("provider");
         throw new Error(t("edit.nameRequired"));
       }
-      if (mobileCliUnsupported) throw new Error(t("edit.mobileCliUnsupported"));
+      if (mobileCliUnsupported) {
+        throw new Error(
+          isAntigravity ? t("edit.mobileClientUnsupported") : t("edit.mobileCliUnsupported"),
+        );
+      }
+      if (mobileNativePolicyPending) throw new Error(t("edit.mobilePolicyLoading"));
       // 控制台直达覆盖：scheme 校验与后端 open_console_url 白名单同口径；
       // 字段渲染在「运营商与模型」子页，停留编辑子页时校验失败带回现场
       if (!isValidConsoleUrlInput(consoleUrl)) {
@@ -246,6 +271,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
         plan_variant: planVariant,
         // 主度量展示偏好（摘要位优先度量；后端随条目整体落盘，auto 省略）
         primary_metric: primaryMetric,
+        prefer_antigravity_cli: isAntigravity && preferAntigravityCli,
         // 编辑无代理表单字段：保留卡片 Globe 开关的当前值
         //（缺失会被后端 serde 读成 false，静默重置用户开关）
         use_proxy: initial?.use_proxy,
@@ -254,7 +280,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       // CLI 凭据型与非双凭据 native 平台永不写 key（残留输入不落 vault）
       const { saveKey, saveKey2 } = resolveSaveKeys({
         tab,
-        usesCliCredentials: Boolean(selectedNativeMeta?.uses_cli_credentials),
+        usesCliCredentials: desktopNativeCred,
         usesApiKey2: nativeKey2Required,
         apiKey,
         apiKey2,
@@ -262,8 +288,8 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       await api.upsertProvider(entry, saveKey, saveKey2);
     },
     onSuccess: () => {
-      // 只失效本条目派生缓存：其余条目的查询不陪查（事件侧同键失效，幂等）
-      invalidateProviderCaches(qc, id);
+      // 立即更新列表；额度查询由后端配置广播统一替换，避免同次保存重复查询。
+      void qc.invalidateQueries({ queryKey: ["providers"] });
       onClose();
     },
     onError: (e) => setError(e.message),
@@ -350,7 +376,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
     <label className="qt-field">
       <span>{t("edit.apiKey2")}</span>
       <small>{t("edit.apiKey2Hint")}</small>
-      {tab === "native" && guideDoc && (
+      {tab === "native" && guideDoc && !(mobile && isAntigravity) && (
         <small className="qt-guide-entry">
           <button
             type="button"
@@ -377,15 +403,49 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       />
     </label>
   );
-  // CLI 凭据型平台（订阅四家）：凭据查询时读本机官方 CLI 登录文件，
+  // CLI 凭据型 / 本机客户端型平台（订阅类）：凭据查询时读本机官方 CLI 或客户端，
   // 以提示卡替代 key 输入框（apiKey 恒空，保存走「空=保持」路径）；
-  // 桥接警示：本方案只统计官方端点订阅用量，CC-Switch 等桥接到
-  // 非官方端点的流量须走「请求模板」——文案见 cliCredentialBridgeHint
+  // 移动端元数据尚未就绪时同样阻止渲染普通密码框。
   const cliCredentialField = (
     <label className="qt-field">
       <span>{t("edit.apiKey")}</span>
-      <small>{t("edit.cliCredentialHint")}</small>
-      <small className="qt-cli-bridge-hint">{t("edit.cliCredentialBridgeHint")}</small>
+      <small>
+        {isAntigravity
+          ? t("edit.antigravityCredentialHint")
+          : desktopNativeCred
+            ? t("edit.cliCredentialHint")
+            : t("edit.mobilePolicyLoading")}
+      </small>
+      {!isAntigravity && desktopNativeCred && (
+        <small className="qt-cli-bridge-hint">{t("edit.cliCredentialBridgeHint")}</small>
+      )}
+      {tab === "native" && guideDoc && !(mobile && isAntigravity) && (
+        <small className="qt-guide-entry">
+          <button
+            type="button"
+            className="qt-guide-link"
+            onClick={() => setGuideOpen(true)}
+          >
+            {t("edit.guideButton")}
+          </button>
+        </small>
+      )}
+    </label>
+  );
+  const antigravitySourceField = isAntigravity && !mobile && (
+    <label className="qt-field">
+      <span>{t("edit.antigravityQuotaSource")}</span>
+      <select
+        value={preferAntigravityCli ? "cli" : "desktop"}
+        onChange={(event) => setPreferAntigravityCli(event.target.value === "cli")}
+        className={`${inputCls} qt-select`}
+      >
+        <option value="desktop">{t("edit.antigravitySourceDesktop")}</option>
+        <option value="cli">{t("edit.antigravitySourceCli")}</option>
+      </select>
+      {preferAntigravityCli && (
+        <small className="qt-field-hint">{t("edit.antigravitySourceCliHint")}</small>
+      )}
     </label>
   );
   const pricingSection = (
@@ -420,7 +480,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
             variant="primary"
             type="submit"
             form="provider-edit-form"
-            disabled={save.isPending || mobileCliUnsupported}
+            disabled={save.isPending || mobileCliUnsupported || mobileNativePolicyPending}
           >
             {save.isPending ? t("common.saving") : t("common.save")}
           </Button>
@@ -578,13 +638,20 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
                       claude: "Claude",
                       codex: "Codex",
                       gemini: "Gemini",
+                      antigravity: "Antigravity",
                       grok: "Grok",
                     }}
                     onChange={setNativeProvider}
                   />
-                  {mobileCliUnsupported && (
-                    <p className="qt-inline-warning">{t("edit.mobileCliUnsupported")}</p>
-                  )}
+                  {mobileCliUnsupported ? (
+                    <p className="qt-inline-warning">
+                      {isAntigravity
+                        ? t("edit.mobileClientUnsupported")
+                        : t("edit.mobileCliUnsupported")}
+                    </p>
+                  ) : mobileNativePolicyPending ? (
+                    <p className="qt-inline-warning">{t("edit.mobilePolicyLoading")}</p>
+                  ) : null}
                 </div>
 
                 {selectedNativeMeta?.supports_plan_variant && (
@@ -603,11 +670,12 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
                 )}
               </div>
 
-              {selectedNativeMeta?.uses_cli_credentials
+              {desktopNativeCred || mobileNativePolicyPending
                 ? cliCredentialField
                 : credentialField}
               {nativeKey2Required && credential2Field}
             </div>
+            {antigravitySourceField}
             {consoleUrlField}
             {primaryMetricField}
             {pricingSection}

@@ -132,10 +132,15 @@ describe("已用与剩余百分比口径", () => {
       (usedPercent({ used: 30, total: 200, unit: "USD" }) ?? 0) +
         (remainingPercent({ used: 30, total: 200, unit: "USD" }) ?? 0),
     ).toBe(100);
-    // 数据不足同 usedPercent：total<=0、字段缺失、'%' 缺 used
+    // 数据不足同 usedPercent：total<=0、字段缺失、'%' 两字段皆缺
     expect(remainingPercent({ used: 10, total: 0 })).toBeNull();
     expect(remainingPercent({})).toBeNull();
     expect(remainingPercent({ unit: "%" })).toBeNull();
+    // 兼容仅返回 remaining + unit:"%" 的模板/脚本
+    expect(usedPercent({ remaining: 62, unit: "%" })).toBe(38);
+    expect(remainingPercent({ remaining: 62, unit: "%" })).toBe(62);
+    expect(dataSummary({ remaining: 62, unit: "%" }, "zh", "auto")).toBe("剩余 62%");
+    expect(dataSummary({ remaining: 62, unit: "%" }, "zh", "amount")).toBe("剩余 62%");
   });
 });
 
@@ -189,6 +194,12 @@ describe("主度量偏好分档 dataSummary（T-24，与 tray.rs entry_lines 成
   it("两度量皆缺：各档统一已获取回退（双语）", () => {
     expect(dataSummary({ used: 10 }, "zh", "amount")).toBe("已获取");
     expect(dataSummary({ used: 10 }, "en", "percent")).toBe("Fetched");
+  });
+
+  it("Round 1 #13：unit 为 % 且带 remaining 时，amount 档仍按百分比展示而不拼成金额", () => {
+    const pctWithRemaining = { used: 15, remaining: 85, unit: "%" };
+    expect(dataSummary(pctWithRemaining, "zh", "amount")).toBe("剩余 85%");
+    expect(dataSummary(pctWithRemaining, "en", "amount")).toBe("Left 85%");
   });
 });
 
@@ -264,6 +275,14 @@ describe("主度量偏好回退检测 metricFallbackWindows（T-23，spec #137�
         "zh",
       ),
     ).toEqual(["MCP"]);
+    // unit 为 % 且带 remaining 时 amount 仍需列为回退窗口
+    expect(
+      metricFallbackWindows(
+        "amount",
+        [{ remaining: 85, used: 15, unit: "%", plan_name: "Antigravity（Gemini · 5h）" }],
+        "zh",
+      ),
+    ).toEqual(["Antigravity（Gemini · 5h）"]);
   });
 });
 
@@ -277,6 +296,11 @@ describe("多窗口短标签", () => {
     expect(windowShortLabel("Kimi Code（week）", 1, "en")).toBe("weekly");
     expect(windowShortLabel("OpenCode（month）", 2, "zh")).toBe("月限");
     expect(windowShortLabel("OpenCode（month）", 2, "en")).toBe("monthly");
+    expect(windowShortLabel("Antigravity（Gemini · 5h）", 0, "zh")).toBe("Gemini · 5h");
+    expect(windowShortLabel("Antigravity（Claude / GPT · week）", 1, "zh")).toBe("Claude / GPT · 周限");
+    expect(windowShortLabel("Antigravity（Claude / GPT · week）", 1, "en")).toBe("Claude / GPT · weekly");
+    expect(windowShortLabel("Antigravity（Gemini (Argon) · week）", 0, "zh")).toBe("Gemini (Argon) · 周限");
+    expect(windowShortLabel("Antigravity（Gemini (Argon) · week）", 0, "en")).toBe("Gemini (Argon) · weekly");
   });
 
   it("无括号用全名，无名回退窗口序号", () => {

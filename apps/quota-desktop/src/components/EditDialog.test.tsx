@@ -25,9 +25,24 @@ vi.mock("../api", () => ({
   },
   newEntryId: () => "new-id",
 }));
+const agMeta: NativeMeta = {
+  id: "antigravity",
+  name: "Antigravity",
+  pricing: null,
+  pricing_by_currency: {},
+  custom_models: [],
+  supports_plan_variant: false,
+  uses_cli_credentials: true,
+  uses_api_key2: false,
+  console_url: "https://antigravity.google",
+};
+
+const mockNativesState = vi.hoisted(() => ({
+  pending: false,
+}));
+
 vi.mock("../queries", () => ({
-  useNativeMetas: () => ({ data: [meta] }),
-  invalidateProviderCaches: vi.fn(),
+  useNativeMetas: () => ({ data: mockNativesState.pending ? undefined : [meta, agMeta] }),
 }));
 vi.mock("../theme", () => ({ useTheme: () => "light" }));
 // DialogShell 经 createPortal 挂 document.body（Node 环境无 document），
@@ -36,7 +51,12 @@ vi.mock("./ui", async () => {
   const actual = await vi.importActual<typeof import("./ui")>("./ui");
   return {
     ...actual,
-    DialogShell: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+    DialogShell: ({ children, footer }: { children: ReactNode; footer?: ReactNode }) => (
+      <div>
+        {children}
+        {footer}
+      </div>
+    ),
   };
 });
 
@@ -96,5 +116,104 @@ describe("主度量偏好三段控件（T-23）", () => {
   it("新增条目（initial=null）同样缺省 auto", () => {
     const html = renderDialog(null);
     expect(pressedOf(html, zh["edit.primaryMetricAuto"])).toBe("true");
+  });
+});
+
+describe("Antigravity 配置页指引与凭据提示", () => {
+  it("允许在同一 Antigravity 条目选官方 CLI，旧条目默认保留桌面查询", () => {
+    const entry: ProviderEntry = {
+      id: "ag1",
+      name: "Antigravity",
+      kind: { type: "native", provider: "antigravity" },
+      enabled: true,
+    };
+    const existing = renderDialog(entry);
+    expect(existing).toContain("额度来源");
+    expect(existing).toMatch(/<option value="desktop" selected="">桌面客户端/);
+    expect(existing).toContain("优先使用官方 CLI");
+    const optedIn = { ...entry, prefer_antigravity_cli: true };
+    expect(renderDialog(optedIn)).toMatch(/<option value="cli" selected="">优先使用官方 CLI/);
+    expect(renderDialog({ ...entry, kind: { type: "native", provider: "deepseek" } }))
+      .not.toContain("优先使用官方 CLI");
+  });
+
+  it("选择 Antigravity 时隐藏 API key 输入框并展示配置指引按钮", () => {
+    const html = renderDialog({
+      id: "ag1",
+      name: "Antigravity",
+      kind: { type: "native", provider: "antigravity" },
+      enabled: true,
+    });
+    expect(html).toContain(zh["edit.antigravityCredentialHint"]);
+    expect(html).toContain(zh["edit.guideButton"]);
+    expect(html).not.toContain('type="password"');
+  });
+
+  it("Round 1 #14：Android 端在 natives 元数据未就绪前，桌面专属 provider 立即禁保存且不露出密码框", () => {
+    const client = new QueryClient();
+    mockNativesState.pending = true;
+    try {
+      const agHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <EditDialog
+            open
+            mobile
+            initial={{
+              id: "ag1",
+              name: "Antigravity",
+              kind: { type: "native", provider: "antigravity" },
+              enabled: true,
+            }}
+            onClose={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+      expect(agHtml).toContain(zh["edit.mobileClientUnsupported"]);
+      expect(agHtml).not.toContain('type="password"');
+      expect(agHtml).toMatch(/<button[^>]*type="submit"[^>]*disabled/);
+
+      const deepseekHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <EditDialog
+            open
+            mobile
+            initial={{
+              id: "ds1",
+              name: "DeepSeek",
+              kind: { type: "native", provider: "deepseek" },
+              enabled: true,
+            }}
+            onClose={() => {}}
+          />
+        </QueryClientProvider>,
+      );
+      expect(deepseekHtml).toContain(zh["edit.mobilePolicyLoading"]);
+      expect(deepseekHtml).not.toContain('type="password"');
+      expect(deepseekHtml).toMatch(/<button[^>]*type="submit"[^>]*disabled/);
+    } finally {
+      mockNativesState.pending = false;
+      client.clear();
+    }
+  });
+
+  it("Round 2 #17：Antigravity 在桌面端显示配置指引，在移动端隐藏桌面指引", () => {
+    const agEntry: ProviderEntry = {
+      id: "ag-guide",
+      name: "Antigravity",
+      kind: { type: "native", provider: "antigravity" },
+      enabled: true,
+    };
+    const desktopHtml = renderDialog(agEntry);
+    expect(desktopHtml).toContain(zh["edit.guideButton"]);
+
+    const client = new QueryClient();
+    const mobileHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <EditDialog open mobile initial={agEntry} onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    client.clear();
+    expect(mobileHtml).toContain(zh["edit.mobileClientUnsupported"]);
+    expect(mobileHtml).not.toContain(zh["edit.guideButton"]);
   });
 });

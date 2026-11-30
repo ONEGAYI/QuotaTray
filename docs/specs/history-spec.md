@@ -26,7 +26,7 @@ CLI 查看（M5-a）提供数据底座。存储使用 SQLite（rusqlite，bundle
 | 列 | 类型 | 说明 |
 |---|---|---|
 | `provider_id` | TEXT | 条目 id |
-| `window_key` | TEXT | 窗口键：`plan_name` 非空（去空白）取之，否则回退序数 `w0/w1…`（`history::window_key`） |
+| `window_key` | TEXT | 窗口键：优先取 `extra.window_key`（如 `Antigravity::<pool_id>::<window>` 稳态键），否则取非空（去空白）的 `plan_name`，再否则回退序数 `w0/w1…`（`history::window_key`） |
 | `sampled_at` | INTEGER | 采样时刻，epoch 毫秒 |
 | `used` / `remaining` / `total` | REAL | 可空数值（`Option<f64>` 原样保留空值） |
 | `unit` | TEXT | `USD`/`CNY`/`%` 等 |
@@ -137,11 +137,12 @@ quota history clear [id] [--yes]
 ### 7.1 窗口语义过滤
 
 窗口键按文本归类语义类别（core `window_kind`，对**冻结键**的启发式）：
-native 五家订阅平台的窗口名遵循「全名（短标注）」约定——含 `（5h）`
-归 **5h 类**，含 `（week…）` 归**周类**（覆盖 Claude 的 week·Opus /
-week·Sonnet 变体）；Codex 动态时长窗（`（30d）`、`（8h）`、`（15h）`/
-`（25h）` 等任意 `{n}h`/`{n}d`）、GLM `（MCP）`、Gemini 模型档位窗、
-余额单窗、`w0` 回退键归**其他**（`5h` 系匹配要求命中位置前一字符
+对于带 `Antigravity::<pool_id>::<window>` 前缀的结构化稳态键，仅取末尾 `::`
+之后的 `<window>` 段做归类，避免自定义池 ID 串扰；其余窗口键保持原有全文匹配规则，
+如 native 订阅平台含 `（5h）` 归 **5h 类**，含 `（week…）` 归**周类**（覆盖 Claude 的
+`week·Opus` / `week·Sonnet` 变体），以及模板/脚本自定义名 `5h::Quota` 仍归 **5h 类**；
+Codex 动态时长窗（`（30d）`、`（8h）`、`（15h）`/`（25h）` 等任意 `{n}h`/`{n}d`）、
+GLM `（MCP）`、Gemini 模型档位窗、余额单窗、`w0` 回退键归**其他**（`5h` 系匹配要求命中位置前一字符
 非数字——ASCII 与中文数字（防 `15h` 子串含 `5h`、`十五小时` 含
 `五小时` 的误归类））。模板/脚本的自定义
 窗口名 best-effort：半角括号、`5小时`/`五小时`、`week`/`周` 等写法

@@ -165,6 +165,7 @@ fn window_row(utilization: f64, label: &str, window: &Value) -> UsageData {
         is_valid: None,
         invalid_message: None,
         extra: None,
+        ..Default::default()
     }
 }
 

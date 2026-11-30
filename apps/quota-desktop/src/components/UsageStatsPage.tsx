@@ -4,8 +4,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSPrope
 import { api } from "../api";
 import { markerNetText, markerRateText, markerSpanText, markerUnobservedText } from "../display";
 import { useLang } from "../i18n";
-import { useHistories, useSettings } from "../queries";
-import type { ProviderEntry, Settings, UsageComparisonSeries } from "../types";
+import { useHistories, useProviderStates, useSettings } from "../queries";
+import type { ProviderEntry, QueryOutcome, Settings, UsageComparisonSeries } from "../types";
 import { UsageComparisonDialog, type UsageComparisonCandidate } from "./UsageComparisonDialog";
 import { detailComparisonIds, initialUsageComparisons, partitionCompatibleUsageScopes, removeUsageComparison, resolveUsageComparisonMetrics, shouldShowFocusedGap, usageComparisonId, usageTooltipDock } from "./usageComparisonView";
 import { Button, DialogShell, SegmentedControl, Tooltip } from "./ui";
@@ -28,19 +28,129 @@ interface Props { providers: ProviderEntry[]; providersLoading: boolean; provide
 const HISTORY_FETCH_SPAN_MS = Math.max(...Object.values(USAGE_RANGES).map((item) => item.spanMs));
 const SERIES_COLORS = ["var(--qt-series-1)", "var(--qt-series-2)", "var(--qt-series-3)", "var(--qt-series-4)"];
 
+export interface SnapshotWindowLabelEntry {
+  poolName: string | null;
+  window: string | null;
+  planName: string | null;
+}
+
+function localizeWindowToken(raw: string, lang: "zh" | "en"): string {
+  const label = raw.trim().toLowerCase();
+  if (label === "week" || label === "weekly") return lang === "zh" ? "周限" : "Weekly";
+  if (label === "month" || label === "monthly") return lang === "zh" ? "月限" : "Monthly";
+  if (label === "daily" || label === "day") return lang === "zh" ? "日限" : "Daily";
+  return raw.trim();
+}
+
 /** 历史窗口键 → 图例显示名。窗口键是冻结的 `plan_name` 文本（见 core
  *  `history::window_key`），本地化只发生在展示层；新平台引入新窗口标注
  *  时须在此与 `display.windowShortLabel` 同步补映射，否则图例会中英混杂。 */
 export function scopeName(windowKey: string, index: number, lang: "zh" | "en"): string {
   const bracketed = windowKey.match(/（([^）]+)）|\(([^)]+)\)/)?.slice(1).find(Boolean);
   if (bracketed) {
-    const label = bracketed.toLowerCase();
-    if (label === "week") return lang === "zh" ? "周限" : "Weekly";
-    if (label === "month") return lang === "zh" ? "月限" : "Monthly";
-    return bracketed;
+    const dotIdx = bracketed.lastIndexOf("·");
+    if (dotIdx !== -1) {
+      const prefix = bracketed.slice(0, dotIdx).trim();
+      const suffix = bracketed.slice(dotIdx + 1).trim();
+      return `${prefix} · ${localizeWindowToken(suffix, lang)}`;
+    }
+    return localizeWindowToken(bracketed, lang);
+  }
+  // 持久化稳态历史键 `Antigravity::<pool_id>::<win>`（#10/#9）：实时状态缺失时按互斥命名空间回退语义展示名
+  const agStable = windowKey.match(/^Antigravity::(.+?)::([^:]+)$/);
+  if (agStable) {
+    const rawPoolId = agStable[1].trim();
+    const poolLabel =
+      rawPoolId === "gemini" || rawPoolId === "exp-gemini" || rawPoolId === "inferred-gemini"
+        ? "Gemini"
+        : rawPoolId === "claude" || rawPoolId === "exp-claude" || rawPoolId === "inferred-claude"
+          ? "Claude / GPT"
+          : rawPoolId === "gemini-argon" ||
+              rawPoolId === "exp-gemini-argon" ||
+              rawPoolId === "inferred-gemini-argon"
+            ? "Gemini (Argon)"
+            : rawPoolId.startsWith("inferred-stem-")
+              ? rawPoolId.slice("inferred-stem-".length)
+              : rawPoolId.startsWith("exp-")
+                ? rawPoolId.slice(4)
+                : rawPoolId;
+    return `${poolLabel} · ${localizeWindowToken(agStable[2], lang)}`;
   }
   if (/^w\d+(?:#\d+)?$/.test(windowKey)) return lang === "zh" ? `窗口 ${index + 1}` : `Window ${index + 1}`;
   return windowKey;
+}
+
+/** 从单一权威查询状态（`providerStates`，启动已灌入快照且每次提交串行更新）提取结构化池名/周期，不以墙钟时间戳竞胜（#12/L2/L3）。 */
+export function buildSnapshotWindowLabelMap(
+  providerStates: Record<string, QueryOutcome> | undefined,
+): Map<string, SnapshotWindowLabelEntry> {
+  const map = new Map<string, SnapshotWindowLabelEntry>();
+  if (!providerStates) return map;
+  for (const [providerId, outcome] of Object.entries(providerStates)) {
+    for (const row of outcome?.data ?? []) {
+      if (row.ephemeral_identity === true) continue;
+      const extra = row.extra;
+      if (!extra || typeof extra !== "object" || Array.isArray(extra)) continue;
+      const rec = extra as Record<string, unknown>;
+      if (rec.window_key_contract !== "quota-core/v1") continue;
+      const winKeyRaw = rec.window_key;
+      if (typeof winKeyRaw !== "string" || !winKeyRaw.trim()) continue;
+      const poolName =
+        typeof rec.pool_name === "string" && rec.pool_name.trim() ? rec.pool_name.trim() : null;
+      const winToken =
+        typeof rec.window === "string" && rec.window.trim() ? rec.window.trim() : null;
+      const planName =
+        typeof row.plan_name === "string" && row.plan_name.trim() ? row.plan_name.trim() : null;
+      if (!(poolName && winToken) && !planName) continue;
+
+      const fullKey = `${providerId}\0${winKeyRaw.trim()}`;
+      if (!map.has(fullKey)) {
+        map.set(fullKey, { poolName, window: winToken, planName });
+      }
+    }
+  }
+  return map;
+}
+
+export function resolveHistoryWindowName(
+  providerId: string,
+  windowKey: string,
+  index: number,
+  lang: "zh" | "en",
+  snapshotWindowLabels: Map<string, SnapshotWindowLabelEntry>,
+): string {
+  const mapped = snapshotWindowLabels.get(`${providerId}\0${windowKey}`);
+  if (mapped?.poolName && mapped.window) {
+    return `${mapped.poolName} · ${localizeWindowToken(mapped.window, lang)}`;
+  }
+  return scopeName(mapped?.planName ?? windowKey, index, lang);
+}
+
+/** 两个不同的池键可能回退成同一图例。按原窗口键区分显示名，
+ *  同一窗口的不同度量共用名称；组合身份和色槽不变。 */
+function disambiguateAntigravityWindows(candidates: UsageComparisonCandidate[]): UsageComparisonCandidate[] {
+  const grouped = new Map<string, Set<string>>();
+  for (const { windowKey, windowName } of candidates) {
+    const keys = grouped.get(windowName) ?? new Set<string>();
+    keys.add(windowKey);
+    grouped.set(windowName, keys);
+  }
+  const used = new Set(grouped.keys());
+  const overrides = new Map<string, string>();
+  for (const [name, keys] of grouped) {
+    if (keys.size < 2) continue;
+    let number = 1;
+    for (const key of [...keys].sort()) {
+      let label: string;
+      do { label = `${name} (${number++})`; } while (used.has(label));
+      used.add(label);
+      overrides.set(key, label);
+    }
+  }
+  if (overrides.size === 0) return candidates;
+  return candidates.map((item) => ({
+    ...item, windowName: overrides.get(item.windowKey) ?? item.windowName,
+  }));
 }
 
 function formatNumber(value: number, metric: HistorySeries["metric"]): string {
@@ -67,6 +177,11 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   const { lang, t } = useLang();
   const qc = useQueryClient();
   const settings = useSettings();
+  const providerStates = useProviderStates();
+  const snapshotWindowLabels = useMemo(
+    () => buildSnapshotWindowLabelMap(providerStates.data),
+    [providerStates.data],
+  );
   const providerIds = useMemo(() => providers.map((provider) => provider.id), [providers]);
   const histories = useHistories(providerIds, HISTORY_FETCH_SPAN_MS);
   const [rangeNow, setRangeNow] = useState(() => Date.now());
@@ -114,11 +229,14 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
 
   const candidates = useMemo<UsageComparisonCandidate[]>(() => providers.flatMap((provider, providerIndex) => {
     const points = histories[providerIndex]?.data ?? [];
-    return buildHistorySeries(points, USAGE_RANGES["7d"].bucketMs).map((series, index) => ({
+    const providerCandidates = buildHistorySeries(points, USAGE_RANGES["7d"].bucketMs).map((series, index) => ({
       id: usageComparisonId(provider.id, series.windowKey, series.metric), providerId: provider.id, providerName: provider.name,
-      windowKey: series.windowKey, windowName: scopeName(series.windowKey, index, lang), metric: series.metric, unit: series.unit,
+      windowKey: series.windowKey, windowName: resolveHistoryWindowName(provider.id, series.windowKey, index, lang, snapshotWindowLabels), metric: series.metric, unit: series.unit,
     }));
-  }), [histories, lang, providers]);
+    return provider.kind.type === "native" && provider.kind.provider === "antigravity"
+      ? disambiguateAntigravityWindows(providerCandidates)
+      : providerCandidates;
+  }), [histories, lang, providers, snapshotWindowLabels]);
 
   const storedSelection = settings.data?.usage_comparison_series;
   const effectiveSelection = useMemo<UsageComparisonSeries[]>(() => {
@@ -209,10 +327,10 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
       if (seriesIndex < 0) return [];
       const series = built[seriesIndex];
       const stableName = candidates.find((candidate) => candidate.id === usageComparisonId(provider.id, series.windowKey, series.metric))?.windowName;
-      return [{ ...series, id: usageComparisonId(provider.id, series.windowKey, series.metric), providerId: provider.id, providerName: provider.name, name: stableName ?? scopeName(series.windowKey, seriesIndex, lang), colorSlot: selection.color_slot, bucketMs: rangeConfig.bucketMs }];
+      return [{ ...series, id: usageComparisonId(provider.id, series.windowKey, series.metric), providerId: provider.id, providerName: provider.name, name: stableName ?? resolveHistoryWindowName(provider.id, series.windowKey, seriesIndex, lang, snapshotWindowLabels), colorSlot: selection.color_slot, bucketMs: rangeConfig.bucketMs }];
     });
     return partitionCompatibleUsageScopes(builtScopes);
-  }, [candidates, effectiveSelection, histories, lang, providers, rangeConfig.bucketMs, totalDomain]);
+  }, [candidates, effectiveSelection, histories, lang, providers, rangeConfig.bucketMs, snapshotWindowLabels, totalDomain]);
   const scopes: UsageScope[] = scopePartition.visible;
   useEffect(() => { if (focusedId && !scopes.some((scope) => scope.id === focusedId)) setFocusedId(null); }, [focusedId, scopes]);
   const legendItems = useMemo(() => buildLegendItems(

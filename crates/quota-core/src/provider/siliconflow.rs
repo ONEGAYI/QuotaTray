@@ -122,6 +122,7 @@ impl NativeProvider for SiliconFlow {
             is_valid: None,
             invalid_message: None,
             extra: None,
+            ..Default::default()
         }])
     }
 }
@@ -159,6 +160,7 @@ mod tests {
                 is_valid: None,
                 invalid_message: None,
                 extra: None,
+                ..Default::default()
             }]
         );
     }

@@ -40,6 +40,9 @@ pub struct UsageData {
     /// 平台特有的结构化附加信息。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra: Option<serde_json::Value>,
+    /// 核心受控的临时匿名身份标记（不从用户 `extra` 读取；`Some(true)` 时跳过历史入库与告警跟踪）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_identity: Option<bool>,
 }
 
 /// 查询错误的双轨分类。
@@ -127,24 +130,43 @@ impl std::fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
-/// 已用百分比（0-100）：`unit == "%"` 直读 `used`，否则 `used/total` 换算；
-/// 数据不足返回 `None`。与前端 `display.ts` 的 `usedPercent` 互为镜像
-/// （低余额卡片高亮与后端低余额提醒共用同一语义）。
+/// 已用百分比（0-100）：`unit == "%"` 时优先直读 `used`（缺 `used` 但有 `remaining`
+/// 时按 `100 - remaining` 归一化，兼容仅填 `remaining` 的模板/脚本），否则
+/// `used/total` 换算；数据不足返回 `None`。与前端 `display.ts` 的 `usedPercent`
+/// 互为镜像（低余额卡片高亮与后端低余额提醒共用同一语义）。
 pub fn used_percent(data: &UsageData) -> Option<f64> {
     if data.unit.as_deref() == Some("%") {
-        return data.used;
+        if let Some(used) = data.used.filter(|v| v.is_finite()) {
+            return Some(used);
+        }
+        if let Some(remaining) = data.remaining.filter(|v| v.is_finite()) {
+            return Some(100.0 - remaining);
+        }
+        return None;
     }
     match (data.used, data.total) {
-        (Some(used), Some(total)) if total > 0.0 => Some(used / total * 100.0),
+        (Some(used), Some(total)) if total > 0.0 && used.is_finite() && total.is_finite() => {
+            Some(used / total * 100.0)
+        }
         _ => None,
     }
 }
 
-/// 剩余百分比（0-100，展示口径）：`unit == "%"` 时 `100−used`，否则
-/// `100−used/total` 换算；数据不足返回 `None`。与前端 `display.ts` 的
-/// `remainingPercent` 互为镜像。这是 [`used_percent`]（协议口径）的展示侧
-/// 换算——两口径之和恒为 100，消费方不得各自局部反向换算。
+/// 剩余百分比（0-100，展示口径）：`unit == "%"` 时优先 `100−used`（缺 `used` 但有
+/// `remaining` 时直读 `remaining`），否则 `100−used/total` 换算；数据不足返回
+/// `None`。与前端 `display.ts` 的 `remainingPercent` 互为镜像。这是
+/// [`used_percent`]（协议口径）的展示侧换算——两口径之和恒为 100，消费方不得
+/// 各自局部反向换算。
 pub fn remaining_percent(data: &UsageData) -> Option<f64> {
+    if data.unit.as_deref() == Some("%") {
+        if let Some(used) = data.used.filter(|v| v.is_finite()) {
+            return Some(100.0 - used);
+        }
+        if let Some(remaining) = data.remaining.filter(|v| v.is_finite()) {
+            return Some(remaining);
+        }
+        return None;
+    }
     used_percent(data).map(|p| 100.0 - p)
 }
 
@@ -165,6 +187,7 @@ mod tests {
             is_valid: Some(true),
             invalid_message: None,
             extra: Some(serde_json::json!({ "resetTime": "2026-08-23T12:00:00Z" })),
+            ephemeral_identity: Some(true),
         };
         let json = serde_json::to_string(&data).unwrap();
         let back: UsageData = serde_json::from_str(&json).unwrap();
@@ -243,12 +266,20 @@ mod tests {
         assert_eq!(remaining_percent(&bad_total), None);
         // 字段缺失（余额型无 total 等）
         assert_eq!(remaining_percent(&UsageData::default()), None);
-        // "%" 单位但 used 缺失
+        // "%" 单位但 used 与 remaining 皆缺失
         let pct_missing = UsageData {
             unit: Some("%".into()),
             ..Default::default()
         };
         assert_eq!(remaining_percent(&pct_missing), None);
+        // "%" 单位仅填 remaining（兼容旧模板/脚本）：直读 remaining 且与 used_percent 互补
+        let pct_rem_only = UsageData {
+            remaining: Some(62.0),
+            unit: Some("%".into()),
+            ..Default::default()
+        };
+        assert_eq!(remaining_percent(&pct_rem_only), Some(62.0));
+        assert_eq!(used_percent(&pct_rem_only), Some(38.0));
     }
 
     /// 契约：used_percent 与前端 display.ts usedPercent 镜像——

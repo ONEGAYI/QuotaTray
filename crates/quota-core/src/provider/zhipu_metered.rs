@@ -90,6 +90,7 @@ fn row(
         invalid_message: None,
         // 余额响应可能包含 grant 标识或账户信息，不向 dev-smoke 透传。
         extra: None,
+        ..Default::default()
     })
 }
 

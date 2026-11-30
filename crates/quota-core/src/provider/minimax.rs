@@ -62,6 +62,7 @@ fn window_row(
         is_valid: None,
         invalid_message: None,
         extra: None,
+        ..Default::default()
     })
 }
 

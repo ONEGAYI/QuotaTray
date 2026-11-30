@@ -64,6 +64,7 @@ impl NativeProvider for DeepSeek {
             is_valid: Some(is_available),
             invalid_message: (!is_available).then(|| "账户不可用（is_available=false）".into()),
             extra: None,
+            ..Default::default()
         }])
     }
 }
@@ -103,6 +104,7 @@ mod tests {
                 is_valid: Some(true),
                 invalid_message: None,
                 extra: None,
+                ..Default::default()
             }]
         );
     }

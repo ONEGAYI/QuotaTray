@@ -132,6 +132,7 @@ impl NativeProvider for AliyunBss {
             is_valid: Some(true),
             invalid_message: None,
             extra: None,
+            ..Default::default()
         }])
     }
 }
@@ -343,6 +344,7 @@ mod tests {
                 is_valid: Some(true),
                 invalid_message: None,
                 extra: None,
+                ..Default::default()
             }]
         );
     }

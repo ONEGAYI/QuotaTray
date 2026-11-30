@@ -41,6 +41,16 @@ describe("guideDocs（vite glob 收集）", () => {
     expect(Object.keys(GUIDE_DOCS.en).length).toBeGreaterThan(0);
     expect(GUIDE_DOCS.zh["aliyun-balance-setup-guide.md"]).toContain("# 阿里云余额监控配置指引");
     expect(GUIDE_DOCS.en["aliyun-balance-setup-guide.md"]).toContain("# Aliyun Balance Monitoring Setup Guide");
+    expect(GUIDE_DOCS.zh["antigravity-setup-guide.md"]).toContain("# Antigravity 额度监控配置指引");
+    expect(GUIDE_DOCS.en["antigravity-setup-guide.md"]).toContain("# Antigravity Quota Setup Guide");
+    expect(resolveGuideDoc("antigravity", "zh")).toEqual({
+      lang: "zh",
+      key: "antigravity-setup-guide.md",
+    });
+    expect(resolveGuideDoc("antigravity", "en")).toEqual({
+      lang: "en",
+      key: "antigravity-setup-guide.md",
+    });
   });
 
   it("契约：GUIDE_FOR_PROVIDER 登记的文档名至少在一种语言内被 glob 收集", () => {

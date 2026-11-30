@@ -1,4 +1,4 @@
-//! Android 系统通知设置页 JNI 桥：Rust → `NotificationHelper`（Kotlin）。
+//! Android 系统通知设置页与余额通知 JNI 桥：Rust → `NotificationHelper`（Kotlin）。
 //!
 //! 职责边界与类加载约束同 [`crate::apk_install`]（公共桥
 //! `with_helper_class_named` 的模式说明见彼处模块注释）：Intent 构造与
@@ -9,6 +9,66 @@ use jni::objects::JValue;
 
 /// 注入的 Kotlin helper 全限定类名（与 android-post-init.mjs 生成一致）。
 const HELPER_CLASS: &str = "com.quotatray.android.NotificationHelper";
+
+/// Worker 冷启动时没有 Tauri setup，仍同前台使用同一个通知渠道。
+pub(crate) fn ensure_balance_channel(name: &str) {
+    let result =
+        crate::apk_install::with_helper_class_named(HELPER_CLASS, |env, context, helper| {
+            let channel = env
+                .new_string(crate::update_ctl::MESSAGES_CHANNEL_ID)
+                .map_err(|e| e.to_string())?;
+            let name = env.new_string(name).map_err(|e| e.to_string())?;
+            env.call_static_method(
+                helper,
+                "ensureBalanceChannel",
+                "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+                &[
+                    JValue::Object(context),
+                    JValue::Object(&channel),
+                    JValue::Object(&name),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(())
+        });
+    if let Err(e) = result {
+        log::warn!("准备额度通知渠道失败：{e}");
+    }
+}
+
+/// 直接同步调用系统通知，不经过 Tauri UI 线程或 Kotlin 二次派送队列。
+/// 权限/渠道关闭或送达失败返回 false，由调用方保留有效的待展示边沿。
+pub(crate) fn post_balance_notification(title: &str, body: &str) -> bool {
+    static NOTIFY_ID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(20_001);
+    let id = NOTIFY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let result =
+        crate::apk_install::with_helper_class_named(HELPER_CLASS, |env, context, helper| {
+            let channel = env
+                .new_string(crate::update_ctl::MESSAGES_CHANNEL_ID)
+                .map_err(|e| e.to_string())?;
+            let title = env.new_string(title).map_err(|e| e.to_string())?;
+            let body = env.new_string(body).map_err(|e| e.to_string())?;
+            env.call_static_method(
+            helper,
+            "postBalanceNotification",
+            "(Landroid/content/Context;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)Z",
+            &[
+                JValue::Object(context),
+                JValue::Object(&channel),
+                JValue::Int(id),
+                JValue::Object(&title),
+                JValue::Object(&body)
+            ],
+        ).and_then(|ret| ret.z()).map_err(|e| e.to_string())
+        });
+    match result {
+        Ok(sent) => sent,
+        Err(e) => {
+            log::warn!("系统额度通知发送失败：{e}");
+            false
+        }
+    }
+}
 
 /// 跳系统「应用通知设置」页（`ACTION_APP_NOTIFICATION_SETTINGS`，
 /// API 26+ 均有；本应用 minSdk 24，API 24/25 无该 action 时 Kotlin 侧

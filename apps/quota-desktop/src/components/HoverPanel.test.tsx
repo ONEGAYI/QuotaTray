@@ -225,4 +225,20 @@ describe("单账户回退模式（spec #151 / T-31）", () => {
     expect(html).toContain("尚无数据");
     expect(html).not.toContain("已获取");
   });
+
+  it("Round 1 #11：single 模式完整渲染 4 个及以上 Antigravity 窗口且第 4 窗口低余量同样高亮", () => {
+    const html = renderPanel([
+      { used: 10, unit: "%", plan_name: "Antigravity（Gemini · 5h）" },
+      { used: 20, unit: "%", plan_name: "Antigravity（Gemini · week）" },
+      { used: 30, unit: "%", plan_name: "Antigravity（Claude / GPT · 5h）" },
+      { used: 90, unit: "%", plan_name: "Antigravity（Gemini (Argon) · week）" },
+    ]);
+    expect((html.match(/class="qt-hover-usage"/g) ?? []).length).toBe(4);
+    expect(html).toContain("Antigravity（Gemini · 5h）");
+    expect(html).toContain("Antigravity（Gemini · week）");
+    expect(html).toContain("Antigravity（Claude / GPT · 5h）");
+    expect(html).toContain("Antigravity（Gemini (Argon) · week）");
+    expect(html).toContain("剩余 10%");
+    expect(html).toContain('class="qt-hover-ring is-alert"');
+  });
 });

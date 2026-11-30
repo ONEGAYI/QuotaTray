@@ -1,0 +1,230 @@
+// @vitest-environment jsdom
+// ProviderCard 交互契约（jsdom）：模型池 Tab 切换更新展示窗口、错误配置指引入口点击打开与关闭。
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { zh } from "../i18n/zh";
+import type { NativeMeta, ProviderEntry, QueryOutcome } from "../types";
+import { ProviderCard } from "./ProviderCard";
+
+const mockState = vi.hoisted(() => ({
+  outcome: undefined as QueryOutcome | undefined,
+}));
+
+vi.mock("../i18n", () => ({
+  useLang: () => ({
+    lang: "zh",
+    t: (key: keyof typeof zh, params?: Record<string, string | number>) =>
+      Object.entries(params ?? {}).reduce(
+        (text, [name, value]) => text.replaceAll(`{${name}}`, String(value)),
+        zh[key] as string,
+      ),
+  }),
+}));
+
+vi.mock("../queries", () => ({
+  useProviderQuery: () => ({ data: mockState.outcome, isFetching: false }),
+  usePeakFlipTick: () => Date.UTC(2026, 8, 26),
+}));
+
+vi.mock("./guideDocs", () => ({
+  GUIDE_DOCS: {
+    zh: {
+      "antigravity-setup-guide.md": "# Antigravity 配置指引\n\n启用 `--remote-debugging-port=0`",
+    },
+    en: {
+      "antigravity-setup-guide.md": "# Antigravity Setup Guide",
+    },
+  },
+  BUNDLE_ASSETS: {},
+  GUIDE_FOR_PROVIDER: {
+    aliyun_bss: "aliyun-balance-setup-guide.md",
+    antigravity: "antigravity-setup-guide.md",
+  },
+  resolveGuideDoc: (providerId: string, lang: "zh" | "en") =>
+    providerId === "antigravity"
+      ? { lang, key: "antigravity-setup-guide.md" }
+      : null,
+  bundleImageSrc: () => null,
+}));
+
+const agMeta: NativeMeta = {
+  id: "antigravity",
+  name: "Antigravity",
+  supports_plan_variant: false,
+  uses_cli_credentials: true,
+  uses_api_key2: false,
+  console_url: "https://antigravity.google",
+  custom_models: [],
+  pricing_by_currency: {},
+  pricing: null,
+};
+
+const agEntry: ProviderEntry = {
+  id: "ag-test",
+  name: "Antigravity",
+  kind: { type: "native", provider: "antigravity" },
+  enabled: true,
+};
+
+function renderCard(entry = agEntry) {
+  const client = new QueryClient();
+  const result = render(
+    <QueryClientProvider client={client}>
+      <ProviderCard
+        entry={entry}
+        nativeMeta={entry.kind.type === "native" ? agMeta : undefined}
+        intervalMinutes={5}
+        thresholdPercent={20}
+        onEdit={() => {}}
+      />
+    </QueryClientProvider>,
+  );
+  return { client, ...result };
+}
+
+beforeEach(() => {
+  mockState.outcome = undefined;
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe("ProviderCard 交互回归", () => {
+  it("来源随实际结果从 CLI 切换到桌面，失败时不显示上次来源", () => {
+    const entry = { ...agEntry, prefer_antigravity_cli: true };
+    const outcome = (source: "cli" | "desktop"): QueryOutcome => ({
+      ok: true,
+      at: Date.UTC(2026, 8, 26, 12, 0, 0),
+      error: null,
+      data: [{
+        used: 20,
+        unit: "%",
+        extra: { antigravity_source: source, antigravity_cli_path: "C:\\Apps\\agy.exe" },
+      }],
+    });
+    mockState.outcome = outcome("cli");
+    const { client, rerender } = renderCard(entry);
+    const renderUpdated = () => rerender(
+      <QueryClientProvider client={client}>
+        <ProviderCard entry={entry} nativeMeta={agMeta} intervalMinutes={5} thresholdPercent={20} onEdit={() => {}} />
+      </QueryClientProvider>,
+    );
+    try {
+      expect(screen.getByLabelText("本次额度查询来自于 CLI（C:\\Apps\\agy.exe）")).toBeTruthy();
+      mockState.outcome = outcome("desktop");
+      renderUpdated();
+      expect(screen.queryByLabelText("本次额度查询来自于 CLI（C:\\Apps\\agy.exe）")).toBeNull();
+      expect(screen.getByLabelText("本次额度查询来自于桌面客户端")).toBeTruthy();
+      mockState.outcome = {
+        ok: false,
+        at: Date.UTC(2026, 8, 26, 12, 1, 0),
+        data: null,
+        error: { kind: "deterministic", message: "unavailable" },
+      };
+      renderUpdated();
+      expect(screen.queryByLabelText("本次额度查询来自于桌面客户端")).toBeNull();
+    } finally {
+      client.clear();
+    }
+  });
+
+  it("点击模型池 Tab 切换展示对应池子的百分比与窗口标签", () => {
+    mockState.outcome = {
+      ok: true,
+      at: Date.UTC(2026, 8, 26, 12, 0, 0),
+      error: null,
+      data: [
+        {
+          used: 20,
+          remaining: 80,
+          unit: "%",
+          plan_name: "Antigravity（Gemini · 5h）",
+          extra: {
+            pool_id: "gemini",
+            pool_name: "Gemini",
+            window: "5h",
+          },
+        },
+        {
+          used: 60,
+          remaining: 40,
+          unit: "%",
+          plan_name: "Antigravity（Claude / GPT · week）",
+          extra: {
+            pool_id: "claude",
+            pool_name: "Claude / GPT",
+            window: "weekly",
+          },
+        },
+      ],
+    };
+
+    const { client } = renderCard();
+    try {
+      const geminiTab = screen.getByRole("button", { name: "Gemini" });
+      const claudeTab = screen.getByRole("button", { name: "Claude / GPT" });
+      expect(geminiTab.getAttribute("aria-pressed")).toBe("true");
+      expect(claudeTab.getAttribute("aria-pressed")).toBe("false");
+      expect(screen.getByText("80%")).toBeTruthy();
+      expect(screen.getByText("剩余 5h")).toBeTruthy();
+
+      fireEvent.click(claudeTab);
+      expect(claudeTab.getAttribute("aria-pressed")).toBe("true");
+      expect(geminiTab.getAttribute("aria-pressed")).toBe("false");
+      expect(screen.getByText("40%")).toBeTruthy();
+      expect(screen.getByText("剩余 周限")).toBeTruthy();
+    } finally {
+      client.clear();
+    }
+  });
+
+  it("脚本 extra 同名元数据不会生成 Antigravity 的池标签页", () => {
+    mockState.outcome = {
+      ok: true,
+      at: Date.UTC(2026, 8, 26, 12, 0, 0),
+      error: null,
+      data: ["ScriptPoolA", "ScriptPoolB"].map((pool, n) => ({
+        used: 20 + n * 10,
+        unit: "%",
+        plan_name: `脚本窗口 ${n + 1}`,
+        extra: { pool_id: pool, pool_name: pool, window: "weekly" },
+      })),
+    };
+    const { client } = renderCard({
+      ...agEntry,
+      kind: { type: "script", code: "fixture" },
+    });
+    try {
+      expect(screen.getByText("80%")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "ScriptPoolA" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "ScriptPoolB" })).toBeNull();
+    } finally {
+      client.clear();
+    }
+  });
+
+  it("点击配置指引按钮可打开指引弹窗并点击关闭", () => {
+    mockState.outcome = {
+      ok: false,
+      at: Date.UTC(2026, 8, 26, 12, 0, 0),
+      data: [],
+      error: { kind: "deterministic", message: "missing port" },
+    };
+
+    const { client } = renderCard();
+    try {
+      expect(screen.queryByRole("dialog")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: zh["card.viewSetupGuide"] }));
+      const dialog = screen.getByRole("dialog");
+      expect(dialog.textContent).toContain("Antigravity");
+
+      const closeBtns = within(dialog).getAllByRole("button", { name: zh["common.close"] });
+      fireEvent.click(closeBtns[closeBtns.length - 1]);
+      expect(screen.queryByRole("dialog")).toBeNull();
+    } finally {
+      client.clear();
+    }
+  });
+});

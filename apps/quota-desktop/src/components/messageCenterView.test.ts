@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   RECOVERED_TTL_MS,
+  acceptBalanceNotices,
   hasUnread,
   mergeMessage,
   messageId,
@@ -24,6 +25,30 @@ describe("消息中心纯逻辑", () => {
     name: providerId,
     remainingPercent,
     at,
+  });
+
+  it("回前台带回有效低额红点，迟到的移交不能覆盖较新事件", () => {
+    const seen = new Map<string, number>();
+    const now = 1_000_100;
+    const pending = { provider_id: "p1", name: "p1", remaining_percent: 8, at: now - 10 };
+    expect(acceptBalanceNotices([{ ...pending, kind: "low-balance", seq: 4 }], seen, now))
+      .toEqual([low("p1")]);
+    const newRecovery = { ...pending, kind: "balance-recovered" as const, remaining_percent: 98, seq: 6 };
+    expect(acceptBalanceNotices([newRecovery], seen, now))
+      .toEqual([recovered("p1", 98, now - 10)]);
+    expect(acceptBalanceNotices([
+      { ...pending, kind: "low-balance", seq: 5, at: now },
+      { ...pending, kind: "balance-recovered" },
+      { ...newRecovery },
+    ], seen, now)).toEqual([]);
+  });
+
+  it("保留跨重启有效恢复消息，但不让过期恢复挤掉其他卡片", () => {
+    const now = RECOVERED_TTL_MS + 10;
+    expect(acceptBalanceNotices([
+      { provider_id: "old", name: "old", kind: "balance-recovered", remaining_percent: 98, at: 10 },
+      { provider_id: "p1", name: "p1", kind: "balance-recovered", remaining_percent: 99, at: 11 },
+    ], new Map(), now)).toEqual([recovered("p1", 99, 11)]);
   });
 
   it("messageId 由 kind + 版本构成", () => {

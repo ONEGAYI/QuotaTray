@@ -391,8 +391,6 @@ pub fn run() {
             commands::get_settings,
             commands::save_settings,
             commands::patch_settings,
-            commands::take_recovery_messages,
-            commands::ack_recovery_message,
             commands::set_resolved_theme,
             commands::get_snapshots,
             commands::get_boot_state,

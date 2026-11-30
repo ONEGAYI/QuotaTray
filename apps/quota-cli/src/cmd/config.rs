@@ -452,6 +452,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -484,6 +485,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）

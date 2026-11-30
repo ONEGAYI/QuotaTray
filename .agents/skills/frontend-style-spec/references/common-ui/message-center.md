@@ -29,9 +29,10 @@
 - 已读语义：打开面板即全量已读（红点消失）；消息为会话级内存态，
   不持久化——**例外（2026-09-26 #132）**：恢复消息（balance-recovered）
   有跨重启待展示通道，Android 后台 Worker 触发的恢复事件落盘
-  `alert_state.json`，前端启动经 `take_recovery_messages` 读取即清并入列
-  （未读红点点亮）；广播路径入列后前端回执 `ack_recovery_message` 清盘，
-  防止已展示消息在下次启动重复亮红点。
+  `alert_state.json`。前端启动或恢复可见时，经 `set_app_foreground` 一次
+  接管盘上恢复消息和本进程尚未送达的有效余额边沿（低额或恢复），
+  按条目入列并点亮未读红点。同进程恢复及前台查询产生的余额消息，即使已发
+  系统通知，也保留原序号用于替换消息中心的旧状态；迟到的移交不能覆盖较新的实时消息。
 - **恢复消息自动退场**（2026-09-27）：balance-recovered 是一次性事件
   消息，不再常驻整个会话——App 层 60s tick 调 `pruneRecovered`（纯函数，
   见 `messageCenterView.ts`）按两条规则移除：其一，卡片已读且该条目快照
@@ -63,8 +64,8 @@
 `TitleBar` / `MobileTopBar` → `MessageCenter`；`update-ready` /
 `update-available` / `low-balance` / `balance-recovered` 四个后端事件驱动
 入列（合并语义见 `messageCenterView.ts` 的 `mergeMessage`，余额组替换
-见 `balanceGroupKey`）；恢复消息另有启动补读（`api.takeRecoveryMessages`
-一次消费）与广播回执（`api.ackRecoveryMessage`）。安装动作直调
+见 `balanceGroupKey`）；回前台由 `api.setAppForeground` 接管待展示的余额
+消息，与实时余额事件进入同一去重入口。安装动作直调
 `api.installUpdate()`——卡片文案已明示「退出并自动重启」后果，点击即
 确认，不再叠加系统 confirm（与设置页安装按钮的 confirm 入口语境不同）。
 

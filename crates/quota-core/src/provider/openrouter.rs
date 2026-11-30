@@ -59,6 +59,7 @@ impl NativeProvider for OpenRouter {
             is_valid: Some(!exhausted),
             invalid_message: exhausted.then(|| "额度已耗尽".into()),
             extra: None,
+            ..Default::default()
         }])
     }
 }

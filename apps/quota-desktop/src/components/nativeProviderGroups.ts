@@ -34,6 +34,7 @@ const KNOWN_GROUPS = [
   { key: "claude", ids: ["claude"] },
   { key: "codex", ids: ["codex"] },
   { key: "gemini", ids: ["gemini"] },
+  { key: "antigravity", ids: ["antigravity"] },
   { key: "grok", ids: ["grok"] },
 ] as const;
 

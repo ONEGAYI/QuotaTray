@@ -57,6 +57,9 @@ pub struct ProviderEntry {
     /// 与 CONTEXT.md「主度量」词条）。未知值 serde 拒绝（deny 惯例）。
     #[serde(default, skip_serializing_if = "PrimaryMetric::is_auto")]
     pub primary_metric: PrimaryMetric,
+    /// Antigravity 条目优先调用已登录的官方 CLI，未启用时保留桌面通道。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_antigravity_cli: bool,
     /// 查询是否走代理（条目级开关，默认 false 直连）。代理端口来自
     /// settings.json 的全局网络代理端口——开启但未配端口时查询报
     /// 确定性引导错误。旧配置无此字段天然兼容。
@@ -198,6 +201,30 @@ mod tests {
         p
     }
 
+    #[test]
+    fn antigravity_cli_preference_is_opt_in_and_roundtrips() {
+        let old = serde_json::json!({
+            "id": "agy",
+            "name": "Antigravity",
+            "kind": { "type": "native", "provider": "antigravity" }
+        });
+        let entry: ProviderEntry = serde_json::from_value(old.clone()).unwrap();
+        assert!(
+            serde_json::to_value(entry)
+                .unwrap()
+                .get("prefer_antigravity_cli")
+                .is_none()
+        );
+
+        let mut opted_in = old;
+        opted_in["prefer_antigravity_cli"] = serde_json::json!(true);
+        let entry: ProviderEntry = serde_json::from_value(opted_in).unwrap();
+        assert_eq!(
+            serde_json::to_value(entry).unwrap()["prefer_antigravity_cli"],
+            true
+        );
+    }
+
     /// 契约：旧配置无 avatar 字段天然兼容；None 不落盘；设值可往返。
     #[test]
     fn avatar_field_compat() {
@@ -246,6 +273,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -357,6 +385,7 @@ mod tests {
                 pricing: None,
                 plan_variant: Default::default(),
                 primary_metric: Default::default(),
+                prefer_antigravity_cli: false,
                 use_proxy: false,
                 console_url: None,
                 // 头像覆盖（None = 跟随平台品牌图）
@@ -452,6 +481,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -490,6 +520,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -520,6 +551,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -567,6 +599,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -593,6 +626,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）

@@ -750,7 +750,7 @@ function HoverPanelInner() {
     ? rows.reduce<number | null>((latest, row) => (row.at != null && (latest == null || row.at > latest) ? row.at : latest), null)
     : view.at;
 
-  const visibleWindows = view.data.filter((item) => item.is_valid !== false).slice(0, 3);
+  const visibleWindows = view.data.filter((item) => item.is_valid !== false);
   // T-22：阈值为剩余语义（默认 20），高亮方向为剩余 ≤ 阈值
   // （与后端 breach 同时机）；算不出剩余百分比视为永不触发。
   const overThreshold = view.data.some(

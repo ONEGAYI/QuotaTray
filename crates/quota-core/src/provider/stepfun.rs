@@ -52,6 +52,7 @@ impl NativeProvider for StepFun {
             is_valid: None,
             invalid_message: None,
             extra: None,
+            ..Default::default()
         }])
     }
 }
@@ -87,6 +88,7 @@ mod tests {
                 is_valid: None,
                 invalid_message: None,
                 extra: None,
+                ..Default::default()
             }]
         );
     }

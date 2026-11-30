@@ -1,5 +1,6 @@
 import claudeUrl from "../assets/providers/claude.svg";
 import aliyunUrl from "../assets/providers/aliyun.svg";
+import antigravityUrl from "../assets/providers/antigravity.svg";
 import deepseekUrl from "../assets/providers/deepseek.svg";
 import geminiUrl from "../assets/providers/gemini.svg";
 import grokUrl from "../assets/providers/grok.svg";
@@ -37,6 +38,7 @@ const PROVIDER_ICON_URLS: Readonly<Record<string, string>> = {
   claude: claudeUrl,
   codex: openaiUrl,
   gemini: geminiUrl,
+  antigravity: antigravityUrl,
   grok: grokUrl,
 };
 
@@ -51,6 +53,7 @@ const LIGHT_LOGO_IDS: ReadonlySet<string> = new Set(["stepfun"]);
  * 看到 4 个 Kimi 变体是噪音。新增品牌图只需加 import + 此处一行。 */
 const BRAND_ICON_URLS: Readonly<Record<string, string>> = {
   aliyun: aliyunUrl,
+  antigravity: antigravityUrl,
   claude: claudeUrl,
   deepseek: deepseekUrl,
   gemini: geminiUrl,

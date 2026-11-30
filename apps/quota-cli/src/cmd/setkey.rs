@@ -23,11 +23,16 @@ pub fn run(ctx: &Ctx, id: String, slot: Option<u8>) -> i32 {
         eprintln!("{}{}", t(lang, T::Err), texts::entry_not_found(lang, &id));
         return 1;
     };
-    // CLI 凭据型平台（订阅四家）凭据来自本机官方 CLI，set-key 无意义
-    if matches!(&entry.kind, ProviderKind::Native { provider }
-        if quota_core::provider::uses_cli_credentials(provider))
+    // CLI 凭据型 / 本机客户端型无需配置 API key，set-key 无意义
+    if let ProviderKind::Native { provider } = &entry.kind
+        && quota_core::provider::uses_cli_credentials(provider)
     {
-        println!("{}", t(lang, T::CliCredentialNote));
+        let note = if provider == "antigravity" {
+            T::ClientCredentialNote
+        } else {
+            T::CliCredentialNote
+        };
+        println!("{}", t(lang, note));
         return 0;
     }
     let second = match slot {
@@ -124,6 +129,7 @@ mod tests {
                 pricing: None,
                 plan_variant: quota_core::config::PlanVariant::Auto,
                 primary_metric: Default::default(),
+                prefer_antigravity_cli: false,
                 use_proxy: false,
                 console_url: None,
                 // 头像覆盖（None = 跟随平台品牌图）

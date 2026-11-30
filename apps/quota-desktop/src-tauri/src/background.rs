@@ -6,44 +6,23 @@
 //! （不碰内存 results 与 cache.json——避免与前台实例双写竞态，卡片
 //! 数值回前台由既有轮询/聚焦刷新追上）；低余额/恢复边沿判定与前台命令
 //! 路径共享 [`crate::state::LOW_BALANCE_NOTIFIED`] 全局静态及其磁盘镜像
-//! `alert_state.json`（否则冷热两路各自首次达标会双份通知；恢复事件的
-//! 待展示消息落盘，前台下次启动读取入列——判定与落盘不受系统通知
-//! 开关影响，开关只拦系统 toast）；通知不直接发送，以 JSON
-//! 返回由 Kotlin Worker 直发（渠道元数据随返回值携带，Rust 是渠道 id/名称
-//! 的单一数据源，Kotlin 幂等建渠道）。
+//! `alert_state.json`（恢复消息落盘，前台启动或恢复可见时读取）。
+//! 通知只由同一提交守卫下验票后同步调用 Kotlin 送达；若已回前台，
+//! 尚未送达的有效边沿交给应用内消息中心。
 //!
 //! 决策与组装纯函数全平台编译（host 单测）；IO 编排与 JNI 导出仅
 //! android 编译（模拟器/CI android-preview 验收）。
 
-use crate::commands::{
-    BalanceAlertAction, balance_alert_edge, balance_recovery_reached, low_balance_breach,
-};
-use crate::i18n::Lang;
-use crate::state::{DataPaths, LOW_BALANCE_NOTIFIED};
-use quota_core::UsageData;
-use serde::Serialize;
+use crate::alert_state::BalanceNotice;
+use crate::commands::{BalanceAlertAction, deliver_pending_balance_alert, remember_balance_alert};
+use crate::state::{CommitTarget, DataDirCommitGuard, DataPaths, QueryTicket};
+use quota_core::{AppConfig, ProviderEntry, UsageData};
 
-/// Worker JNI 返回的 JSON 顶层形状（Kotlin 侧 org.json 同名解析）。
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct BackgroundRefreshResult {
-    /// 通知渠道元数据：恒携带（Kotlin 幂等建渠道，与通知开关解耦——
-    /// 渠道先建好，开关只拦发送）。
-    pub channel: ChannelInfo,
-    /// 待直发的系统通知列表（空 = 本轮无通知：未达标/已登记过/通知
-    /// 开关关/应用前台——前台时通知留给前端轮询路径产生红点）。
-    pub notifications: Vec<NotificationItem>,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct ChannelInfo {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct NotificationItem {
-    pub title: String,
-    pub body: String,
+/// 仅保存本轮可能送达的票据，不传未经最终核验的通知文本。
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) struct NotificationCandidate {
+    id: String,
+    ticket: QueryTicket,
 }
 
 /// 后台刷新单轮决策（纯函数，host 单测；生产消费方在 android 模块，
@@ -79,117 +58,270 @@ pub fn decide_background_refresh(
     }
 }
 
-/// 组装 Worker 返回 JSON 的数据部分（纯函数，host 单测，allow 口径同
-/// 上）：`notify` 关闭时丢弃通知项仅保留渠道元数据（渠道恒建，见
-/// [`ChannelInfo`]）。
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn build_result(
-    channel: ChannelInfo,
-    notify: bool,
-    notifications: Vec<NotificationItem>,
-) -> BackgroundRefreshResult {
-    BackgroundRefreshResult {
-        channel,
-        notifications: if notify { notifications } else { Vec::new() },
-    }
-}
-
-/// 单条目提醒判定的输入束（collect_balance_alerts 独参打包，
-/// 避免参数清单过长）。
+/// 单条目提醒判定的输入束。
 struct BalanceAlertJob<'a> {
-    lang: &'a Lang,
     paths: &'a DataPaths,
-    id: &'a str,
-    name: &'a str,
+    entry: &'a ProviderEntry,
     data: &'a [UsageData],
     low_threshold: u8,
     recovery_threshold: u8,
     at: u64,
 }
 
-/// 低额度/恢复边沿判定 + 通知文案组装（前台命令路径与 Worker 共用的
-/// 判定核；从 android 模块上移 host 编译，契约测试可直接覆盖）：复用
-/// 前台路径的裁决与全局登记；锁内只碰集合，文案组装在锁外。恢复事件
-/// 额外把待展示消息落盘（#132：Worker 无前端可广播，前台下次启动经
-/// take_recovery_messages 读取入列，读取即清）；落盘失败仅日志
-/// （回退会话语义，系统通知不受影响）。判定与落盘不受系统通知开关
-/// 影响——恢复消息始终进软件通知中心（与桌面 emit 照达对称），开关
-/// 只拦系统 toast（发送侧门控在 [`build_result`] 的 notify）。
+/// 低额度/恢复边沿判定：恢复事件额外落盘（#132），不受系统通知开关影响。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-fn collect_balance_alerts(job: BalanceAlertJob<'_>, out: &mut Vec<NotificationItem>) {
+fn evaluate_background_alert(job: BalanceAlertJob<'_>) -> BalanceAlertAction {
     /// Worker 侧落盘失败的日志来源前缀（与前台路径共用
-    /// alert_state::commit_alert_edge_quietly 单一实现，以前缀区分）。
+    /// alert_state::commit_alert_edge_with_windows_quietly 单一实现，以前缀区分）。
     const LOG_SOURCE: &str = "后台刷新：";
     let BalanceAlertJob {
-        lang,
         paths,
-        id,
-        name,
+        entry,
         data,
         low_threshold,
         recovery_threshold,
         at,
     } = job;
-    let breach = low_balance_breach(data, low_threshold);
-    let reached = balance_recovery_reached(data, recovery_threshold);
-    let action = {
-        let mut notified = LOW_BALANCE_NOTIFIED.lock().unwrap();
-        let action = balance_alert_edge(notified.contains(id), breach, reached);
-        match action {
-            BalanceAlertAction::LowNotify { .. } => {
-                notified.insert(id.to_string());
+    crate::commands::evaluate_and_commit_balance_alert(
+        &paths.alert_state(),
+        LOG_SOURCE,
+        entry,
+        Some((&entry.name, at)),
+        None,
+        data,
+        low_threshold,
+        recovery_threshold,
+    )
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn deliver_background_balance_alert(
+    guard: &DataDirCommitGuard,
+    paths: &DataPaths,
+    candidate: &NotificationCandidate,
+    is_foreground: impl FnOnce() -> bool,
+    send: impl FnOnce(&BalanceNotice, crate::i18n::Lang) -> bool,
+) -> bool {
+    deliver_pending_balance_alert(guard, paths, &candidate.id, candidate.ticket, |notice| {
+        let settings = crate::settings::Settings::load(&paths.settings());
+        let decision = decide_background_refresh(
+            settings.background_refresh_enabled,
+            settings.notifications_enabled,
+            is_foreground(),
+        );
+        if decision.refresh
+            && decision.notify
+            && send(notice, crate::i18n::Lang::parse(&settings.language))
+        {
+            crate::commands::BalanceDelivery::SystemNotification {
+                handoff_to_message_center: false,
             }
-            BalanceAlertAction::Recovered { .. } | BalanceAlertAction::LowReset => {
-                notified.remove(id);
-            }
-            BalanceAlertAction::Silent => {}
+        } else {
+            crate::commands::BalanceDelivery::NotDelivered
         }
-        action
+    })
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn is_app_foreground_live() -> bool {
+    crate::state::APP_FOREGROUND_CALIBRATED.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::state::APP_FOREGROUND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundCommitOutcome {
+    Committed { alert_evaluated: bool },
+    RejectedStale,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) struct BackgroundCommitJob<'a> {
+    pub guard: &'a DataDirCommitGuard,
+    pub paths: &'a DataPaths,
+    pub history: &'a quota_core::HistoryStore,
+    pub baseline_entry: &'a ProviderEntry,
+    pub ticket: QueryTicket,
+    pub data: &'a [UsageData],
+    pub at: u64,
+}
+
+fn live_background_entry<'a>(
+    cfg: &'a AppConfig,
+    baseline: &ProviderEntry,
+) -> Option<&'a ProviderEntry> {
+    cfg.providers.iter().find(|live| {
+        live.id == baseline.id
+            && live.enabled
+            && !crate::commands::query_source_changed(baseline, live)
+    })
+}
+
+/// Worker 单条目查询结果提交（M8）：通过 `DataDirCommitGuard` 的目录级读写屏障、
+/// 条目互斥锁、提交前实时 `AppConfig`（仍在配置中且启用、且未变更查询源）与
+/// 序号票据校验后再落历史库；并在即将判定低额/恢复提醒前重读实时前后台状态与
+/// 实时 `Settings`，避免与清库/导入/删改/回前台窗口期竞态。
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn commit_background_entry_result<F>(
+    job: BackgroundCommitJob<'_>,
+    is_foreground_fn: F,
+    fresh: &mut Vec<NotificationCandidate>,
+) -> BackgroundCommitOutcome
+where
+    F: FnOnce() -> bool,
+{
+    let BackgroundCommitJob {
+        guard,
+        paths,
+        history,
+        baseline_entry,
+        ticket,
+        data,
+        at,
+    } = job;
+    let _barrier = guard.barrier.read().unwrap_or_else(|p| p.into_inner());
+    let entry_lock = guard.tracker.entry_lock(&baseline_entry.id);
+    let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
+
+    let Ok(live_cfg) = AppConfig::load(&paths.config()) else {
+        return BackgroundCommitOutcome::RejectedStale;
     };
-    match action {
-        BalanceAlertAction::LowNotify { remaining_percent } => {
-            crate::alert_state::commit_alert_edge_quietly(
-                &paths.alert_state(),
-                LOG_SOURCE,
-                &[id],
-                &[],
-                None,
-            );
-            out.push(NotificationItem {
-                title: lang.low_balance_notify_title(),
-                body: lang.low_balance_notify_body(name, remaining_percent.round() as u32),
-            });
-        }
-        BalanceAlertAction::Recovered { remaining_percent } => {
-            let notice = crate::alert_state::RecoveryNotice {
-                provider_id: id.to_string(),
-                name: name.to_string(),
-                remaining_percent,
-                at,
-            };
-            crate::alert_state::commit_alert_edge_quietly(
-                &paths.alert_state(),
-                LOG_SOURCE,
-                &[],
-                &[id],
-                Some(notice),
-            );
-            out.push(NotificationItem {
-                title: lang.balance_recovered_notify_title(),
-                body: lang.balance_recovered_notify_body(name, remaining_percent.round() as u32),
-            });
-        }
-        BalanceAlertAction::LowReset => {
-            crate::alert_state::commit_alert_edge_quietly(
-                &paths.alert_state(),
-                LOG_SOURCE,
-                &[],
-                &[id],
-                None,
-            );
-        }
-        BalanceAlertAction::Silent => {}
+    let Some(live_entry) = live_background_entry(&live_cfg, baseline_entry) else {
+        return BackgroundCommitOutcome::RejectedStale;
+    };
+    let history_accepted =
+        guard
+            .tracker
+            .accept_and_commit(&baseline_entry.id, ticket, CommitTarget::History);
+    if history_accepted && let Err(e) = history.record(&baseline_entry.id, data, at) {
+        log::warn!("后台刷新：历史写入失败（{}）：{e}", baseline_entry.id);
     }
+
+    let live_settings = crate::settings::Settings::load(&paths.settings());
+    let live_decision = decide_background_refresh(
+        live_settings.background_refresh_enabled,
+        live_settings.notifications_enabled,
+        is_foreground_fn(),
+    );
+    let alert_evaluated = live_decision.refresh
+        && live_decision.judge_alerts
+        && guard
+            .tracker
+            .accept_and_commit(&baseline_entry.id, ticket, CommitTarget::Alert);
+    if alert_evaluated {
+        let action = evaluate_background_alert(BalanceAlertJob {
+            paths,
+            entry: live_entry,
+            data,
+            low_threshold: live_settings.low_balance_remaining_percent,
+            recovery_threshold: live_settings.balance_recovery_threshold_percent,
+            at,
+        });
+        if remember_balance_alert(guard, &live_entry.id, ticket, action, at) {
+            fresh.push(NotificationCandidate {
+                id: live_entry.id.clone(),
+                ticket,
+            });
+        }
+    }
+
+    if history_accepted || alert_evaluated {
+        BackgroundCommitOutcome::Committed { alert_evaluated }
+    } else {
+        BackgroundCommitOutcome::RejectedStale
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+enum BackgroundQueryGate {
+    Disabled,
+    Stale,
+    Ready(QueryTicket),
+}
+
+/// 派发前在提交屏障和条目锁内复核实时资格，与导入、删除、编辑串行。
+/// 锁只覆盖派发判定，不等待网络；重试沿用首发票据。
+#[cfg(any(target_os = "android", test))]
+fn background_query_gate(
+    paths: &DataPaths,
+    guard: &DataDirCommitGuard,
+    baseline: &ProviderEntry,
+    retry: Option<QueryTicket>,
+) -> BackgroundQueryGate {
+    let _barrier = guard.barrier.read().unwrap_or_else(|p| p.into_inner());
+    let entry_lock = guard.tracker.entry_lock(&baseline.id);
+    let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
+    if !crate::settings::Settings::load(&paths.settings()).background_refresh_enabled {
+        return BackgroundQueryGate::Disabled;
+    }
+    let Ok(cfg) = AppConfig::load(&paths.config()) else {
+        return BackgroundQueryGate::Stale;
+    };
+    if !live_background_entry(&cfg, baseline)
+        .is_some_and(|live| live.use_proxy == baseline.use_proxy)
+    {
+        return BackgroundQueryGate::Stale;
+    }
+    match retry {
+        None => BackgroundQueryGate::Ready(guard.tracker.issue_ticket(&baseline.id)),
+        Some(ticket) if guard.tracker.is_config_current(&baseline.id, ticket) => {
+            BackgroundQueryGate::Ready(ticket)
+        }
+        Some(_) => BackgroundQueryGate::Stale,
+    }
+}
+
+/// 单轮查询串行运行，Worker 和宿主契约测试共用这一路径。
+#[cfg(any(target_os = "android", test))]
+async fn refresh_background_entries(
+    paths: &DataPaths,
+    guard: &DataDirCommitGuard,
+    vault: &quota_core::Vault,
+    engine: &quota_core::QueryEngine,
+    history: &quota_core::HistoryStore,
+    entries: &[ProviderEntry],
+) -> Vec<NotificationCandidate> {
+    let mut fresh = Vec::new();
+    for entry in entries.iter().filter(|entry| {
+        // 桌面 CLI 凭据条目在 Android 无凭据来源，跳过（同前台口径）。
+        entry.enabled
+            && !matches!(&entry.kind, quota_core::ProviderKind::Native { provider }
+                if crate::commands::mobile_cli_provider_blocked("android", provider))
+    }) {
+        let ticket = match background_query_gate(paths, guard, entry, None) {
+            BackgroundQueryGate::Disabled => break,
+            BackgroundQueryGate::Stale => continue,
+            BackgroundQueryGate::Ready(ticket) => ticket,
+        };
+        // 查询失败不单独打点：core query_done 事件已含条目与错误分类（含重试）。
+        if let Ok(data) = engine
+            .query_with_retry_if(vault, entry, || {
+                matches!(
+                    background_query_gate(paths, guard, entry, Some(ticket)),
+                    BackgroundQueryGate::Ready(_)
+                )
+            })
+            .await
+        {
+            let outcome = commit_background_entry_result(
+                BackgroundCommitJob {
+                    guard,
+                    paths,
+                    history,
+                    baseline_entry: entry,
+                    ticket,
+                    data: &data,
+                    at: crate::state::now_ms(),
+                },
+                is_app_foreground_live,
+                &mut fresh,
+            );
+            if matches!(outcome, BackgroundCommitOutcome::RejectedStale) {
+                log::debug!("后台刷新：跳过已过期查询结果（{}）", entry.id);
+            }
+        }
+    }
+    fresh
 }
 
 // ---- Android IO 编排与 JNI 导出（host 不编译，模拟器/CI 验收） ----------
@@ -200,31 +332,21 @@ pub(crate) use android::schedule_background_work;
 #[cfg(target_os = "android")]
 mod android {
     use super::{
-        BackgroundRefreshResult, BalanceAlertJob, ChannelInfo, build_result,
-        collect_balance_alerts, decide_background_refresh,
+        deliver_background_balance_alert, is_app_foreground_live, refresh_background_entries,
     };
     use crate::i18n::Lang;
     use crate::settings::Settings;
     use crate::state::DataPaths;
-    use crate::update_ctl::MESSAGES_CHANNEL_ID;
-    use quota_core::{AppConfig, ProviderKind};
+    use quota_core::AppConfig;
     use std::path::Path;
 
-    /// 单轮后台刷新（Worker 调入）：任何失败仅日志并以「仅渠道元数据」
-    /// 收场——Worker 无 UI 可透错，静默口径与桌面调度器一致。
+    /// 单轮后台刷新（Worker 调入）：任何失败仅日志，Worker 无 UI 可透错。
     ///
     /// 冷启动场景（前台从未跑过）stderr 无处可去，此处幂等初始化滚动
     /// 日志是后台链路唯一的留痕通道（前台已装时为 no-op）。
-    pub fn background_refresh_once(data_dir: &Path) -> BackgroundRefreshResult {
-        let empty = |name: String| BackgroundRefreshResult {
-            channel: ChannelInfo {
-                id: MESSAGES_CHANNEL_ID.into(),
-                name,
-            },
-            notifications: Vec::new(),
-        };
+    pub fn background_refresh_once(data_dir: &Path) {
         let Ok(paths) = DataPaths::new(Some(data_dir.to_path_buf())) else {
-            return empty(String::new());
+            return;
         };
         // 冷启动场景（前台从未跑过）stderr 无处可去，此处幂等初始化滚动
         // 日志是后台链路唯一的留痕通道（前台已装时为 no-op）
@@ -236,110 +358,59 @@ mod android {
         }
         let settings = Settings::load(&paths.settings());
         let lang = Lang::parse(&settings.language);
-        let bail = || empty(lang.notification_channel_name());
-        // 前台态三态坍缩：未校准（WorkManager 冷启动，前端从未跑过）视为
-        // 后台——乐观初值 true 的语义只对「前端会跑起来」成立，冷启动
-        // 恰是本功能主场景，不坍缩则通知恒不发
-        let calibrated =
-            crate::state::APP_FOREGROUND_CALIBRATED.load(std::sync::atomic::Ordering::Relaxed);
-        let app_foreground =
-            calibrated && crate::state::APP_FOREGROUND.load(std::sync::atomic::Ordering::Relaxed);
-        let decision = decide_background_refresh(
-            settings.background_refresh_enabled,
-            settings.notifications_enabled,
-            app_foreground,
-        );
-        if !decision.refresh {
-            return bail();
+        crate::notification_android::ensure_balance_channel(&lang.notification_channel_name());
+        if !settings.background_refresh_enabled {
+            return;
         }
         // 自足构造查询上下文：vault（Keystore 经 ndk-context，Worker 侧
         // Kotlin 已先补调 initializeNdkContext）、引擎（代理主机/端口随
         // 设置）、历史库（WAL + busy_timeout 兜底与前台并发）
         let Ok(vault) = quota_core::Vault::open(&quota_core::KeyringStore::new()) else {
             log::warn!("后台刷新：保险库打开失败，本轮跳过");
-            return bail();
+            return;
         };
         let Ok(engine) = crate::state::build_engine(
             settings.update_proxy_host.as_deref(),
             settings.update_proxy_port,
         ) else {
             log::warn!("后台刷新：查询引擎构造失败，本轮跳过");
-            return bail();
+            return;
         };
         let Ok(history) = quota_core::HistoryStore::open(&paths.history()) else {
             log::warn!("后台刷新：历史库打开失败，本轮跳过");
-            return bail();
+            return;
         };
         let Ok(cfg) = AppConfig::load(&paths.config()) else {
             log::warn!("后台刷新：配置读取失败，本轮跳过");
-            return bail();
+            return;
         };
+        let guard = crate::state::commit_guard_for_path(paths.root());
         // 低额度登记从磁盘灌入（#132 跨重启）：WorkManager 冷启动拉起的
         // 新进程里 LOW_BALANCE_NOTIFIED 为空，不灌入会把已处于低额度
         // （或已恢复待重新进入）的条目重复判定通知；并集语义不冲掉
         // 本进程（前台实例同进程）已有登记
         crate::alert_state::hydrate_low_balance_notified(&paths.alert_state());
-        let mut fresh = Vec::new();
-        for entry in cfg.providers.iter().filter(|p| p.enabled) {
-            // 桌面 CLI 凭据条目在 Android 无凭据来源，跳过（同前台口径）
-            if let ProviderKind::Native { provider } = &entry.kind
-                && crate::commands::mobile_cli_provider_blocked("android", provider)
-            {
-                continue;
-            }
-            // 查询失败不单独打点：core query() 的 query_done 事件已含
-            // 条目与错误分类（含重试）
-            if let Ok(data) = tauri::async_runtime::block_on(engine.query(&vault, entry)) {
-                let at = crate::state::now_ms();
-                if let Err(e) = history.record(&entry.id, &data, at) {
-                    log::warn!("后台刷新：历史写入失败（{}）：{e}", entry.id);
-                }
-                // 边沿判定仅在前台时跳过——Worker 抢先登记全局会吞掉前台
-                // 命令路径的首次达标（refetch_and_store 变 Silent，红点与
-                // 通知都不产生）；后台时无论系统通知开关如何都判定并落盘
-                // （#132 修复：恢复消息始终进软件通知中心，开关只拦
-                // build_result 组装的系统 toast）
-                if decision.judge_alerts {
-                    collect_balance_alerts(
-                        BalanceAlertJob {
-                            lang: &lang,
-                            paths: &paths,
-                            id: &entry.id,
-                            name: &entry.name,
-                            data: &data,
-                            low_threshold: settings.low_balance_remaining_percent,
-                            recovery_threshold: settings.balance_recovery_threshold_percent,
-                            at,
-                        },
-                        &mut fresh,
-                    );
-                }
-            }
+        let fresh = tauri::async_runtime::block_on(refresh_background_entries(
+            &paths,
+            &guard,
+            &vault,
+            &engine,
+            &history,
+            &cfg.providers,
+        ));
+        // 每条消息在同步送达之前复核。失败或回前台不消耗待发边沿。
+        for candidate in &fresh {
+            deliver_background_balance_alert(
+                &guard,
+                &paths,
+                candidate,
+                is_app_foreground_live,
+                |notice, lang| {
+                    let (title, body) = crate::commands::balance_notification_text(notice, lang);
+                    crate::notification_android::post_balance_notification(&title, &body)
+                },
+            );
         }
-        build_result(
-            ChannelInfo {
-                id: MESSAGES_CHANNEL_ID.into(),
-                name: lang.notification_channel_name(),
-            },
-            decision.notify,
-            fresh,
-        )
-    }
-
-    /// Worker 兜底返回（Rust 侧 panic/参数异常时不带语言上下文的中性名；
-    /// Kotlin 建渠道遇空名同以应用名兜底）。
-    fn fallback_result() -> BackgroundRefreshResult {
-        BackgroundRefreshResult {
-            channel: ChannelInfo {
-                id: MESSAGES_CHANNEL_ID.into(),
-                name: "QuotaTray".into(),
-            },
-            notifications: Vec::new(),
-        }
-    }
-
-    fn fallback_json() -> String {
-        serde_json::to_string(&fallback_result()).expect("兜底 JSON 可序列化")
     }
 
     /// 调度接线：把 settings 的后台刷新开关/周期同步到 WorkManager
@@ -379,7 +450,7 @@ mod android {
         }
     }
 
-    /// JNI 导出：`Native.backgroundRefresh(dataDir: String): String`
+    /// JNI 导出：`Native.backgroundRefresh(dataDir: String)`
     /// （独立 object 的实例方法——companion 的 external fun 符号名含
     /// `$` 转义陷阱，独立 object 无此问题；类名/包名改动会
     /// UnsatisfiedLinkError，keep 规则锁定）。receiver 是 object 单例
@@ -390,50 +461,29 @@ mod android {
     /// 的 `JNIEnv*` 被错解为 `JNIEnv**`，解引用读到 null——模拟器实证
     /// （2026-08-30）表现为所有 JNI 调用报 NullDeref("*JNIEnv")。
     ///
-    /// panic 跨 FFI 是 UB，兜底捕获并返回空通知 JSON；Java→Rust 入口
-    /// 方向的 pending exception（get_string/new_string 失败均可能挂起）
-    /// 统一清理——带着未清异常返回/后续 JNI 调用违反 JNI 规范，CheckJNI
-    /// 下可 abort（与 apk_install 的 Rust→Java 方向收口对称）。new_string
-    /// 兜底再失败（OOM 级）返回 null，Kotlin 侧 doWork 的判空兜底。
-    /// edition 2024 中 `no_mangle` 属 unsafe 属性，显式标注。
+    /// panic 不得跨 FFI；get_string 失败可能挂起的 pending exception 返回前清除。
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_quotatray_android_Native_backgroundRefresh(
         mut env: jni::JNIEnv<'_>,
         _receiver: jni::objects::JObject<'_>,
         data_dir: jni::objects::JString<'_>,
-    ) -> jni::sys::jstring {
+    ) {
         use std::panic::AssertUnwindSafe;
-        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if std::panic::catch_unwind(AssertUnwindSafe(|| {
             let dir = env
                 .get_string(&data_dir)
                 .map_err(|e| e.to_string())
                 .map(String::from)
                 .map(|dir| background_refresh_once(Path::new(&dir)));
-            if dir.is_err() {
-                // get_string 失败会挂 pending exception，进 JNI 必清
+            if let Err(e) = dir {
                 let _ = env.exception_clear();
-            }
-            match dir {
-                Ok(result) => serde_json::to_string(&result).unwrap_or_else(|_| fallback_json()),
-                Err(e) => {
-                    eprintln!("后台刷新：JNI 参数读取失败：{e}");
-                    fallback_json()
-                }
+                eprintln!("后台刷新：JNI 参数读取失败：{e}");
             }
         }))
-        .unwrap_or_else(|_| {
+        .is_err()
+        {
+            let _ = env.exception_clear();
             log::warn!("后台刷新：Rust 侧 panic 已捕获");
-            fallback_json()
-        });
-        match env.new_string(outcome) {
-            Ok(s) => s.into_raw(),
-            Err(e) => {
-                log::warn!("后台刷新：返回 JSON 构造失败：{e}");
-                let _ = env.exception_clear();
-                env.new_string(fallback_json())
-                    .map(|s| s.into_raw())
-                    .unwrap_or(std::ptr::null_mut())
-            }
         }
     }
 }
@@ -441,6 +491,27 @@ mod android {
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
     use super::*;
+
+    fn test_entry(id: &str) -> quota_core::ProviderEntry {
+        quota_core::ProviderEntry {
+            id: id.into(),
+            name: "测试条目".into(),
+            kind: quota_core::ProviderKind::Native {
+                provider: "antigravity".into(),
+            },
+            enabled: true,
+            api_key_enc: None,
+            api_key2_enc: None,
+            base_url: None,
+            pricing: None,
+            plan_variant: quota_core::PlanVariant::Auto,
+            primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
+            use_proxy: false,
+            console_url: None,
+            avatar: None,
+        }
+    }
 
     /// 契约：决策矩阵——开关关整体不刷新（省流量是关它的核心诉求）；
     /// 刷新开时通知仅在「系统通知开 && 后台」时随刷新携带；边沿判定
@@ -485,30 +556,162 @@ mod tests {
         );
     }
 
-    /// 契约：结果组装——notify=false 丢弃通知项但渠道元数据保留
-    /// （Kotlin 幂等建渠道与开关解耦）；notify=true 原样携带。
-    #[test]
-    fn build_result_gates_notifications_but_keeps_channel() {
-        let channel = ChannelInfo {
-            id: "quotatray-messages".into(),
-            name: "测试渠道".into(),
+    struct WorkerHttp<F>(F);
+
+    #[async_trait::async_trait]
+    impl<F> quota_core::http::HttpClient for WorkerHttp<F>
+    where
+        F: Fn(String) -> Result<quota_core::http::HttpResponse, quota_core::http::HttpError>
+            + Send
+            + Sync,
+    {
+        async fn execute(
+            &self,
+            request: quota_core::http::HttpRequest,
+        ) -> Result<quota_core::http::HttpResponse, quota_core::http::HttpError> {
+            (self.0)(request.url)
+        }
+    }
+
+    fn worker_entry(id: &str, vault: &quota_core::Vault) -> quota_core::ProviderEntry {
+        let template = serde_json::from_value(serde_json::json!({
+            "request": { "url": "{{baseUrl}}/balance" },
+            "extract": { "remaining": "$.balance" }
+        }))
+        .unwrap();
+        let mut entry = test_entry(id);
+        entry.kind = quota_core::ProviderKind::Template(template);
+        entry.base_url = Some(format!("https://{id}.example"));
+        entry.set_api_key(vault, "fixture").unwrap();
+        entry
+    }
+
+    fn worker_settings(paths: &DataPaths, enabled: bool) {
+        crate::settings::Settings {
+            background_refresh_enabled: enabled,
+            ..Default::default()
+        }
+        .save(&paths.settings())
+        .unwrap();
+    }
+
+    fn worker_config(paths: &DataPaths, entries: &[quota_core::ProviderEntry]) {
+        quota_core::AppConfig {
+            providers: entries.to_vec(),
+            ..Default::default()
+        }
+        .save(&paths.config())
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_dispatch_rechecks_entries_changed_while_waiting() {
+        use std::sync::{Arc, Mutex};
+
+        let root = std::env::temp_dir().join(format!("qt-bg-live-dispatch-{}", std::process::id()));
+        let paths = DataPaths::new(Some(root.clone())).unwrap();
+        let guard = Arc::new(DataDirCommitGuard::default());
+        let vault = quota_core::Vault::open(&quota_core::InMemoryStore::new()).unwrap();
+        let history = quota_core::HistoryStore::open_in_memory().unwrap();
+        let entries: Vec<_> = ["first", "removed", "disabled", "edited", "untouched"]
+            .into_iter()
+            .map(|id| worker_entry(id, &vault))
+            .collect();
+        worker_config(&paths, &entries);
+        worker_settings(&paths, true);
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let mock_paths = paths.clone();
+        let mock_guard = Arc::clone(&guard);
+        let mut live = entries.clone();
+        live.remove(1);
+        live[1].enabled = false;
+        live[2].base_url = Some("https://new-source.example".into());
+        let engine = quota_core::QueryEngine::new(
+            Arc::new(WorkerHttp(move |url| {
+                if url == "https://first.example/balance" {
+                    mock_guard.with_config_write(|| {
+                        worker_config(&mock_paths, &live);
+                        for id in ["removed", "disabled", "edited"] {
+                            mock_guard.tracker.bump_entry_rev(id, false);
+                        }
+                    });
+                } else if url == "https://untouched.example/balance" {
+                    // 开关变更不取消已发出的请求，其成功结果仍可落历史。
+                    worker_settings(&mock_paths, false);
+                }
+                seen.lock().unwrap().push(url);
+                Ok(quota_core::http::HttpResponse {
+                    status: 200,
+                    body: r#"{"balance":"9.0"}"#.into(),
+                    raw: Vec::new(),
+                })
+            })),
+            quota_core::DEFAULT_TIMEOUT,
+        );
+        refresh_background_entries(&paths, &guard, &vault, &engine, &history, &entries).await;
+        assert_eq!(
+            *requests.lock().unwrap(),
+            [
+                "https://first.example/balance",
+                "https://untouched.example/balance"
+            ],
+        );
+        assert_eq!(history.export_rows().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_retry_rechecks_switch_during_backoff() {
+        use quota_core::http::HttpError;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
         };
-        let items = vec![NotificationItem {
-            title: "余额提醒".into(),
-            body: "X 已用 90%".into(),
-        }];
-        let gated = build_result(channel.clone(), false, items.clone());
-        assert_eq!(gated.channel, channel, "渠道元数据恒携带");
-        assert!(gated.notifications.is_empty(), "notify=false 丢弃通知项");
-        let sent = build_result(channel.clone(), true, items.clone());
-        assert_eq!(sent.notifications, items, "notify=true 原样携带");
+
+        let root = std::env::temp_dir().join(format!("qt-bg-live-retry-{}", std::process::id()));
+        let paths = DataPaths::new(Some(root.clone())).unwrap();
+        let guard = DataDirCommitGuard::default();
+        let vault = quota_core::Vault::open(&quota_core::InMemoryStore::new()).unwrap();
+        let history = quota_core::HistoryStore::open_in_memory().unwrap();
+        let entries = [
+            worker_entry("first", &vault),
+            worker_entry("second", &vault),
+        ];
+        worker_config(&paths, &entries);
+        worker_settings(&paths, true);
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&requests);
+        let engine = quota_core::QueryEngine::new(
+            Arc::new(WorkerHttp(move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Err(HttpError::Timeout)
+            })),
+            quota_core::DEFAULT_TIMEOUT,
+        );
+        tokio::join!(
+            refresh_background_entries(&paths, &guard, &vault, &engine, &history, &entries),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                assert_eq!(requests.load(Ordering::SeqCst), 1, "只在退避中关闭");
+                worker_settings(&paths, false);
+            },
+        );
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "退避后和后续条目都不再发起请求"
+        );
+        assert!(history.export_rows().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// 契约（#132 修复）：系统通知开关关闭且应用后台时，恢复事件仍判定、
     /// 待展示消息仍落盘（前台下次启动进软件通知中心），仅系统 toast 被
     /// 拦——与桌面同场景（前台 emit 照达消息中心、开关只拦系统通知）
-    /// 对称。三层组合取证：决策层（judge_alerts 与 notify 分离）→ 判定层
-    /// （collect_balance_alerts 落盘）→ 发送层（build_result 按 notify 拦）。
+    /// 对称。边沿判定与通知开关分离，实际发送再由实时开关门控。
     #[test]
     fn recovery_judged_and_persisted_when_notify_disabled() {
         // 决策层：通知开关关（notify=false）不影响判定路径（judge_alerts）
@@ -533,38 +736,467 @@ mod tests {
             unit: Some("%".into()),
             ..Default::default()
         }];
-        let lang = crate::i18n::Lang::parse("zh");
-        let mut fresh = Vec::new();
-        collect_balance_alerts(
-            BalanceAlertJob {
-                lang: &lang,
-                paths: &paths,
-                id,
-                name: "恢复条目",
-                data: &data,
-                low_threshold: 80,
-                recovery_threshold: 95,
-                at: 1_755_000_000_000,
-            },
-            &mut fresh,
+        let action = evaluate_background_alert(BalanceAlertJob {
+            paths: &paths,
+            entry: &test_entry(id),
+            data: &data,
+            low_threshold: 80,
+            recovery_threshold: 95,
+            at: 1_755_000_000_000,
+        });
+        assert_eq!(
+            action,
+            BalanceAlertAction::Recovered {
+                remaining_percent: 97.0
+            }
         );
-
-        assert_eq!(fresh.len(), 1, "恢复事件产生（通知文案已组装）");
         let pending = crate::alert_state::take_pending_recovery(&paths.alert_state());
         assert_eq!(pending.len(), 1, "待展示恢复消息落盘（下次打开应用可见）");
         assert_eq!(pending[0].provider_id, id);
 
-        // 发送层：notify=false 时组装结果不携带系统通知（不发 toast）
-        let result = build_result(
-            ChannelInfo {
-                id: "quotatray-messages".into(),
-                name: "测试渠道".into(),
-            },
-            decision.notify,
-            fresh,
-        );
-        assert!(result.notifications.is_empty(), "系统 toast 不发");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
+    /// 契约：Android 后台路径 `prev_data = None` 时同样受持久化的 `low_windows` 约束——
+    /// 已低额的窗口若连续多轮从部分快照中缺失，不得误判已恢复，直至该窗口随完整结果达标恢复。
+    #[test]
+    fn missing_breached_window_across_background_polls_blocks_false_recovery() {
+        let dir = std::env::temp_dir().join(format!("qt-bg-missing-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = crate::state::DataPaths::new(Some(dir.clone())).unwrap();
+        let id = "bg-missing-window";
+        let tracked = std::collections::BTreeSet::from(["Antigravity::claude::week".to_string()]);
+        crate::alert_state::commit_low_edge_with_windows(
+            &paths.alert_state(),
+            &[id],
+            &[],
+            Some((id, &tracked)),
+            None,
+        )
+        .unwrap();
+        crate::alert_state::hydrate_low_balance_notified(&paths.alert_state());
+
+        let make_row = |pool_id: &str, used_pct: f64| UsageData {
+            plan_name: Some(format!("Antigravity（{pool_id} · week）")),
+            used: Some(used_pct),
+            unit: Some("%".into()),
+            extra: Some(serde_json::json!({
+                "pool_id": pool_id,
+                "pool_name": pool_id,
+                "window": "weekly",
+                "window_key_contract": "quota-core/v1",
+                "window_key": format!("Antigravity::{pool_id}::week")
+            })),
+            ..Default::default()
+        };
+
+        // 第 1、2 轮均缺少 `Antigravity::claude::week`，仅返回另一池高余量 → 连续保持 Silent
+        let partial = vec![make_row("gemini", 1.0)];
+        for at in [1_755_000_100_000_u64, 1_755_000_200_000_u64] {
+            let action = evaluate_background_alert(BalanceAlertJob {
+                paths: &paths,
+                entry: &test_entry(id),
+                data: &partial,
+                low_threshold: 20,
+                recovery_threshold: 95,
+                at,
+            });
+            assert_eq!(
+                action,
+                BalanceAlertAction::Silent,
+                "缺失受监控窗口期间不得产生恢复通知"
+            );
+            assert!(
+                crate::alert_state::take_pending_recovery(&paths.alert_state()).is_empty(),
+                "缺失期间不得落盘恢复消息"
+            );
+            crate::alert_state::hydrate_low_balance_notified(&paths.alert_state());
+        }
+
+        // 第 3 轮所有受监控池恢复至 >= 95% → 正确触发 Recovered
+        let full_recovered = vec![make_row("gemini", 1.0), make_row("claude", 2.0)];
+        let action = evaluate_background_alert(BalanceAlertJob {
+            paths: &paths,
+            entry: &test_entry(id),
+            data: &full_recovered,
+            low_threshold: 20,
+            recovery_threshold: 95,
+            at: 1_755_000_300_000,
+        });
+        assert_eq!(
+            action,
+            BalanceAlertAction::Recovered {
+                remaining_percent: 98.0
+            }
+        );
+        let pending = crate::alert_state::take_pending_recovery(&paths.alert_state());
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].provider_id, id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_commit_respects_revisions_source_changes_barriers_and_foreground_flip() {
+        use quota_core::{AppConfig, HistoryStore, ProviderEntry};
+        use std::sync::{Arc, mpsc};
+
+        let dir = std::env::temp_dir().join(format!("qt-bg-m8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = DataPaths::new(Some(dir.clone())).unwrap();
+        let guard = crate::state::commit_guard_for_path(paths.root());
+        let history = HistoryStore::open_in_memory().unwrap();
+
+        let pid = "r6-m8-worker";
+        crate::state::LOW_BALANCE_NOTIFIED
+            .lock()
+            .unwrap()
+            .remove(pid);
+        crate::state::LOW_BALANCE_WINDOWS
+            .lock()
+            .unwrap()
+            .remove(pid);
+
+        let base_entry = test_entry(pid);
+        let save_cfg = |entries: Vec<ProviderEntry>| {
+            AppConfig {
+                providers: entries,
+                custom_models: Default::default(),
+            }
+            .save(&paths.config())
+            .unwrap();
+        };
+        save_cfg(vec![base_entry.clone()]);
+
+        let settings = crate::settings::Settings {
+            background_refresh_enabled: true,
+            notifications_enabled: true,
+            low_balance_remaining_percent: 20,
+            balance_recovery_threshold_percent: 95,
+            ..Default::default()
+        };
+        settings.save(&paths.settings()).unwrap();
+
+        let low_row = UsageData {
+            plan_name: Some("Antigravity（Claude · week）".into()),
+            used: Some(92.0),
+            unit: Some("%".into()),
+            extra: Some(serde_json::json!({
+                "pool_id": "claude",
+                "window": "weekly",
+                "window_key_contract": "quota-core/v1",
+                "window_key": format!("Antigravity::{pid}::week"),
+            })),
+            ..Default::default()
+        };
+
+        // 1) bump_entry_rev 使旧 ticket 拒绝，零历史/告警副作用
+        let stale_rev = guard.tracker.issue_ticket(pid);
+        guard.tracker.bump_entry_rev(pid, false);
+        let mut fresh = Vec::new();
+        assert_eq!(
+            commit_background_entry_result(
+                BackgroundCommitJob {
+                    guard: &guard,
+                    paths: &paths,
+                    history: &history,
+                    baseline_entry: &base_entry,
+                    ticket: stale_rev,
+                    data: std::slice::from_ref(&low_row),
+                    at: 1_760_000_000_000,
+                },
+                || false,
+                &mut fresh,
+            ),
+            BackgroundCommitOutcome::RejectedStale
+        );
+        assert!(history.export_rows().unwrap().is_empty());
+        assert!(fresh.is_empty());
+
+        // 2) bump_all 使旧 ticket 拒绝
+        let stale_epoch = guard.tracker.issue_ticket(pid);
+        guard.tracker.bump_all();
+        assert_eq!(
+            commit_background_entry_result(
+                BackgroundCommitJob {
+                    guard: &guard,
+                    paths: &paths,
+                    history: &history,
+                    baseline_entry: &base_entry,
+                    ticket: stale_epoch,
+                    data: std::slice::from_ref(&low_row),
+                    at: 1_760_000_001_000,
+                },
+                || false,
+                &mut fresh,
+            ),
+            BackgroundCommitOutcome::RejectedStale
+        );
+
+        // 3) 实时 AppConfig 显示查询源变化（即使未递增 revision）→ 拒绝
+        let t_src = guard.tracker.issue_ticket(pid);
+        let mut changed_src = base_entry.clone();
+        changed_src.base_url = Some("https://changed.example.com".into());
+        save_cfg(vec![changed_src]);
+        assert_eq!(
+            commit_background_entry_result(
+                BackgroundCommitJob {
+                    guard: &guard,
+                    paths: &paths,
+                    history: &history,
+                    baseline_entry: &base_entry,
+                    ticket: t_src,
+                    data: std::slice::from_ref(&low_row),
+                    at: 1_760_000_002_000,
+                },
+                || false,
+                &mut fresh,
+            ),
+            BackgroundCommitOutcome::RejectedStale
+        );
+
+        // 4) 实时 AppConfig 禁用或删除 → 拒绝
+        let mut disabled = base_entry.clone();
+        disabled.enabled = false;
+        save_cfg(vec![disabled]);
+        let t_dis = guard.tracker.issue_ticket(pid);
+        assert_eq!(
+            commit_background_entry_result(
+                BackgroundCommitJob {
+                    guard: &guard,
+                    paths: &paths,
+                    history: &history,
+                    baseline_entry: &base_entry,
+                    ticket: t_dis,
+                    data: std::slice::from_ref(&low_row),
+                    at: 1_760_000_003_000,
+                },
+                || false,
+                &mut fresh,
+            ),
+            BackgroundCommitOutcome::RejectedStale
+        );
+        save_cfg(vec![]);
+        let t_del = guard.tracker.issue_ticket(pid);
+        assert_eq!(
+            commit_background_entry_result(
+                BackgroundCommitJob {
+                    guard: &guard,
+                    paths: &paths,
+                    history: &history,
+                    baseline_entry: &base_entry,
+                    ticket: t_del,
+                    data: std::slice::from_ref(&low_row),
+                    at: 1_760_000_004_000,
+                },
+                || false,
+                &mut fresh,
+            ),
+            BackgroundCommitOutcome::RejectedStale
+        );
+        assert!(history.export_rows().unwrap().is_empty());
+
+        // 5) 在途切回前台（is_foreground_fn = true）：允许记录历史，但跳过低额提醒判定与 toast，不抢前台登记
+        let mut renamed = base_entry.clone();
+        renamed.name = "新展示名".into();
+        save_cfg(vec![renamed]);
+        let t_fg = guard.tracker.issue_ticket(pid);
+        assert_eq!(
+            commit_background_entry_result(
+                BackgroundCommitJob {
+                    guard: &guard,
+                    paths: &paths,
+                    history: &history,
+                    baseline_entry: &base_entry,
+                    ticket: t_fg,
+                    data: std::slice::from_ref(&low_row),
+                    at: 1_760_000_005_000,
+                },
+                || true,
+                &mut fresh,
+            ),
+            BackgroundCommitOutcome::Committed {
+                alert_evaluated: false,
+            }
+        );
+        assert_eq!(history.export_rows().unwrap().len(), 1);
+        assert!(fresh.is_empty());
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(pid)
+        );
+
+        // 6) 写屏障持有时 Worker 不能提交；释放后正常提交。
+        let write_hold = guard.barrier.write().unwrap_or_else(|p| p.into_inner());
+        let t_bg = guard.tracker.issue_ticket(pid);
+        let (blocked, checked) = mpsc::sync_channel(0);
+        let bg_outcome = std::thread::scope(|s| {
+            let g = Arc::clone(&guard);
+            let p = &paths;
+            let be = &base_entry;
+            let lr = &low_row;
+            let handle = s.spawn(move || {
+                let cannot_enter = g.barrier.try_read().is_err();
+                blocked.send(cannot_enter).unwrap();
+                let mut local_fresh = Vec::new();
+                let outcome = commit_background_entry_result(
+                    BackgroundCommitJob {
+                        guard: &g,
+                        paths: p,
+                        history: &history,
+                        baseline_entry: be,
+                        ticket: t_bg,
+                        data: std::slice::from_ref(lr),
+                        at: 1_760_000_006_000,
+                    },
+                    || false,
+                    &mut local_fresh,
+                );
+                (outcome, local_fresh, history)
+            });
+            assert!(checked.recv().unwrap(), "写屏障持锁期间后台提交不得越过");
+            drop(write_hold);
+            handle.join().unwrap()
+        });
+        assert_eq!(
+            bg_outcome.0,
+            BackgroundCommitOutcome::Committed {
+                alert_evaluated: true,
+            }
+        );
+        assert_eq!(bg_outcome.2.export_rows().unwrap().len(), 2);
+        assert_eq!(bg_outcome.1.len(), 1);
+        let candidate = &bg_outcome.1[0];
+        assert!(!deliver_background_balance_alert(
+            &guard,
+            &paths,
+            candidate,
+            || true,
+            |_, _| { panic!("提交后回前台，不发送系统通知") }
+        ));
+        let transferred = {
+            let _barrier = guard.barrier.write().unwrap();
+            crate::commands::take_balance_alerts_locked(&guard, &paths)
+        };
+        assert_eq!(transferred.len(), 1, "已登记的低额边沿不能在回前台时丢失");
+        assert_eq!(transferred[0].name, "新展示名");
+        assert_eq!(transferred[0].remaining_percent, 8.0);
+        assert!(!deliver_background_balance_alert(
+            &guard,
+            &paths,
+            candidate,
+            || false,
+            |_, _| { panic!("前台已经取走，不再发系统通知") }
+        ));
+
+        // 7) 新的恢复边沿在通知开关关闭时也必须保留供移交。
+        let t_recovered = guard.tracker.issue_ticket(pid);
+        let mut recovered = low_row.clone();
+        recovered.used = Some(2.0);
+        let mut later = Vec::new();
+        let history = bg_outcome.2;
+        assert_eq!(
+            commit_background_entry_result(
+                BackgroundCommitJob {
+                    guard: &guard,
+                    paths: &paths,
+                    history: &history,
+                    baseline_entry: &base_entry,
+                    ticket: t_recovered,
+                    data: std::slice::from_ref(&recovered),
+                    at: 1_760_000_007_000,
+                },
+                || false,
+                &mut later,
+            ),
+            BackgroundCommitOutcome::Committed {
+                alert_evaluated: true
+            },
+        );
+        let candidate = &later[0];
+        let mut disabled = settings.clone();
+        disabled.notifications_enabled = false;
+        disabled.save(&paths.settings()).unwrap();
+        assert!(!deliver_background_balance_alert(
+            &guard,
+            &paths,
+            candidate,
+            || false,
+            |_, _| { panic!("通知已关闭") }
+        ));
+        settings.save(&paths.settings()).unwrap();
+        assert!(deliver_background_balance_alert(
+            &guard,
+            &paths,
+            candidate,
+            || false,
+            |notice, _| {
+                assert_eq!(
+                    notice.kind,
+                    crate::alert_state::BalanceNoticeKind::BalanceRecovered
+                );
+                assert!(guard.barrier.try_write().is_err(), "系统送达仍持全库屏障");
+                assert!(
+                    guard.tracker.entry_lock(pid).try_lock().is_err(),
+                    "系统送达仍持条目锁"
+                );
+                true
+            }
+        ));
+        assert!(!deliver_background_balance_alert(
+            &guard,
+            &paths,
+            candidate,
+            || false,
+            |_, _| panic!("已经送达系统，不重发")
+        ));
+        let historical_recovery = {
+            let _barrier = guard.barrier.write().unwrap();
+            crate::commands::take_balance_alerts_locked(&guard, &paths)
+        };
+        assert_eq!(
+            historical_recovery.len(),
+            1,
+            "#132 已系统送达的恢复消息仍在进入应用时可见"
+        );
+        assert_eq!(
+            historical_recovery[0].seq,
+            Some(t_recovered.seq),
+            "同进程的恢复必须比先前的低额新，不可退化成无序号的历史消息"
+        );
+
+        // 8) 迟到的 Pending 票据先经历删除/覆盖导入版本变化，绝不能发出或移交。
+        let to_invalidate = guard.tracker.issue_ticket(pid);
+        assert!(remember_balance_alert(
+            &guard,
+            pid,
+            to_invalidate,
+            BalanceAlertAction::LowNotify {
+                remaining_percent: 8.0
+            },
+            1_760_000_008_000
+        ));
+        let obsolete = NotificationCandidate {
+            id: pid.into(),
+            ticket: to_invalidate,
+        };
+        {
+            let _barrier = guard.barrier.write().unwrap();
+            save_cfg(vec![]);
+            guard.tracker.bump_all();
+            assert!(crate::commands::take_balance_alerts_locked(&guard, &paths).is_empty());
+        }
+        assert!(!deliver_background_balance_alert(
+            &guard,
+            &paths,
+            &obsolete,
+            || false,
+            |_, _| { panic!("删除或覆盖后的旧票据不发送") }
+        ));
+
+        crate::commands::clear_balance_alerts_for_entries(&paths.alert_state(), &[pid]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

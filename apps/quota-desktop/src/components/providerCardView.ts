@@ -1,4 +1,5 @@
-import { amountText, preferMetric, remainingPercent } from "../display";
+import { amountText, localizeWindowToken, preferMetric, remainingPercent } from "../display";
+import type { UiLang } from "../i18n";
 import {
   KEEP_LAST_GOOD_MS,
   type NativeMeta,
@@ -8,6 +9,26 @@ import {
   type SnapshotEntry,
   type UsageData,
 } from "../types";
+
+/** 标记当前数据的实际来源；缺失、未知或混合时不按配置猜测。 */
+function antigravityExtra(item: UsageData, key: string): unknown {
+  return item.extra && typeof item.extra === "object" && !Array.isArray(item.extra)
+    ? (item.extra as Record<string, unknown>)[key]
+    : null;
+}
+
+export function antigravityQuerySource(data: UsageData[]): "cli" | "desktop" | null {
+  const source = data.length ? antigravityExtra(data[0], "antigravity_source") : null;
+  if (source !== "cli" && source !== "desktop") return null;
+  return data.every((item) => antigravityExtra(item, "antigravity_source") === source) ? source : null;
+}
+
+/** 只显示该次结果共同携带的可执行路径，不按本机配置推测旧快照。 */
+export function antigravityCliPath(data: UsageData[]): string | null {
+  const path = data.length ? antigravityExtra(data[0], "antigravity_cli_path") : null;
+  if (typeof path !== "string" || !path.trim()) return null;
+  return data.every((item) => antigravityExtra(item, "antigravity_cli_path") === path) ? path : null;
+}
 
 /** 控制台直达 URL：条目自定义覆盖优先，回退 native 预置默认
  *  （core `provider::resolve_console_url` 的前端镜像——渲染入口共用
@@ -60,6 +81,23 @@ interface Input {
   nowMs?: number;
 }
 
+/** `is_valid: false` 哨兵统一映射为 `invalid`（优先于 snapshot/stale/transient）。 */
+function findInvalidCardState(
+  data: UsageData[] | null | undefined,
+  at: number | null,
+): ProviderCardState | null {
+  const invalid = data?.find((item) => item.is_valid === false);
+  if (!invalid) return null;
+  return {
+    kind: "invalid",
+    data: [],
+    at,
+    source: "none",
+    errorMessage: invalid.invalid_message ?? null,
+    errorDetail: null,
+  };
+}
+
 /** QueryOutcome + 启动快照 → 卡片展示状态，保持与 tray/keep-last-good 契约一致。 */
 export function deriveProviderCardState({
   enabled,
@@ -85,14 +123,16 @@ export function deriveProviderCardState({
 
   if (!outcome) {
     if (snapshot) {
-      return {
-        kind: "snapshot",
-        data: snapshot.data,
-        at: snapshot.at,
-        source: "snapshot",
-        errorMessage: null,
-        errorDetail: null,
-      };
+      return (
+        findInvalidCardState(snapshot.data, snapshot.at) ?? {
+          kind: "snapshot",
+          data: snapshot.data,
+          at: snapshot.at,
+          source: "snapshot",
+          errorMessage: null,
+          errorDetail: null,
+        }
+      );
     }
     return {
       kind: isFetching ? "loading" : "empty",
@@ -105,6 +145,18 @@ export function deriveProviderCardState({
   }
 
   if (!outcome.ok && outcome.error) {
+    if (outcome.error.kind === "deterministic") {
+      return {
+        kind: "deterministic",
+        data: [],
+        at: outcome.at,
+        source: "none",
+        errorMessage: outcome.error.message,
+        errorDetail: outcome.error.detail ?? null,
+      };
+    }
+    const invalidState = findInvalidCardState(outcome.data, outcome.at);
+    if (invalidState) return invalidState;
     const keepGood =
       outcome.error.kind === "transient" &&
       outcome.data != null &&
@@ -121,7 +173,7 @@ export function deriveProviderCardState({
       };
     }
     return {
-      kind: outcome.error.kind === "deterministic" ? "deterministic" : "transient",
+      kind: "transient",
       data: [],
       at: outcome.at,
       source: "none",
@@ -130,17 +182,8 @@ export function deriveProviderCardState({
     };
   }
 
-  const invalid = outcome.data?.find((item) => item.is_valid === false);
-  if (invalid) {
-    return {
-      kind: "invalid",
-      data: [],
-      at: outcome.at,
-      source: "none",
-      errorMessage: invalid.invalid_message ?? null,
-      errorDetail: null,
-    };
-  }
+  const invalidState = findInvalidCardState(outcome.data, outcome.at);
+  if (invalidState) return invalidState;
 
   return {
     kind: "normal",
@@ -198,7 +241,7 @@ export function primaryValue(
     };
   };
   const amountPart = () => {
-    if (data.remaining == null) return null;
+    if (data.remaining == null || data.unit === "%") return null;
     return {
       value: amountText(data.remaining),
       unit: data.unit ?? "",
@@ -207,4 +250,110 @@ export function primaryValue(
   };
   const fallback = { value: "—", unit: data.unit ?? "", label: zh ? "已获取" : "Fetched" };
   return preferMetric(metric, percentPart, amountPart) ?? fallback;
+}
+
+export interface UsagePoolItem {
+  data: UsageData;
+  /** 原数组索引，用于保持 thresholdStates 对齐。 */
+  index: number;
+  /** 池内窗口短标签（如 "5h" / "周限"）；多池模式下省去池名前缀。 */
+  windowLabel?: string;
+}
+
+export interface UsagePoolGroup {
+  poolId: string;
+  poolName: string;
+  items: UsagePoolItem[];
+}
+
+/** 统一两端分池字段空白裁剪口径（覆盖 ECMAScript WhiteSpace + Next Line `U+0085` + BOM `U+FEFF`，与 Rust tray.rs 对齐）（#12）。 */
+function trimPoolField(value: string): string {
+  return value.replace(/^[\s\u0085\uFEFF]+|[\s\u0085\uFEFF]+$/g, "");
+}
+
+function parseAntigravityPlanFallback(
+  planName: string | undefined,
+): { poolName: string; rawWindow: string } | null {
+  // 严格匹配 `Antigravity（<池名> · <周期>）`，双侧均禁止嵌套全角括号或多余 `·`，与 Rust tray.rs 保持一致（#12）
+  const match = planName
+    ?.replace(/[\s\u0085\uFEFF]+$/g, "")
+    .match(/^Antigravity（([^（）·]+)·([^（）·]+)）$/);
+  if (!match) return null;
+  const poolName = trimPoolField(match[1]);
+  const rawWindow = trimPoolField(match[2]);
+  return poolName && rawWindow ? { poolName, rawWindow } : null;
+}
+
+function parsePoolMeta(
+  item: UsageData,
+): { poolId: string; poolName: string; rawWindow: string } | null {
+  const extra = item.extra;
+  if (extra && typeof extra === "object" && !Array.isArray(extra)) {
+    const rec = extra as Record<string, unknown>;
+    const hasAnyPoolKey =
+      "pool_id" in rec || "pool_name" in rec || "window" in rec;
+    if (hasAnyPoolKey) {
+      const poolId =
+        typeof rec.pool_id === "string" ? trimPoolField(rec.pool_id) : "";
+      const poolName =
+        typeof rec.pool_name === "string" ? trimPoolField(rec.pool_name) : "";
+      const rawWindow =
+        typeof rec.window === "string" ? trimPoolField(rec.window) : "";
+      if (poolId && poolName && rawWindow) {
+        return { poolId, poolName, rawWindow };
+      }
+      // 存在任一分池字段但三字段不全或为空时直接拒绝，禁止用 plan_name 补齐残缺元数据（#12）
+      return null;
+    }
+  }
+  const planFallback = parseAntigravityPlanFallback(item.plan_name);
+  if (planFallback) {
+    return {
+      poolId: planFallback.poolName.toLowerCase(),
+      poolName: planFallback.poolName,
+      rawWindow: planFallback.rawWindow,
+    };
+  }
+  return null;
+}
+
+/** 单条用量是否携带完整的 Antigravity 分池与周期窗口元信息（#12）。 */
+export function hasPooledWindowMeta(item: UsageData): boolean {
+  return parsePoolMeta(item) !== null;
+}
+
+/** 按 Antigravity 模型池分组。调用方按预置平台确认字段语义；其余来源
+ *  保持默认组，不使用脚本或模板的同名元数据。 */
+export function groupUsageByPool(
+  data: UsageData[],
+  lang: UiLang,
+  useAntigravityMetadata: boolean,
+): UsagePoolGroup[] {
+  const order: string[] = [];
+  const groups = new Map<string, UsagePoolGroup>();
+  const metas = useAntigravityMetadata ? data.map(parsePoolMeta) : [];
+  const distinctPools = new Set(metas.filter((m): m is NonNullable<typeof m> => m != null).map((m) => m.poolId));
+  if (distinctPools.size <= 1) {
+    return [
+      {
+        poolId: "default",
+        poolName: "",
+        items: data.map((item, index) => ({ data: item, index })),
+      },
+    ];
+  }
+  data.forEach((item, index) => {
+    const meta = metas[index];
+    const poolId = meta?.poolId ?? "other";
+    const poolName = meta?.poolName ?? (lang === "zh" ? "其他" : "Other");
+    const windowLabel = meta?.rawWindow ? localizeWindowToken(meta.rawWindow, lang) : undefined;
+    let group = groups.get(poolId);
+    if (!group) {
+      group = { poolId, poolName, items: [] };
+      groups.set(poolId, group);
+      order.push(poolId);
+    }
+    group.items.push({ data: item, index, windowLabel });
+  });
+  return order.map((id) => groups.get(id)!);
 }

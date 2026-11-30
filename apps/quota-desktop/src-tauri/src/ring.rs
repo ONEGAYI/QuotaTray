@@ -72,6 +72,9 @@ fn datum_ring_input(d: &UsageData, metric: PrimaryMetric) -> RingInput {
         })
     };
     let balance = || {
+        if d.unit.as_deref() == Some("%") {
+            return None;
+        }
         d.remaining
             .filter(|rem| rem.is_finite())
             .map(|rem| RingInput::Balance {
@@ -741,6 +744,38 @@ mod tests {
                 remaining_pct: 58.0
             }
         );
+        // 回退：amount 档遇到带 remaining 的 `%` 窗口同样视为百分比而非金额
+        let pct_with_rem = UsageData {
+            used: Some(42.0),
+            remaining: Some(58.0),
+            unit: Some("%".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            data_ring_input(&[pct_with_rem], PrimaryMetric::Amount),
+            RingInput::Percent {
+                remaining_pct: 58.0
+            }
+        );
+
+        // 兼容仅填写 remaining + unit:"%" 的模板/脚本产物（即使主度量为 Amount 仍保持百分比环）
+        let template_cfg: quota_core::TemplateConfig = serde_json::from_str(
+            r#"{
+                "request": { "url": "https://api.example.com/quota" },
+                "extract": { "remaining": "$.left", "unit": { "const": "%" } }
+            }"#,
+        )
+        .unwrap();
+        let extracted =
+            quota_core::template::simulate(&template_cfg, &serde_json::json!({"left": 62}))
+                .unwrap();
+        assert_eq!(
+            data_ring_input(&extracted, PrimaryMetric::Amount),
+            RingInput::Percent {
+                remaining_pct: 62.0
+            }
+        );
+
         // 回退：percent 档算不出百分比 → 余额环
         assert_eq!(
             data_ring_input(&[balance_data(180.0)], PrimaryMetric::Percent),
@@ -963,6 +998,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）

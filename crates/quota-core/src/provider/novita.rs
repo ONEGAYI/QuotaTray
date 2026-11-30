@@ -53,6 +53,7 @@ impl NativeProvider for Novita {
             is_valid: Some(!exhausted),
             invalid_message: exhausted.then(|| "额度已耗尽".into()),
             extra: None,
+            ..Default::default()
         }])
     }
 }
@@ -88,6 +89,7 @@ mod tests {
                 is_valid: Some(true),
                 invalid_message: None,
                 extra: None,
+                ..Default::default()
             }]
         );
     }

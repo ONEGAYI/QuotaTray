@@ -70,14 +70,22 @@ export function SegmentedControl<T extends string>({
   options,
   onChange,
   compact = false,
+  className = "",
+  ariaLabel,
 }: {
   value: T;
   options: Array<{ value: T; label: string }>;
   onChange: (value: T) => void;
   compact?: boolean;
+  className?: string;
+  ariaLabel?: string;
 }) {
   return (
-    <div className={`qt-segmented ${compact ? "qt-segmented-compact" : ""}`}>
+    <div
+      className={`qt-segmented ${compact ? "qt-segmented-compact" : ""} ${className}`.trim()}
+      role={ariaLabel ? "group" : undefined}
+      aria-label={ariaLabel}
+    >
       {options.map((option) => (
         <button
           key={option.value}

@@ -78,13 +78,13 @@ test("Android 原生下拉满足 44px 命中区（T-010 全量整改）", () => 
   );
 });
 
-test("Android 分段控件按钮满足 44px 命中区（T-010/T-002 联动）", () => {
+test("Android 分段控件按钮满足 44px×44px 命中区（T-010/T-002 联动）", () => {
   // 2026-08-29 所有者定案：移动端直接加高（视觉即热区），compact 仅收紧
-  // 字号/边距、不豁免命中区；类名级视觉共 4 处实例（编辑页签/模板子页签/
-  // 计费模式/峰谷切换）由单条规则全覆盖
+  // 字号/边距、不豁免命中区；2026-11-29 补齐 min-width: 44px 防止短池名
+  // 模型池按钮过窄；类名级视觉实例由单条规则全覆盖
   assert.match(
     css,
-    /body\.qt-mobile-runtime \.qt-segmented button\s*\{[^}]*min-height:\s*44px;/s,
+    /body\.qt-mobile-runtime \.qt-segmented button\s*\{[^}]*min-height:\s*44px;[^}]*min-width:\s*44px;/s,
   );
 });
 
@@ -382,4 +382,71 @@ test("定位线净消耗分解：桌面悬停/键盘聚焦浮层，Android 点�
   // 读数行高度预算（#135 净消耗加入后复核登记）：桌面 92 / 移动端 112
   assert.match(css, /\.qt-usage-marker-readout\s*\{[^}]*min-height:\s*92px;/s);
   assert.match(css, /body\.qt-mobile-runtime \.qt-usage-marker-readout\s*\{[^}]*min-height:\s*112px;/s);
+});
+
+test("主页卡片配置指引入口移动端热区≥44px 且不与详情钮重叠（T-010/T-012）", () => {
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-card-guide-btn\s*\{[^}]*min-height:\s*44px;/s,
+  );
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-card-guide-btn::before\s*\{[^}]*content:\s*none;/s,
+  );
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-provider-error-guide \.qt-btn\s*\{[^}]*min-height:\s*44px;/s,
+  );
+});
+
+test("窄屏与移动端满足元信息换行、折叠次要区禁 Tab 及触摸按下反馈", () => {
+  assert.match(
+    css,
+    /\.qt-provider-pool-tabs\s*\{[^}]*overflow-x:\s*auto;/s,
+  );
+  assert.match(css, /\.qt-provider-pool-select\s*\{[^}]*max-width:\s*100%;/s);
+  assert.match(
+    css,
+    /@media \(max-width:\s*700px\)[\s\S]*?\.qt-provider-meta\s*\{[^}]*flex-wrap:\s*wrap;/,
+  );
+  assert.match(
+    css,
+    /@media \(max-width:\s*700px\)[\s\S]*?\.qt-provider-card:not\(\.is-expanded\) \.qt-provider-secondary\s*\{[^}]*visibility:\s*hidden;/,
+  );
+  assert.match(
+    css,
+    /@media \(max-width:\s*560px\)[\s\S]*?\.qt-provider-meta\s*\{[^}]*padding-left:\s*0;/,
+  );
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-card-guide-btn:not\(:disabled\):active[\s\S]*?body\.qt-mobile-runtime \.qt-guide-link:not\(:disabled\):active[\s\S]*?body\.qt-mobile-runtime \.qt-details-toggle:not\(:disabled\):active\s*\{[^}]*opacity:\s*\.72;/,
+  );
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-provider-card:not\(\.is-expanded\) \.qt-provider-secondary\s*\{[^}]*visibility:\s*hidden;/,
+  );
+  assert.match(
+    css,
+    /\.qt-provider-balance\.is-multi\s*\{[^}]*max-width:\s*100%;[^}]*flex-wrap:\s*wrap;/s,
+  );
+  assert.match(
+    css,
+    /\.qt-provider-balance\s*\{[^}]*min-width:\s*min\(138px,\s*100%\);[^}]*max-width:\s*100%;/s,
+  );
+  assert.match(
+    css,
+    /\.qt-provider-balance span\s*\{[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere;/s,
+  );
+  assert.match(
+    css,
+    /@media \(max-width:\s*560px\)[\s\S]*?\.qt-provider-primary\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\);[\s\S]*?\.qt-provider-balance\s*\{[^}]*width:\s*100%;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s,
+  );
+  assert.match(
+    css,
+    /\.qt-provider-primary\s*\{[^}]*grid-template-columns:\s*minmax\([^)]+\)\s+fit-content\(/s,
+  );
+  assert.match(
+    css,
+    /@media \(max-width:\s*420px\)[\s\S]*?\.qt-provider-balance-col,\s*\n\s*\.qt-provider-balance\s*\{[^}]*padding-left:\s*0;/,
+  );
 });

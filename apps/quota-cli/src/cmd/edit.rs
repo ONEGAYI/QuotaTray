@@ -78,7 +78,15 @@ pub fn apply_edit(entry: &mut ProviderEntry, input: &EditInput) {
         entry.plan_variant = variant;
     }
     entry.enabled = input.enabled;
-    entry.use_proxy = input.use_proxy;
+    entry.use_proxy = if matches!(
+        &entry.kind,
+        ProviderKind::Native { provider }
+            if quota_core::provider::is_local_client_provider(provider)
+    ) {
+        false
+    } else {
+        input.use_proxy
+    };
 }
 
 pub fn run(ctx: &Ctx, id: String, enable: bool, disable: bool) -> i32 {
@@ -118,6 +126,15 @@ pub fn run(ctx: &Ctx, id: String, enable: bool, disable: bool) -> i32 {
         }
     };
     apply_edit(&mut cfg.providers[pos], &input);
+    if matches!(&current.kind, ProviderKind::Native { provider } if provider == "antigravity") {
+        match super::add::prompt_prefer_antigravity_cli(lang, current.prefer_antigravity_cli) {
+            Ok(prefer) => cfg.providers[pos].prefer_antigravity_cli = prefer,
+            Err(msg) => {
+                eprintln!("{}{msg}", t(lang, T::Err));
+                return 1;
+            }
+        }
+    }
 
     if let Err(e) = cfg.save(&ctx.config_path) {
         eprintln!("{}{e}", t(lang, T::Err));
@@ -232,11 +249,21 @@ fn collect_edit_input(current: &ProviderEntry, lang: Lang) -> Result<EditInput, 
         .interact()
         .unwrap_or(current.enabled);
 
-    let use_proxy = Confirm::with_theme(&theme)
-        .with_prompt(t(lang, T::UseProxyPrompt))
-        .default(current.use_proxy)
-        .interact()
-        .unwrap_or(current.use_proxy);
+    // 本机客户端型仅本机环回直连，不询问并强制保持禁用外网代理
+    let is_local = matches!(
+        &current.kind,
+        ProviderKind::Native { provider }
+            if quota_core::provider::is_local_client_provider(provider)
+    );
+    let use_proxy = if is_local {
+        false
+    } else {
+        Confirm::with_theme(&theme)
+            .with_prompt(t(lang, T::UseProxyPrompt))
+            .default(current.use_proxy)
+            .interact()
+            .unwrap_or(current.use_proxy)
+    };
 
     Ok(EditInput {
         name: Some(name),
@@ -299,6 +326,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -395,6 +423,7 @@ mod tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -501,6 +530,7 @@ mod run_tests {
             pricing: None,
             plan_variant: PlanVariant::Auto,
             primary_metric: Default::default(),
+            prefer_antigravity_cli: false,
             use_proxy: false,
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
@@ -533,5 +563,28 @@ mod run_tests {
         let ctx = test_ctx("b");
         assert_eq!(run(&ctx, "zzz".into(), false, false), 1);
         let _ = std::fs::remove_dir_all(ctx.config_path.parent().unwrap());
+    }
+
+    #[test]
+    fn apply_edit_forces_local_client_use_proxy_false() {
+        let mut entry = disabled_entry("agy");
+        entry.kind = ProviderKind::Native {
+            provider: "antigravity".into(),
+        };
+        entry.use_proxy = true;
+        apply_edit(
+            &mut entry,
+            &EditInput {
+                name: None,
+                base_url: BaseUrlEdit::Keep,
+                template: None,
+                script_code: None,
+                script_allow_insecure: None,
+                plan_variant: None,
+                enabled: true,
+                use_proxy: true,
+            },
+        );
+        assert!(!entry.use_proxy, "本机直连平台编辑后仍强制关闭外网代理");
     }
 }

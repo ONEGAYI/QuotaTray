@@ -390,7 +390,6 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
           : { kind: "success", text },
       );
       void qc.invalidateQueries({ queryKey: ["providers"] });
-      void qc.invalidateQueries({ queryKey: ["provider"] });
       void qc.invalidateQueries({ queryKey: ["snapshots"] });
       void qc.invalidateQueries({ queryKey: ["native-metas"] });
     },
@@ -1213,8 +1212,8 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
         onClose={() => setClearOpen(false)}
         onConfirm={async () => {
           await api.clearAllData();
-          // 清空影响全部数据面：全量失效（条目/快照/历史/悬停面板缓存）
-          await qc.invalidateQueries();
+          // 额度查询由 configuration-imported 事件处理；这里只刷新其余数据面。
+          await qc.invalidateQueries({ predicate: (query) => query.queryKey[0] !== "provider" });
         }}
       />
     </DialogShell>

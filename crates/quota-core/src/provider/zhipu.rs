@@ -154,6 +154,10 @@ fn parse_windows(data: &Value, variant: PlanVariant) -> Vec<UsageData> {
     .into_iter()
     .filter_map(|(window, slot)| {
         let (used, item) = slot?;
+        let mut extra = item.clone();
+        if let Some(obj) = extra.as_object_mut() {
+            obj.remove("window_key_contract");
+        }
         Some(UsageData {
             plan_name: Some(format!("GLM Coding Plan（{}）", window_label(window))),
             total: Some(100.0),
@@ -163,7 +167,8 @@ fn parse_windows(data: &Value, variant: PlanVariant) -> Vec<UsageData> {
             reset_at: item.get("nextResetTime").and_then(Value::as_i64),
             is_valid: None,
             invalid_message: None,
-            extra: Some(item.clone()),
+            extra: Some(extra),
+            ..Default::default()
         })
     })
     .collect()

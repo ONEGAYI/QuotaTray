@@ -39,3 +39,6 @@ native 分支各一个，内部字段（名称、baseUrl 或平台选择、主/�
 （非清单字段）；套餐变体随 qt-edit-basics 整体位于 native 卡片内
 （basics 是布局单元而非独立必填项，不单独拆出）。代码锚点：
 `EditDialog.tsx` 三处容器；契约测试 `scripts/edit-dialog-style.contract.mjs`。
+
+桌面 Antigravity 的「额度来源」为可选查询偏好，放在 native 必填卡片下方、
+控制台地址之前。选中 CLI 时的说明使用卡片外的 `qt-field-hint`。

@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/reac
 import { listen } from "@tauri-apps/api/event";
 import { Plus, Settings as SettingsIcon } from "lucide-react";
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { api } from "./api";
+import { api, type BalanceNotice } from "./api";
 import { AvatarDialog } from "./components/AvatarDialog";
 import { kindLabel } from "./display";
 import { EditDialog } from "./components/EditDialog";
@@ -18,6 +18,7 @@ import { TitleBar } from "./components/TitleBar";
 import { UsageStatsPage } from "./components/UsageStatsPage";
 import type { CenterMessage } from "./components/messageCenterView";
 import {
+  acceptBalanceNotices,
   mergeMessage,
   messageId,
   pruneRecovered,
@@ -65,21 +66,8 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
       void unlisten.then((fn) => fn());
     };
   }, []);
-  // 消息中心：后端广播入列，铃铛红点由未读判定驱动；会话级内存态，
-  // 重启后由后端重新广播恢复（#132 例外：恢复消息经 alert_state.json
-  // 落盘，启动时 take 补读一次——Android 后台 Worker 触发的恢复事件
-  // 无前端可广播，下次打开应用在此入列并点亮未读红点）。消息按平台
-  // 分流产生：
-  // - update-ready（桌面）：自动下载完成 / 重启后探测恢复；
-  // - update-available（移动）：手动检测发现新版本且本会话未广播过；
-  // - low-balance（两端）：成功查询后任一窗口剩余百分比达阈值（T-21
-  //   起剩余口径，负载携带最低达标剩余）；
-  // - balance-recovered（两端）：先前低额度的条目所有百分比窗口剩余
-  //   达恢复阈值；收到广播后回执 ack 清掉 Worker 可能抢先落盘的同条目
-  //   待展示消息（本会话已展示，不再等下次启动重复入列）。
-  // 卡片退出路径：手动关闭（dismissMessage，所有 kind）+ 恢复消息
-  // 自动退场（60s tick 调 pruneRecovered：已读且卡片事件后该条目又有
-  // 一次成功查询 / 入列达到 TTL——事件消息不与状态消息同样常驻）。
+  // 消息中心保存会话内卡片。余额边沿来自实时事件或回前台的待发移交；
+  // 跨重启恢复消息作为移交的历史部分读取一次（#132）。
   const [messages, setMessages] = useState<CenterMessage[]>([]);
   const [messageSeen, setMessageSeen] = useState<ReadonlySet<string>>(() => new Set());
   // 退场 tick 在函数式更新内消费已读现值：闭包捕获的 state 会滞留
@@ -103,30 +91,10 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
       return changed ? kept : seen;
     });
   }, [messages]);
-  useEffect(() => {
-    // 启动补读跨重启待展示的恢复消息（读取即清；失败静默——下次启动
-    // 重试，不阻断主界面）。入列时按事件时刻先淘汰 TTL 过期的历史
-    // 事件（如数日未启动期间 Worker 落盘的恢复消息，过期无展示价值）
-    void api.takeRecoveryMessages().then((items) => {
-      setMessages((prev) =>
-        pruneRecovered(
-          items.reduce(
-            (acc, item) =>
-              mergeMessage(acc, {
-                kind: "balance-recovered",
-                providerId: item.provider_id,
-                name: item.name,
-                remainingPercent: item.remaining_percent,
-                at: item.at,
-              }),
-            prev,
-          ),
-          new Set<string>(),
-          new Map<string, number>(),
-          Date.now(),
-        ),
-      );
-    });
+  const newestBalanceNotice = useRef(new Map<string, number>());
+  const enqueueBalanceNotices = useCallback((items: BalanceNotice[]) => {
+    const fresh = acceptBalanceNotices(items, newestBalanceNotice.current, Date.now());
+    if (fresh.length > 0) setMessages((prev) => fresh.reduce(mergeMessage, prev));
   }, []);
   useEffect(() => {
     const ready = listen<{ version: string }>("update-ready", (event) => {
@@ -139,46 +107,18 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
         mergeMessage(prev, { kind: "update-available", version: event.payload.version }),
       );
     });
-    const lowBalance = listen<{
-      provider_id: string;
-      name: string;
-      remaining_percent: number;
-    }>("low-balance", (event) => {
-      setMessages((prev) =>
-        mergeMessage(prev, {
-          kind: "low-balance",
-          providerId: event.payload.provider_id,
-          name: event.payload.name,
-          remainingPercent: event.payload.remaining_percent,
-        }),
-      );
-    });
-    const balanceRecovered = listen<{
-      provider_id: string;
-      name: string;
-      remaining_percent: number;
-    }>("balance-recovered", (event) => {
-      setMessages((prev) =>
-        mergeMessage(prev, {
-          kind: "balance-recovered",
-          providerId: event.payload.provider_id,
-          name: event.payload.name,
-          remainingPercent: event.payload.remaining_percent,
-          // 广播负载无事件时刻，取到达时刻（准实时，误差毫秒级）作为
-          // 自动退场判定基准
-          at: Date.now(),
-        }),
-      );
-      // 回执：Worker 抢先落盘的同条目消息已由本会话展示，清掉防止下次
-      // 启动重复入列亮红点（fire-and-forget，失败仅遗留一次无害重复）
-      void api.ackRecoveryMessage(event.payload.provider_id);
-    });
+    const lowBalance = listen<BalanceNotice>("low-balance", (event) =>
+      enqueueBalanceNotices([event.payload]),
+    );
+    const balanceRecovered = listen<BalanceNotice>("balance-recovered", (event) =>
+      enqueueBalanceNotices([event.payload]),
+    );
     return () => {
       for (const unlisten of [ready, available, lowBalance, balanceRecovered]) {
         void unlisten.then((fn) => fn());
       }
     };
-  }, []);
+  }, [enqueueBalanceNotices]);
   const onMessagesSeen = useCallback(() => {
     setMessageSeen((prev) => {
       const next = new Set(prev);
@@ -192,7 +132,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
     setMessages((prev) => removeMessage(prev, id));
   }, []);
   // 前后台状态同步（Android 消息通知发射条件：后台才补发系统通知）。
-  // 两端统一挂载：桌面调用无害（后端不消费）；Android 退后台 WebView
+  // 两端统一挂载：回前台接收待发余额边沿；Android 退后台 WebView
   // 定时器冻结前 visibilitychange 先行触发（时机属真机验收项）。
   // 回前台时顺带失效通知权限缓存——「去系统设置」手动改权限后返回，
   // 设置页权限行必须能取到新值（否则恒显未授权）。
@@ -200,13 +140,13 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
   useEffect(() => {
     const sync = () => {
       const visible = document.visibilityState === "visible";
-      void api.setAppForeground(visible);
+      void api.setAppForeground(visible).then(enqueueBalanceNotices);
       if (visible) void qc.invalidateQueries({ queryKey: ["notification-permission"] });
     };
     sync();
     document.addEventListener("visibilitychange", sync);
     return () => document.removeEventListener("visibilitychange", sync);
-  }, [qc]);
+  }, [qc, enqueueBalanceNotices]);
   // 恢复消息自动退场 tick（C-2/C-3）：直接向后端取共享结果表现值
   // （get_snapshots 为内存读，60s 一次成本可忽略）——不走 ["snapshots"]
   // 查询缓存：那是启动首屏快照（spec §5，staleTime Infinity、仅条目

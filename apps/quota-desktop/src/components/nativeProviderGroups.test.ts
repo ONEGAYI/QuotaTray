@@ -40,6 +40,7 @@ describe("添加供应商的平台聚合", () => {
       meta("claude"),
       meta("codex"),
       meta("gemini"),
+      meta("antigravity"),
       meta("grok"),
     ]);
 
@@ -58,6 +59,7 @@ describe("添加供应商的平台聚合", () => {
       "claude",
       "codex",
       "gemini",
+      "antigravity",
       "grok",
     ]);
     expect(groups.find((group) => group.key === "siliconflow")?.providers.map((p) => p.id))

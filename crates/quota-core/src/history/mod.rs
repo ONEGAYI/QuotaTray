@@ -88,12 +88,13 @@ pub struct HistoryExportRow {
     pub unit: Option<String>,
 }
 
-/// 窗口键推导：`plan_name` 非空（去空白）取之，否则回退序数 `w{ordinal}`。
+/// 窗口键推导：优先取 `extra.window_key`（稳定内部标识，解耦可变展示名），否则取非空 `plan_name`，
+/// 最终回退序数 `w{ordinal}`。
 ///
-/// 同一条目的返回结构随平台实现稳定，因此 plan_name 在条目内是稳定键。
-/// 约束：native 各平台的 plan_name 文案（如「Claude 订阅（5h）」）已
-/// **冻结为窗口键**——调整展示文案会整体断掉历史时间线，i18n 化等改动
-/// 需保持键不变（展示层另做映射）。
+/// 同一条目的返回结构随平台实现稳定，因此未显式提供 `extra.window_key` 时，
+/// `plan_name` 在条目内仍是冻结窗口键（调整常规平台展示文案会断掉历史时间线）；
+/// 像 Antigravity 这类池名可随上游变更的平台通过 `extra.window_key` 锁定持久键，
+/// 避免展示名改名或跨语言时序分叉。
 ///
 /// 同次查询出现重复键的两种来源：模板 `windowsFrom` 数组展开对每个元素
 /// 产出同名行（M2a 既有行为，配置数组内重名窗口由 `template::validate`
@@ -101,6 +102,19 @@ pub struct HistoryExportRow {
 /// 对重复键按出现顺序追加 `#2`、`#3` 消歧——跨查询的键稳定性依赖
 /// 返回数组顺序稳定，见 history-spec §2。
 pub fn window_key(data: &UsageData, ordinal: usize) -> String {
+    if let Some(extra) = data.extra.as_ref()
+        && extra
+            .get("window_key_contract")
+            .and_then(serde_json::Value::as_str)
+            == Some("quota-core/v1")
+        && let Some(stable) = extra
+            .get("window_key")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return stable.to_string();
+    }
     match data.plan_name.as_deref() {
         Some(name) if !name.trim().is_empty() => name.trim().to_string(),
         _ => format!("w{ordinal}"),
@@ -116,6 +130,8 @@ pub fn window_key(data: &UsageData, ordinal: usize) -> String {
 /// （半角括号、中文与大小写写法也识别），不含标记的归
 /// [`WindowKind::Other`]——Codex `（30d）`、GLM `（MCP）`、Gemini
 /// 模型档位窗、余额单窗与 `w0` 回退键均属此类。
+/// 对 `Antigravity::<pool_id>::<window>` 结构的持久键仅判别末尾 `<window>` 段，
+/// 防止自定义池 ID 串扰，同时保留模板/旧自定义名（如 `5h::Quota`）的原有语义归类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowKind {
     FiveHour,
@@ -129,7 +145,11 @@ pub enum WindowKind {
 /// Codex 动态时长窗可产出 `（15h）`、`（25h）`（子串含 "5h"），自定义
 /// 名可写 "十五小时"（含 "五小时"），都必须归 Other 而非误入 5 小时类。
 pub fn window_kind(key: &str) -> WindowKind {
-    let lower = key.to_lowercase();
+    let target = key
+        .strip_prefix("Antigravity::")
+        .and_then(|rest| rest.rsplit_once("::").map(|(_, tail)| tail))
+        .unwrap_or(key);
+    let lower = target.to_lowercase();
     if ["5h", "5小时", "5 小时", "五小时"]
         .iter()
         .any(|pat| contains_standalone(&lower, pat))
@@ -202,6 +222,7 @@ impl HistoryStore {
     /// `is_valid == Some(false)` 的行跳过：凭据失效期间数值不可信
     /// （常为 0 而非空），落库会在走势上留下无法区分的假断崖；
     /// 失效期间时间线中断，由读取方按空档呈现。
+    /// 核心标记的临时匿名身份也不入库；用户 `extra` 内的同名字段不参与判定。
     ///
     /// 同次查询出现重复窗口键时按出现顺序追加 `#2`、`#3` 消歧
     /// （见 [`window_key`]）。
@@ -214,7 +235,7 @@ impl HistoryStore {
         let tx = self.conn.unchecked_transaction()?;
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (ordinal, item) in data.iter().enumerate() {
-            if item.is_valid == Some(false) {
+            if item.is_valid == Some(false) || item.ephemeral_identity == Some(true) {
                 continue;
             }
             let mut key = window_key(item, ordinal);
@@ -907,5 +928,95 @@ mod tests {
         let fixed = vec![export_row("fixed", "w0", T0, 1.0)];
         store.replace_rows(&fixed).unwrap();
         assert_eq!(store.export_rows().unwrap(), fixed);
+    }
+
+    /// 契约：仅当显式声明 `extra.window_key_contract == "quota-core/v1"` 时由 `extra.window_key`
+    /// 锁定持久键（不受池展示名改名影响），否则保持既有 `plan_name`/`w{ordinal}` 规则以免存量脚本分叉；
+    /// 且 window_kind 仅读取末尾 `::` 窗口段避免自定义池 ID 串扰。
+    #[test]
+    fn stable_extra_window_key_survives_display_rename_and_scopes_window_kind() {
+        let mut renamed_a = usage(Some("Antigravity（旧池名 · week）"), 10.0);
+        renamed_a.extra = Some(serde_json::json!({
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::pool-5h-team::week"
+        }));
+        let mut renamed_b = usage(Some("Antigravity（新池名 · week）"), 20.0);
+        renamed_b.extra = Some(serde_json::json!({
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::pool-5h-team::week"
+        }));
+        let mut legacy_script = usage(Some("weekly"), 30.0);
+        legacy_script.extra = Some(serde_json::json!({
+            "window_key": "custom-debug-id"
+        }));
+
+        assert_eq!(window_key(&renamed_a, 0), "Antigravity::pool-5h-team::week");
+        assert_eq!(window_key(&renamed_b, 0), "Antigravity::pool-5h-team::week");
+        assert_eq!(window_key(&legacy_script, 0), "weekly");
+        assert_eq!(
+            window_kind("Antigravity::pool-5h-team::week"),
+            WindowKind::Weekly
+        );
+        assert_eq!(
+            window_kind("Antigravity::pool-weekly-team::5h"),
+            WindowKind::FiveHour
+        );
+        // 既有非 Antigravity 自定义窗口名（含 `::`）保持原有全文语义归类
+        assert_eq!(window_kind("5h::Quota"), WindowKind::FiveHour);
+    }
+
+    #[test]
+    fn record_filters_only_the_core_ephemeral_identity_flag() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut ephemeral = usage(Some("Antigravity（匿名工作区 · 5h）"), 33.0);
+        ephemeral.ephemeral_identity = Some(true);
+        ephemeral.extra = Some(serde_json::json!({
+            "pool_id": "anon-0",
+            "pool_name": "匿名工作区",
+            "window": "5h",
+        }));
+        let mut stable = usage(Some("Antigravity（Gemini · 5h）"), 15.0);
+        stable.extra = Some(serde_json::json!({
+            "pool_id": "inferred-gemini",
+            "window_key_contract": "quota-core/v1",
+            "window_key": "Antigravity::inferred-gemini::5h",
+        }));
+
+        store.record("ag", &[ephemeral, stable], T0).unwrap();
+        let ag_points = store.range("ag", 0).unwrap();
+        assert_eq!(ag_points.len(), 1);
+        assert_eq!(ag_points[0].window_key, "Antigravity::inferred-gemini::5h");
+
+        // 真实脚本解析不准写核心标记，但可原样保留用户 extra。
+        let script_data = crate::script::simulate(
+            &crate::script::ScriptConfig {
+                code: r#"
+                    function request() { return { url: "https://example.invalid/quota" }; }
+                    function extract() {
+                        return {
+                            plan_name: "ScriptQuota",
+                            remaining: 40,
+                            unit: "USD",
+                            ephemeral_identity: true,
+                            extra: { ephemeral_identity: true },
+                        };
+                    }
+                "#
+                .into(),
+                allow_insecure: false,
+            },
+            &serde_json::Value::Null,
+        )
+        .unwrap();
+        assert_eq!(script_data[0].ephemeral_identity, None);
+        assert_eq!(
+            script_data[0].extra,
+            Some(serde_json::json!({ "ephemeral_identity": true }))
+        );
+        store.record("script", &script_data, T0).unwrap();
+        let script_points = store.range("script", 0).unwrap();
+        assert_eq!(script_points.len(), 1);
+        assert_eq!(script_points[0].window_key, "ScriptQuota");
+        assert_eq!(script_points[0].remaining, Some(40.0));
     }
 }
