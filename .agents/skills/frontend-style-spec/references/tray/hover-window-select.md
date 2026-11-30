@@ -13,6 +13,7 @@
 - **抽屉 / 单账户的可选窗口行（`.qt-hover-usage.is-selectable`）**：
   - 使用 `role="radiogroup"` + `role="radio"` / `aria-checked`，圆角 `--qt-radius-sm`，内边距 `7px 9px`，焦点环遵循 T-003。
   - Tab 进入选中项；没有选中项时进入首个可选项，不触发选择。方向键循环切换，Enter / Space 确认。写入在途保留焦点、阻止重复提交。可计算额度的窗口都能点选，临时 ID 仅在本次结果中匹配。
+  - 自动显示的首窗也能点选固定；只有再次点击已保存的同一窗口才不提交。
   - **已选 ID 未命中**：保留原选择，圆环仅留底槽和空值占位；列表不高亮其他窗口。原 ID 再次可用时恢复原窗口。
   - 压缩态单账户仍保留多窗口选择器，通过内容区滚动到达；峰谷卡和页脚沿用压缩态隐藏规则。
   - **激活态（`.is-selected.is-target-active`，条目为托盘目标 `on`）**：浅强调底 `color-mix(in srgb, var(--qt-accent) 9%, transparent)`、边框 `color-mix(in srgb, var(--qt-accent) 26%, transparent)`；左侧 12×12 同心迷你圆环取 `--qt-accent-strong`，进度条满饱和 `--qt-accent`。

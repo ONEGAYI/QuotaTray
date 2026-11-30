@@ -665,13 +665,44 @@ describe("多窗口直接点选默认托盘窗口", () => {
     });
   });
 
-  it("在 on 态条目抽屉点击已选中窗口为 no-op，点击未选窗口触发切换", async () => {
+  it.each(["multi", "single"] as const)("%s 模式可以固定当前自动显示的首窗，换序后仍显示它", async (mode) => {
+    ctx.mode = mode;
+    const snapshot = {
+      at: multiAt,
+      data: [30, 55].map((remaining) => ({ plan_name: "Quota", remaining, unit: "%" })),
+      tray_window_ids: ["quota:first", "quota:other"],
+    };
+    ctx.snapshots = { a: snapshot };
+    const { rerender } = render(<HoverPanel />);
+    apiMock.setProviderTrayWindow.mockImplementation(async (_id, key) => {
+      ctx.providers = [{ ...ctx.providers[0], tray_window: key ?? undefined }, ctx.providers[1]];
+      rerender(<HoverPanel />);
+    });
+    if (mode === "multi") fireEvent.click(rowButton("账户甲"));
+    const panel = mode === "multi" ? within(drawer()) : screen;
+    const ring = () => document.querySelector(".qt-hover-hero .qt-hover-ring");
+    expect(ring()?.textContent).toBe("30%");
+    expect(apiMock.setProviderTrayWindow).not.toHaveBeenCalled();
+
+    fireEvent.click(panel.getAllByRole("radio")[0]);
+    await waitFor(() => expect(apiMock.setProviderTrayWindow).toHaveBeenCalledExactlyOnceWith("a", "quota:first"));
+    ctx.snapshots = { a: {
+      ...snapshot,
+      data: [snapshot.data[1], snapshot.data[0]],
+      tray_window_ids: ["quota:other", "quota:first"],
+    } };
+    rerender(<HoverPanel />);
+    expect(ring()?.textContent).toBe("30%");
+  });
+
+  it("在 on 态条目抽屉点击已经保存的窗口为 no-op，点击其他窗口触发切换", async () => {
+    ctx.providers = [{ ...ctx.providers[0], tray_window: "codex:primary_window:18000" }, ctx.providers[1]];
     render(<HoverPanel />);
     fireEvent.click(rowButton("账户甲"));
     await waitFor(() => expect(drawer().classList.contains("is-open")).toBe(true));
 
     const radios = within(drawer()).getAllByRole("radio");
-    // 点击已选中首窗：不发 IPC
+    // 点击已保存的首窗：不重复发 IPC
     fireEvent.click(radios[0]);
     expect(apiMock.setProviderTrayWindow).not.toHaveBeenCalled();
 

@@ -133,7 +133,10 @@ impl EntryState {
 /// 托盘只接受来源明确的身份。没有身份（或声明重复）的窗口分配采样内唯一 ID，
 /// 同一份结果重复渲染/透传 IPC 时不变，下一次成功采样不能命中旧的临时 ID。
 fn tray_window_ids(data: &[UsageData], kind: Option<&ProviderKind>) -> Vec<String> {
-    let is_native = matches!(kind, Some(ProviderKind::Native { .. }));
+    let native = match kind {
+        Some(ProviderKind::Native { provider }) => Some(provider.as_str()),
+        _ => None,
+    };
     let stable = data
         .iter()
         .map(|item| {
@@ -141,14 +144,19 @@ fn tray_window_ids(data: &[UsageData], kind: Option<&ProviderKind>) -> Vec<Strin
                 return None;
             }
             let extra = item.extra.as_ref()?;
-            let field = if extra.get("window_key_contract").and_then(|v| v.as_str())
-                == Some("quota-core/v1")
-            {
-                "window_key"
-            } else if is_native {
-                "tray_window_id"
-            } else {
-                return None;
+            // extra 也能透传上游附加数据，稳定字段必须由对应适配器产出。
+            let field = match native {
+                Some("antigravity")
+                    if extra.get("window_key_contract").and_then(|v| v.as_str())
+                        == Some("quota-core/v1") =>
+                {
+                    "window_key"
+                }
+                Some(
+                    "codex" | "claude" | "gemini" | "kimi_code_cn" | "kimi_code_global" | "minimax"
+                    | "minimax_global" | "opencode_go" | "zhipu" | "zai",
+                ) => "tray_window_id",
+                _ => return None,
             };
             extra
                 .get(field)?

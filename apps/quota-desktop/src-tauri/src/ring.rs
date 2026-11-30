@@ -546,7 +546,7 @@ pub fn icon_image(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quota_core::PlanVariant;
+    use quota_core::{PlanVariant, ProviderKind};
 
     fn feq(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
@@ -759,8 +759,11 @@ mod tests {
             is_valid: Some(false),
             ..first.clone()
         };
+        let kind = ProviderKind::Native {
+            provider: "antigravity".into(),
+        };
         let render = |data: &[UsageData]| {
-            let sample = EntryState::from_sample(data.to_vec(), 1, None);
+            let sample = EntryState::from_sample(data.to_vec(), 1, Some(&kind));
             entry_ring_input_for_window(&sample, 1, PrimaryMetric::Auto, Some("quota:b"))
         };
         let selected = RingInput::Percent {
@@ -792,6 +795,46 @@ mod tests {
             entry_ring_input_for_window(&sample, 1, PrimaryMetric::Auto, Some("Quota#2")),
             RingInput::Empty,
         );
+    }
+
+    #[test]
+    fn ring_input_only_trusts_id_fields_from_their_adapter() {
+        let claude = ProviderKind::Native {
+            provider: "claude".into(),
+        };
+        let unrelated = ProviderKind::Native {
+            provider: "deepseek".into(),
+        };
+        // Claude 将多余附带对象放在首个成功行；它随可见窗变化，不是窗口身份。
+        let window = |id: &str, remaining| UsageData {
+            unit: Some("%".into()),
+            remaining: Some(remaining),
+            extra: Some(serde_json::json!({
+                "tray_window_id": id,
+                "window_key_contract": "quota-core/v1",
+                "window_key": "bonus",
+            })),
+            ..Default::default()
+        };
+        let first = "claude:five_hour:quota";
+        let later = "claude:seven_day:quota";
+        let sample = EntryState::from_sample(vec![window(first, 30.0)], 1, Some(&claude));
+        let shifted = EntryState::from_sample(vec![window(later, 55.0)], 2, Some(&claude));
+        let foreign = EntryState::from_sample(vec![window(first, 70.0)], 2, Some(&unrelated));
+        let show = |sample: &EntryState, id| {
+            entry_ring_input_for_window(sample, 2, PrimaryMetric::Auto, Some(id))
+        };
+        assert_eq!(
+            show(&sample, first),
+            RingInput::Percent {
+                remaining_pct: 30.0
+            }
+        );
+        assert_eq!(show(&sample, "bonus"), RingInput::Empty);
+        assert_eq!(show(&shifted, first), RingInput::Empty);
+        assert_eq!(show(&shifted, "bonus"), RingInput::Empty);
+        assert_eq!(show(&foreign, first), RingInput::Empty);
+        assert_eq!(show(&foreign, "bonus"), RingInput::Empty);
     }
 
     /// 失效和无额度都不能改选；只有未设偏好才自动取首个可显示窗口。
@@ -879,6 +922,9 @@ mod tests {
 
     #[test]
     fn ring_input_prefers_stable_tray_window_over_ephemeral_collision() {
+        let kind = ProviderKind::Native {
+            provider: "antigravity".into(),
+        };
         let window_key = "Antigravity::gemini::week";
         let data = vec![
             UsageData {
@@ -899,7 +945,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let sample = EntryState::from_sample(data, 1, None);
+        let sample = EntryState::from_sample(data, 1, Some(&kind));
         assert_eq!(
             entry_ring_input_for_window(&sample, 1, PrimaryMetric::Auto, Some(window_key)),
             RingInput::Percent {

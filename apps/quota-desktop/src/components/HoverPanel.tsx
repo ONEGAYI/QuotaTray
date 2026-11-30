@@ -282,9 +282,10 @@ function UsageWindows({
   const options = windows.map((window) => {
     const usable = selectable && window.windowId != null && hoverRingView(window.item, unitsPerCircle, metric) != null;
     const selected = selectable && selectedWindow === window;
-    const hint = usable || selected ? t(hoverWindowHintKey(selected, isTarget))
+    const saved = hasPreference && selected;
+    const hint = usable ? t(hoverWindowHintKey(saved, isTarget))
       : t("hover.windowUnavailable");
-    return { ...window, selected, usable, hint };
+    return { ...window, selected, saved, usable, hint };
   });
   const selectedIndex = options.findIndex((option) => option.selected);
   const tabStop = selectedIndex >= 0 ? selectedIndex : options.findIndex((option) => option.usable);
@@ -296,7 +297,7 @@ function UsageWindows({
       aria-label={selectable ? t("hover.windowGroup") : undefined}
       aria-busy={selectable && busy ? true : undefined}
     >
-      {options.map(({ item, index, name, windowId, renderKey: key, usable, selected, hint }, position) => {
+      {options.map(({ item, index, name, windowId, renderKey: key, usable, selected, saved, hint }, position) => {
         const percent = remainingPercent(item);
         const reset = resetCountdown(item.reset_at, nowMs);
         const head = (
@@ -359,7 +360,7 @@ function UsageWindows({
             }}
             onBlur={() => setFocused(null)}
             onClick={() => {
-              if (!busy && usable && !selected && windowId != null) onSelectWindow(windowId);
+              if (!busy && usable && !saved && windowId != null) onSelectWindow(windowId);
             }}
             onKeyDown={(event) => {
               const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
