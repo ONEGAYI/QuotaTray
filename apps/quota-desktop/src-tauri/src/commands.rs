@@ -35,6 +35,9 @@ const PROVIDER_AVATAR_CHANGED_EVENT: &str = "provider-avatar-changed";
 pub const CATALOG_CHANGED_EVENT: &str = "pricing-catalog-changed";
 
 const PROVIDERS_REORDERED_EVENT: &str = "providers-reordered";
+/// 条目只读展示元数据变更事件（如托盘默认窗口）：只失效前端 `providers` 列表缓存，
+/// 绝不触发 `["provider", id]` 网络重查。
+const PROVIDERS_METADATA_CHANGED_EVENT: &str = "providers-metadata-changed";
 
 /// 校验错误的定位信息（前端按字段高亮展示）。
 #[derive(Debug, Clone, Serialize)]
@@ -782,10 +785,9 @@ pub fn upsert_provider(
             let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
             let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
             let existing = cfg.providers.iter().find(|p| p.id == entry.id).cloned();
-            // 头像只经 set_provider_avatar 写入：upsert 是「整条覆盖」语义，若照单
-            // 全收前端传值，任何一次编辑（EditDialog 不组装头像字段）都会把它抹掉
-            // ——use_proxy 曾踩过同类问题。这里显式沿用已存值。
+            // 头像和托盘默认窗口走独立写入；编辑或切模型不能抹掉已存偏好。
             let mut entry = preserve_avatar_on_upsert(entry, existing.as_ref());
+            entry = preserve_tray_window_on_upsert(entry, existing.as_ref());
             enforce_provider_write_policy(
                 std::env::consts::OS,
                 &entry,
@@ -911,6 +913,61 @@ fn preserve_avatar_on_upsert(
     existing: Option<&ProviderEntry>,
 ) -> ProviderEntry {
     incoming.avatar = existing.and_then(|e| e.avatar.clone());
+    incoming
+}
+
+/// 设置条目托盘默认显示窗口（`window_key = None` 或空白串 = 清空偏好、回退首可用窗口）。
+///
+/// 独立命令而非走 `upsert_provider`：悬停面板点选窗口是高频轻量元数据切换，
+/// 不应触发整条 upsert、不清空既有查询结果、也不触发平台网络重查。
+#[tauri::command]
+pub fn set_provider_tray_window(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    window_key: Option<String>,
+) -> Result<(), String> {
+    let lang = lang_of(&state);
+    let next = resolve_tray_window_request(window_key);
+    let changed = state.commit_guard.with_config_write(|| {
+        let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
+        let entry = cfg
+            .providers
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| lang.err_entry_not_found(&id))?;
+        if entry.tray_window == next {
+            return Ok(false);
+        }
+        entry.tray_window = next;
+        cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+        Ok::<_, String>(true)
+    })?;
+    if !changed {
+        return Ok(());
+    }
+
+    // 这里只改展示元数据，不改结果表或查询快照。
+    tray::rebuild(&app, &state);
+    if let Err(e) = app.emit(PROVIDERS_METADATA_CHANGED_EVENT, ()) {
+        eprintln!("Provider 元数据变更事件发送失败：{e}");
+    }
+    Ok(())
+}
+
+/// 规整 IPC 传入的托盘窗口键（纯函数）：trim 首尾空白，空串/None 折为 `None`。
+fn resolve_tray_window_request(window_key: Option<String>) -> Option<String> {
+    window_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// upsert 落地前的托盘默认窗口取舍（纯函数）：无条件沿用已存值，新建条目为 `None`。
+fn preserve_tray_window_on_upsert(
+    mut incoming: ProviderEntry,
+    existing: Option<&ProviderEntry>,
+) -> ProviderEntry {
+    incoming.tray_window = existing.and_then(|e| e.tray_window.clone());
     incoming
 }
 
@@ -1408,6 +1465,7 @@ pub async fn test_template(
         console_url: None,
         // 头像覆盖（None = 跟随平台品牌图）
         avatar: None,
+        tray_window: None,
     };
     entry
         .set_api_key(&state.vault, &key)
@@ -1517,6 +1575,7 @@ pub async fn test_script(
         console_url: None,
         // 头像覆盖（None = 跟随平台品牌图）
         avatar: None,
+        tray_window: None,
     };
     entry
         .set_api_key(&state.vault, &key)
@@ -4365,6 +4424,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         }
     }
 
@@ -4533,6 +4593,7 @@ mod tests {
         let target_path = transfer_path("roundtrip", "target.json");
         let bundle = transfer_path("roundtrip", "backup.qtray-export");
         let mut source_entry = entry("p1");
+        source_entry.tray_window = Some("quota#2".into());
         source_entry
             .set_api_key(&source_vault, "sk-desktop-transfer")
             .unwrap();
@@ -4566,6 +4627,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(imported.config.providers.len(), 1);
+        assert_eq!(
+            imported.config.providers[0].tray_window.as_deref(),
+            Some("quota#2")
+        );
         assert_eq!(imported.usage_comparison_series, Some(comparison));
         assert_eq!(
             imported.config.providers[0]
@@ -5329,6 +5394,38 @@ mod tests {
         // 新增条目（无既有记录）无已存值可取，结果为 None
         let fresh = preserve_avatar_on_upsert(entry("p2"), None);
         assert_eq!(fresh.avatar, None);
+    }
+
+    /// 契约：resolve_tray_window_request 空白/None 折叠为 None，非空 trim。
+    #[test]
+    fn resolve_tray_window_request_trims_and_collapses_blank() {
+        assert_eq!(resolve_tray_window_request(None), None);
+        assert_eq!(resolve_tray_window_request(Some("   ".into())), None);
+        assert_eq!(
+            resolve_tray_window_request(Some("  GLM Coding Plan（MCP）  ".into())),
+            Some("GLM Coding Plan（MCP）".into())
+        );
+    }
+
+    /// 契约：upsert_provider 整条覆盖时必须沿用已存 tray_window——编辑弹窗或
+    /// 切换模型/启停开关不组装该字段，不能把悬停面板选定的窗口偏好抹掉。
+    #[test]
+    fn upsert_preserves_existing_tray_window() {
+        let stored = ProviderEntry {
+            tray_window: Some("GLM Coding Plan（MCP）".into()),
+            ..entry("p1")
+        };
+        let incoming = entry("p1");
+        assert_eq!(incoming.tray_window, None);
+
+        let merged = preserve_tray_window_on_upsert(incoming, Some(&stored));
+        assert_eq!(
+            merged.tray_window.as_deref(),
+            Some("GLM Coding Plan（MCP）")
+        );
+
+        let fresh = preserve_tray_window_on_upsert(entry("p2"), None);
+        assert_eq!(fresh.tray_window, None);
     }
 
     /// 契约：validate_entry——合法条目通过；未知 native、非法峰谷逐一拦截（双语前缀）。

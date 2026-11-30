@@ -100,7 +100,13 @@ test("prefers-reduced-motion 下抽屉与列表都关闭过渡", () => {
   assert.ok(reduced, "缺少悬停面板的 reduced-motion 兜底");
   assert.match(reduced, /\.qt-hover-drawer,/);
   assert.match(reduced, /\.qt-hover-list/);
+  assert.match(reduced, /\.qt-hover-ring \.qt-hover-ring-value/);
+  assert.match(reduced, /\.qt-hover-target-value/);
+  assert.match(reduced, /\.qt-hover-usage\.is-selectable/);
+  assert.match(reduced, /\.qt-hover-target-pulse/);
+  assert.match(reduced, /\.qt-hover-window-hint/);
   assert.match(reduced, /transition:\s*none;/);
+  assert.match(reduced, /animation:\s*none;/);
 });
 
 test("副标题气泡由外层承载、内层负责截断（截断层会裁掉伪元素）", () => {
@@ -116,4 +122,15 @@ test("组件侧同步维护交互锁定：遮罩在退场期间保留、行移�
   assert.match(panel, /\{drawerVisible && \(/);
   assert.match(panel, /tabIndex=\{drawerVisible \? -1 : undefined\}/);
   assert.match(panel, /drawerRef\.current\.inert = !drawerOpen/);
+});
+
+test("多窗口直接点选态具焦点环、圆环弧长过渡与因果脉冲动画", () => {
+  assert.match(block("button:focus-visible {"), /outline:\s*2px solid var\(--qt-accent\)/);
+  assert.doesNotMatch(css, /\.qt-hover-usage\.is-selectable:focus-visible\s*\{/);
+  assert.match(block(".qt-hover-ring .qt-hover-ring-value {"), /transition:\s*stroke-dasharray/);
+  assert.match(block(".qt-hover-target-value {"), /transition:\s*stroke-dasharray/);
+  assert.match(css, /@keyframes qt-hover-target-pulse\s*\{/);
+  // 气泡脱离滚动裁剪层；文字本身仍由内层截断。
+  assert.match(block(".qt-hover-window-hint {"), /position:\s*fixed/);
+  assert.match(block(".qt-hover-usage-title {"), /overflow:\s*hidden/);
 });

@@ -176,6 +176,12 @@ export const en: Record<TextKey, string> = {
   "hover.back": "Back to list",
   "hover.targetOn": "Tray ring is showing this account",
   "hover.targetOff": "Set as the tray ring target",
+  "hover.windowGroup": "Default tray window",
+  "hover.windowActive": "Tray ring is showing this window",
+  "hover.windowDefault": "Default tray window for this account",
+  "hover.windowSelect": "Set as default tray window",
+  "hover.windowUnavailable": "No displayable usage for this window",
+  "hover.windowUnstable": "Anonymous windows cannot be saved as the default",
   "hover.availableBalance": "Available balance",
   // 摘要位剩余措辞族与 Rust i18n.rs 的 remaining_percent_text/remaining_text
   // 成对用 Left（PR #146 review：全前端统一，不混用 Remaining）

@@ -84,8 +84,28 @@ fn datum_ring_input(d: &UsageData, metric: PrimaryMetric) -> RingInput {
     prefer_metric(metric, percent, balance).unwrap_or(RingInput::Empty)
 }
 
-/// 从多窗口数据取圆环输入：取第一个可用窗口（跳过 is_valid=false 与无值窗口）。
-pub fn data_ring_input(data: &[UsageData], metric: PrimaryMetric) -> RingInput {
+/// 从多窗口数据取圆环输入（支持条目选定 `tray_window`）：
+/// - 先对完整 `data` 按 `quota_core::window_keys` 生成稳定窗口键（保证序数与重名消歧
+///   与历史库一致）；
+/// - 若 `tray_window` 命中可计算圆环的稳定窗口，返回该窗口输入；
+/// - 否则静默回退到第一个可用窗口（跳过 `is_valid=false` 与无值窗口）。
+pub fn data_ring_input_for_window(
+    data: &[UsageData],
+    metric: PrimaryMetric,
+    tray_window: Option<&str>,
+) -> RingInput {
+    if let Some(target) = tray_window.map(str::trim).filter(|s| !s.is_empty()) {
+        let keys = quota_core::window_keys(data);
+        if let Some((window, _)) = data
+            .iter()
+            .zip(keys)
+            .find(|(_, key)| key.as_deref() == Some(target))
+            && let input = datum_ring_input(window, metric)
+            && !matches!(input, RingInput::Empty)
+        {
+            return input;
+        }
+    }
     data.iter()
         .filter(|d| d.is_valid != Some(false))
         .map(|d| datum_ring_input(d, metric))
@@ -93,16 +113,34 @@ pub fn data_ring_input(data: &[UsageData], metric: PrimaryMetric) -> RingInput {
         .unwrap_or(RingInput::Empty)
 }
 
-/// 条目状态 → 圆环输入。展示门控与菜单行/红点共用
+/// 从多窗口数据取圆环输入：取第一个可用窗口（跳过 is_valid=false 与无值窗口）。
+#[cfg(test)]
+pub fn data_ring_input(data: &[UsageData], metric: PrimaryMetric) -> RingInput {
+    data_ring_input_for_window(data, metric, None)
+}
+
+/// 条目状态 → 圆环输入（支持条目选定 `tray_window`）。展示门控与菜单行/红点共用
 /// `tray::state_is_displayable`（确定性失败或超窗瞬时失败不展示旧值）。
-pub fn entry_ring_input(st: &EntryState, now: u64, metric: PrimaryMetric) -> RingInput {
+pub fn entry_ring_input_for_window(
+    st: &EntryState,
+    now: u64,
+    metric: PrimaryMetric,
+    tray_window: Option<&str>,
+) -> RingInput {
     if !crate::tray::state_is_displayable(st, now) {
         return RingInput::Empty;
     }
     st.data
         .as_deref()
-        .map(|data| data_ring_input(data, metric))
+        .map(|data| data_ring_input_for_window(data, metric, tray_window))
         .unwrap_or(RingInput::Empty)
+}
+
+/// 条目状态 → 圆环输入。展示门控与菜单行/红点共用
+/// `tray::state_is_displayable`（确定性失败或超窗瞬时失败不展示旧值）。
+#[cfg(test)]
+pub fn entry_ring_input(st: &EntryState, now: u64, metric: PrimaryMetric) -> RingInput {
+    entry_ring_input_for_window(st, now, metric, None)
 }
 
 /// 余额分层（demo `layerize` 同算法）：返回（底→顶的 fill 数组, 是否溢出）。
@@ -495,8 +533,12 @@ pub fn icon_image(
 ) -> tauri::image::Image<'static> {
     let now = now_ms();
     let input = icon_entry(cfg, settings)
-        .and_then(|e| results.get(&e.id).map(|st| (st, e.primary_metric)))
-        .map(|(st, metric)| entry_ring_input(st, now, metric))
+        .and_then(|e| {
+            results
+                .get(&e.id)
+                .map(|st| (st, e.primary_metric, e.tray_window.as_deref()))
+        })
+        .map(|(st, metric, tray_window)| entry_ring_input_for_window(st, now, metric, tray_window))
         .unwrap_or(RingInput::Empty);
     let spec = ring_spec(input, settings.ring_units_per_circle);
     let rgba = render_rgba(&spec, dark, alert, size);
@@ -699,6 +741,130 @@ mod tests {
         assert_eq!(
             data_ring_input(&[UsageData::default()], auto),
             RingInput::Empty
+        );
+    }
+
+    /// 契约：data_ring_input_for_window 选窗规则——指定窗口命中且可算则返回指定窗口；
+    /// 失效窗口 / 无数据 / 未命中均静默回退首可用窗口；重名窗口按 `#2` 消歧精确命中。
+    #[test]
+    fn ring_input_selects_configured_tray_window_with_fallback() {
+        let win_5h = UsageData {
+            plan_name: Some("GLM Coding Plan（5h）".into()),
+            used: Some(1.0),
+            unit: Some("%".into()),
+            ..Default::default()
+        };
+        let win_mcp = UsageData {
+            plan_name: Some("GLM Coding Plan（MCP）".into()),
+            used: Some(15.0),
+            unit: Some("%".into()),
+            ..Default::default()
+        };
+        let list = [win_5h.clone(), win_mcp.clone()];
+        assert_eq!(
+            data_ring_input_for_window(&list, PrimaryMetric::Auto, Some("GLM Coding Plan（MCP）")),
+            RingInput::Percent {
+                remaining_pct: 85.0
+            }
+        );
+        // 失效键 / 空白键静默回退首可用窗口（5h → 99%）
+        assert_eq!(
+            data_ring_input_for_window(&list, PrimaryMetric::Auto, Some("missing")),
+            RingInput::Percent {
+                remaining_pct: 99.0
+            }
+        );
+        assert_eq!(
+            data_ring_input_for_window(&list, PrimaryMetric::Auto, Some("   ")),
+            RingInput::Percent {
+                remaining_pct: 99.0
+            }
+        );
+
+        // 选定窗口失效或无值时回退首可用窗口
+        let invalid_mcp = UsageData {
+            is_valid: Some(false),
+            ..win_mcp.clone()
+        };
+        assert_eq!(
+            data_ring_input_for_window(
+                &[win_5h.clone(), invalid_mcp],
+                PrimaryMetric::Auto,
+                Some("GLM Coding Plan（MCP）")
+            ),
+            RingInput::Percent {
+                remaining_pct: 99.0
+            }
+        );
+        let empty_mcp = UsageData {
+            plan_name: Some("GLM Coding Plan（MCP）".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            data_ring_input_for_window(
+                &[win_5h, empty_mcp],
+                PrimaryMetric::Auto,
+                Some("GLM Coding Plan（MCP）")
+            ),
+            RingInput::Percent {
+                remaining_pct: 99.0
+            }
+        );
+
+        // 重名窗口精确命中 `#2`
+        let dup1 = UsageData {
+            plan_name: Some("quota".into()),
+            used: Some(10.0),
+            unit: Some("%".into()),
+            ..Default::default()
+        };
+        let dup2 = UsageData {
+            plan_name: Some("quota".into()),
+            used: Some(40.0),
+            unit: Some("%".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            data_ring_input_for_window(&[dup1, dup2], PrimaryMetric::Auto, Some("quota#2")),
+            RingInput::Percent {
+                remaining_pct: 60.0
+            }
+        );
+    }
+
+    #[test]
+    fn ring_input_prefers_stable_tray_window_over_ephemeral_collision() {
+        let window_key = "Antigravity::gemini::week";
+        let data = [
+            UsageData {
+                plan_name: Some(window_key.into()),
+                ephemeral_identity: Some(true),
+                used: Some(75.0),
+                unit: Some("%".into()),
+                ..Default::default()
+            },
+            UsageData {
+                plan_name: Some("Antigravity（新池名 · week）".into()),
+                extra: Some(serde_json::json!({
+                    "window_key_contract": "quota-core/v1",
+                    "window_key": window_key,
+                })),
+                used: Some(20.0),
+                unit: Some("%".into()),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            data_ring_input_for_window(&data, PrimaryMetric::Auto, Some(window_key)),
+            RingInput::Percent {
+                remaining_pct: 80.0
+            }
+        );
+        assert_eq!(
+            data_ring_input_for_window(&data, PrimaryMetric::Auto, None),
+            RingInput::Percent {
+                remaining_pct: 25.0
+            }
         );
     }
 
@@ -1003,6 +1169,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         let cfg = AppConfig {
             custom_models: Default::default(),

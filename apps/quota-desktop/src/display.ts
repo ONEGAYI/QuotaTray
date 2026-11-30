@@ -245,6 +245,47 @@ export function windowShortLabel(
   return localizeWindowToken(raw, lang);
 }
 
+/** Rust `str::trim` 按 Unicode White_Space 裁剪，不是 JS `trim` 的字符集合。 */
+export function trimWindowKey(value: string | null | undefined): string {
+  return value?.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") ?? "";
+}
+
+/** 单窗口键推导（与 core `history::window_key` 严格成对）：
+ *  优先使用声明 quota-core/v1 的稳定键，否则用非空计划名或原始序号。 */
+export function windowKey(data: UsageData, ordinal: number): string {
+  const { extra } = data;
+  if (extra && typeof extra === "object" && !Array.isArray(extra)) {
+    const fields = extra as Record<string, unknown>;
+    if (fields.window_key_contract === "quota-core/v1" && typeof fields.window_key === "string") {
+      const stable = trimWindowKey(fields.window_key);
+      if (stable) return stable;
+    }
+  }
+  const name = trimWindowKey(data.plan_name);
+  return name ? name : `w${ordinal}`;
+}
+
+/** 窗口键批推导（与 core `history::window_keys` 严格成对）：
+ *  - `ordinal` 按完整数组（含失效项）计序；
+ *  - 失效与临时匿名窗口用 null 占位，不参与重名消歧；
+ *  - 重名的持久键按出现顺序追加 `#2`、`#3` 消歧。 */
+export function windowKeys(data: UsageData[]): (string | null)[] {
+  const seen = new Set<string>();
+  return data.map((item, ordinal) => {
+    if (item.is_valid === false || item.ephemeral_identity === true) return null;
+    let key = windowKey(item, ordinal);
+    if (seen.has(key)) {
+      let suffix = 2;
+      while (seen.has(`${key}#${suffix}`)) {
+        suffix += 1;
+      }
+      key = `${key}#${suffix}`;
+    }
+    seen.add(key);
+    return key;
+  });
+}
+
 /** 主度量偏好回退检测（spec #137 T-23，纯函数）：条目偏好与各窗口数据
  *  形态比对，返回需回退的窗口名清单——percent 偏好下无百分比原材料
  *  （remainingPercent 算不出）的窗口回退金额；amount 偏好下无剩余金额

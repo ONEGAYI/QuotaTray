@@ -133,6 +133,7 @@ pub async fn run(
                 console_url: None,
                 // 头像覆盖（None = 跟随平台品牌图）
                 avatar: None,
+                tray_window: None,
             };
             if let Err(err) = e.set_api_key(&vault, api_key.trim()) {
                 eprintln!(

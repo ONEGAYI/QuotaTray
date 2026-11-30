@@ -654,11 +654,14 @@ button:focus-visible {
 }
 .qt-console-text-btn:active { background: var(--qt-surface-soft); }
 
-[data-tooltip]::after {
-  content: attr(data-tooltip); position: absolute; z-index: 80; bottom: calc(100% + 7px); left: 50%;
+.qt-hover-window-hint, [data-tooltip]::after {
+  z-index: 80; pointer-events: none;
   max-width: 360px; padding: 5px 8px; border-radius: var(--qt-radius-xs); background: var(--qt-text); color: var(--qt-surface);
   font-size: 12px;
-  opacity: 0; transform: translate(-50%, 3px); pointer-events: none; white-space: nowrap;
+}
+[data-tooltip]::after {
+  content: attr(data-tooltip); position: absolute; bottom: calc(100% + 7px); left: 50%;
+  opacity: 0; transform: translate(-50%, 3px); white-space: nowrap;
   transition: opacity var(--qt-dur-2) ease, transform var(--qt-dur-2) ease;
 }
 [data-tooltip]:hover::after, [data-tooltip]:focus-visible::after { opacity: 1; transform: translate(-50%, 0); }
@@ -765,7 +768,11 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
 .qt-hover-ring { position: relative; display: grid; width: 58px; height: 58px; flex: none; place-items: center; }
 .qt-hover-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
 .qt-hover-ring circle { fill: none; stroke: color-mix(in srgb, var(--qt-text-faint) 24%, transparent); stroke-width: 6; }
-.qt-hover-ring .qt-hover-ring-value { stroke: var(--qt-accent); stroke-linecap: round; }
+.qt-hover-ring .qt-hover-ring-value {
+  stroke: var(--qt-accent);
+  stroke-linecap: round;
+  transition: stroke-dasharray var(--qt-dur-3) cubic-bezier(.4, 0, .2, 1);
+}
 .qt-hover-ring.is-alert .qt-hover-ring-value { stroke: var(--qt-danger); }
 .qt-hover-ring > span { position: relative; max-width: 37px; overflow: hidden; font-size: 10px; font-weight: 700; text-overflow: clip; white-space: nowrap; }
 .qt-hover-status-row { display: flex; min-height: 37px; align-items: center; justify-content: space-between; gap: 10px; margin: 0 -13px; padding: 8px 13px; border-top: 1px solid var(--qt-border); border-bottom: 1px solid var(--qt-border); background: var(--qt-surface-soft); color: var(--qt-text-faint); font-size: 10px; }
@@ -777,12 +784,69 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
 .qt-hover-status.is-danger { color: var(--qt-danger); }
 .qt-hover-status.is-neutral { color: var(--qt-text-faint); }
 .qt-hover-usage-list { display: grid; gap: 9px; padding: 11px 0 2px; }
+.qt-hover-usage-list.is-selectable { gap: 6px; }
 .qt-hover-usage > div:first-child { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--qt-text-soft); font-size: 11px; }
-.qt-hover-usage > div:first-child span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qt-hover-usage-name { display: inline-flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: 6px; }
+.qt-hover-usage-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qt-hover-usage > div:first-child b { flex: none; color: var(--qt-text); font-weight: 600; }
 .qt-hover-usage-reset { flex: none; color: var(--qt-text-soft); font-size: 10px; font-variant-numeric: tabular-nums; }
 .qt-hover-progress { height: 5px; margin-top: 7px; overflow: hidden; border-radius: 99px; background: color-mix(in srgb, var(--qt-text-faint) 17%, transparent); }
-.qt-hover-progress span { display: block; height: 100%; border-radius: inherit; background: var(--qt-accent); }
+.qt-hover-progress span { display: block; height: 100%; border-radius: inherit; background: var(--qt-accent); transition: width var(--qt-dur-3) ease, opacity var(--qt-dur-2) ease, background-color var(--qt-dur-2) ease; }
+.qt-hover-mini-ring-track { fill: none; stroke: currentColor; stroke-width: 1.8; }
+.qt-hover-mini-ring-core { fill: currentColor; }
+.qt-hover-usage.is-selectable {
+  display: block;
+  width: 100%;
+  border: 1px solid transparent;
+  border-radius: var(--qt-radius-sm);
+  padding: 7px 9px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--qt-dur-2) ease, border-color var(--qt-dur-2) ease;
+}
+.qt-hover-usage.is-selectable[aria-disabled="true"] { cursor: default; }
+.qt-hover-usage-ring {
+  display: inline-grid;
+  width: 12px;
+  height: 12px;
+  flex: none;
+  place-items: center;
+  color: var(--qt-text-soft);
+}
+.qt-hover-usage-ring svg {
+  transition: opacity var(--qt-dur-2) ease, transform var(--qt-dur-2) ease;
+}
+.qt-hover-window-hint {
+  position: fixed;
+  width: max-content;
+  max-width: min(250px, calc(100vw - 16px));
+  animation: qt-hover-window-hint-in var(--qt-dur-2) ease;
+}
+@keyframes qt-hover-window-hint-in { from { opacity: 0; transform: translateY(3px); } }
+.qt-hover-usage.is-selected.is-target-active {
+  border-color: color-mix(in srgb, var(--qt-accent) 26%, transparent);
+  background: color-mix(in srgb, var(--qt-accent) 9%, transparent);
+}
+.qt-hover-usage.is-selected.is-target-active .qt-hover-usage-title { color: var(--qt-text); font-weight: 600; }
+.qt-hover-usage.is-selected.is-target-active .qt-hover-usage-ring { color: var(--qt-accent-strong); }
+.qt-hover-usage.is-selected.is-standby {
+  border-color: var(--qt-border-strong);
+  background: var(--qt-surface-soft);
+}
+.qt-hover-usage.is-selected.is-standby .qt-hover-usage-title { color: var(--qt-text); font-weight: 550; }
+.qt-hover-usage.is-selected.is-standby .qt-hover-usage-ring { color: var(--qt-text-soft); }
+.qt-hover-usage.is-selected.is-standby .qt-hover-progress span {
+  background: color-mix(in srgb, var(--qt-accent) 72%, var(--qt-text-soft));
+}
+.qt-hover-usage.is-dimmed:hover { background: var(--qt-surface-soft); }
+.qt-hover-usage.is-dimmed .qt-hover-usage-ring svg { opacity: 0; transform: scale(.82); }
+.qt-hover-usage.is-dimmed:hover .qt-hover-usage-ring svg,
+.qt-hover-usage.is-dimmed:focus-visible .qt-hover-usage-ring svg { opacity: .55; transform: scale(1); }
+.qt-hover-usage.is-dimmed .qt-hover-progress span { opacity: .38; }
+.qt-hover-usage.is-dimmed:hover .qt-hover-progress span { opacity: .72; }
 .qt-hover-pricing { margin-top: 10px; border-radius: var(--qt-radius-md); padding: 10px 11px 8px; background: var(--qt-surface-soft); }
 .qt-hover-pricing-head { color: var(--qt-text-soft); font-size: 11px; }
 .qt-hover-pricing-head > span { display: inline-flex; align-items: center; gap: 6px; }
@@ -911,7 +975,13 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
   bottom: auto;
 }
 .qt-hover-row-metrics { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
-.qt-hover-metric { display: flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+.qt-hover-metric { display: flex; align-items: center; gap: 5px; white-space: nowrap; }
+.qt-hover-metric-ring { display: inline-grid; width: 8px; height: 8px; flex: none; place-items: center; color: var(--qt-text-faint); }
+.qt-hover-metric.is-selected.is-target-active .qt-hover-metric-ring { color: var(--qt-accent); }
+.qt-hover-metric.is-selected.is-standby .qt-hover-metric-ring { color: var(--qt-text-soft); }
+.qt-hover-metric.is-secondary em { color: var(--qt-text-soft); }
+.qt-hover-metric.is-selected em { color: var(--qt-text); }
+.qt-hover-metric.is-secondary b:not(.is-alert) { color: var(--qt-text-soft); font-weight: 550; }
 .qt-hover-metric em { color: var(--qt-text-faint); font-size: 11px; font-style: normal; }
 .qt-hover-metric b { display: inline-flex; align-items: baseline; gap: 4px; font-size: 13px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .qt-hover-metric b small { color: var(--qt-text-soft); font-size: 10px; font-weight: 550; }
@@ -1023,9 +1093,31 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
 .qt-hover-target-ring > svg { position: absolute; inset: 0; width: 32px; height: 32px; transform: rotate(-90deg); }
 .qt-hover-target-ring > span { font-size: 10px; font-weight: 700; letter-spacing: .02em; }
 .qt-hover-target-track { fill: none; stroke: color-mix(in srgb, var(--qt-text-faint) 22%, transparent); stroke-width: 3; }
-.qt-hover-target-value { fill: none; stroke: color-mix(in srgb, var(--qt-text-faint) 45%, transparent); stroke-width: 3; stroke-linecap: round; }
+.qt-hover-target-value {
+  fill: none;
+  stroke: color-mix(in srgb, var(--qt-text-faint) 45%, transparent);
+  stroke-width: 3;
+  stroke-linecap: round;
+  transition: stroke-dasharray var(--qt-dur-3) cubic-bezier(.4, 0, .2, 1), stroke var(--qt-dur-2) ease;
+}
 .qt-hover-target-ring.is-on { color: var(--qt-accent-strong); }
 .qt-hover-target-ring.is-on .qt-hover-target-value { stroke: var(--qt-accent); }
+.qt-hover-target-pulse {
+  position: absolute;
+  inset: -1px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--qt-text-faint) 40%, transparent);
+  pointer-events: none;
+  opacity: 0;
+  animation: qt-hover-target-pulse var(--qt-dur-4) ease-out forwards;
+}
+.qt-hover-target-ring.is-on .qt-hover-target-pulse {
+  border-color: color-mix(in srgb, var(--qt-accent) 42%, transparent);
+}
+@keyframes qt-hover-target-pulse {
+  0% { transform: scale(.92); opacity: .9; }
+  100% { transform: scale(1.28); opacity: 0; }
+}
 .qt-hover-model-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
 .qt-hover-model-row > span { color: var(--qt-text-soft); font-size: 11px; }
 .qt-hover-model-select {
@@ -1046,7 +1138,14 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
 @media (prefers-reduced-motion: reduce) {
   .qt-hover-drawer,
   .qt-hover-drawer.is-open,
-  .qt-hover-list { transition: none; }
+  .qt-hover-list,
+  .qt-hover-ring .qt-hover-ring-value,
+  .qt-hover-target-value,
+  .qt-hover-usage.is-selectable,
+  .qt-hover-usage-ring svg,
+  .qt-hover-progress span { transition: none; }
+  .qt-hover-target-pulse,
+  .qt-hover-window-hint { animation: none; }
 }
 .qt-settings-layout { display: grid; grid-template-columns: 142px minmax(0, 1fr); min-height: 350px; margin: -18px; }
 .qt-settings-nav { display: flex; flex-direction: column; gap: 4px; padding: 12px; border-right: 1px solid var(--qt-border); background: var(--qt-surface-soft); }

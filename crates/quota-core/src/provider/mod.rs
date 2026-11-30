@@ -691,6 +691,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         }
     }
 
@@ -716,6 +717,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         }
     }
 
@@ -797,6 +799,7 @@ mod tests {
             console_url: None,
             // 头像覆盖（None = 跟随平台品牌图）
             avatar: None,
+            tray_window: None,
         };
         assert_eq!(resolve_console_url(&script), None);
         script.console_url = Some("https://script.example.com/".into());

@@ -510,6 +510,7 @@ mod tests {
             use_proxy: false,
             console_url: None,
             avatar: None,
+            tray_window: None,
         }
     }
 

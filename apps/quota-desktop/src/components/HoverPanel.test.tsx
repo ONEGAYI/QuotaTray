@@ -37,6 +37,7 @@ vi.mock("../api", () => ({
     queryProvider: vi.fn(),
     patchSettings: vi.fn(),
     upsertProvider: vi.fn(),
+    setProviderTrayWindow: vi.fn(),
   },
 }));
 vi.mock("../queries", () => ({
@@ -202,6 +203,43 @@ describe("多条目列表（spec #151 / T-29）", () => {
     const html = renderToStaticMarkup(<HoverPanel />);
     expect(html).not.toContain("qt-hover-selectors");
   });
+
+  it("多窗口条目按 tray_window 在列表挂载同源迷你圆环，单窗口不渲染窗口锚点", () => {
+    ctx.providers = [
+      provider("p1", "账户甲"),
+      { ...provider("p2", "账户乙"), tray_window: "GLM Coding Plan（MCP）" },
+    ];
+    const html = renderToStaticMarkup(<HoverPanel />);
+    // p2 有 2 个窗口 → 仅选中的 MCP 指标行带 1 个迷你圆环（is-target-active）
+    expect((html.match(/qt-hover-metric-ring/g) ?? []).length).toBe(1);
+    expect(html).toContain("qt-hover-metric is-selected is-target-active");
+    expect(html).toContain("qt-hover-metric is-secondary");
+  });
+});
+
+describe("默认托盘窗口呈现与单选门控", () => {
+  it("单窗口不渲染窗口单选组与迷你圆环，多窗口渲染 radiogroup", () => {
+    const singleHtml = renderPanel([{ used: 42, unit: "%" }]);
+    expect(singleHtml).not.toContain('role="radiogroup"');
+    expect(singleHtml).not.toContain("qt-hover-usage-ring");
+
+    const multiHtml = renderPanel([
+      { used: 1, unit: "%", plan_name: "GLM Coding Plan（5h）" },
+      { used: 2, unit: "%", plan_name: "GLM Coding Plan（MCP）" },
+    ]);
+    expect(multiHtml).toContain('role="radiogroup"');
+    expect((multiHtml.match(/role="radio"/g) ?? []).length).toBe(2);
+  });
+
+  it("单账户模式响应 tray_window，hero 与大圆环同步切到指定窗口", () => {
+    ctx.providers = [{ ...provider("p1", "账户"), tray_window: "GLM Coding Plan（MCP）" }];
+    const html = renderPanel([
+      { used: 1, unit: "%", plan_name: "GLM Coding Plan（5h）" },
+      { used: 2, unit: "%", plan_name: "GLM Coding Plan（MCP）" },
+    ]);
+    expect(html).toContain("剩余 MCP");
+    expect(html).toContain("98%");
+  });
 });
 
 describe("单账户回退模式（spec #151 / T-31）", () => {
@@ -233,7 +271,7 @@ describe("单账户回退模式（spec #151 / T-31）", () => {
       { used: 30, unit: "%", plan_name: "Antigravity（Claude / GPT · 5h）" },
       { used: 90, unit: "%", plan_name: "Antigravity（Gemini (Argon) · week）" },
     ]);
-    expect((html.match(/class="qt-hover-usage"/g) ?? []).length).toBe(4);
+    expect((html.match(/role="radio"/g) ?? []).length).toBe(4);
     expect(html).toContain("Antigravity（Gemini · 5h）");
     expect(html).toContain("Antigravity（Gemini · week）");
     expect(html).toContain("Antigravity（Claude / GPT · 5h）");

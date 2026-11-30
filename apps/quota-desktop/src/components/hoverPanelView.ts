@@ -1,11 +1,12 @@
-import { preferMetric, remainingPercent, resetCountdown, windowShortLabel } from "../display";
-import type {
-  PrimaryMetric,
-  ProviderEntry,
-  QueryOutcome,
-  Settings,
-  SnapshotEntry,
-  UsageData,
+import { preferMetric, remainingPercent, resetCountdown, trimWindowKey, windowKeys, windowShortLabel } from "../display";
+import {
+  KEEP_LAST_GOOD_MS,
+  type PrimaryMetric,
+  type ProviderEntry,
+  type QueryOutcome,
+  type Settings,
+  type SnapshotEntry,
+  type UsageData,
 } from "../types";
 import { deriveProviderCardState, primaryValue, type ProviderCardKind } from "./providerCardView";
 
@@ -16,7 +17,7 @@ export interface HoverRingView {
 
 /** 压缩布局阈值：窗口逻辑高度低于此值视为压缩视口——后端在垂直空间
  * 不足时把窗口缩到压缩高度（hover_panel.rs 的 PANEL_HEIGHT_COMPACT），
- * 前端据此裁掉峰谷/用量列表/页脚，只留头部+选择器+余额圆环。 */
+ * 前端据此裁掉峰谷/单窗口用量/页脚，多窗口选单仍可滚动到达。 */
 export const COMPACT_VIEWPORT_THRESHOLD = 400;
 
 export function isCompactViewport(innerHeight: number): boolean {
@@ -92,6 +93,71 @@ export function hoverPanelMode(mode: string | null | undefined): HoverPanelMode 
   return mode === "single" ? "single" : "multi";
 }
 
+/** 有效窗口项：在完整响应数组里先按 core `windowKeys` 计算稳定键与原始序数，
+ *  再过滤掉 `is_valid === false` 项，确保失效窗口靠前时不改变后续无名窗口的 `wN` 键。 */
+export interface ValidWindowItem {
+  item: UsageData;
+  index: number;
+  name: string;
+  windowKey: string | null;
+  renderKey: string;
+}
+
+/** 保留主窗口卡片的状态与错误口径，但托盘按单窗口有效性展示。
+ *  保留原数组和失效项序号；旧值只在托盘的保鲜窗口内参与显示。 */
+export function deriveHoverCardState(
+  input: Parameters<typeof deriveProviderCardState>[0],
+): ReturnType<typeof deriveProviderCardState> {
+  const view = deriveProviderCardState(input);
+  if (view.kind !== "invalid") return view;
+
+  const { outcome, snapshot, nowMs = Date.now() } = input;
+  if (!outcome && snapshot) return { ...view, data: snapshot.data, source: "snapshot" };
+  if (outcome?.data && (outcome.ok || (
+    outcome.error?.kind === "transient"
+    && outcome.at != null && nowMs - outcome.at <= KEEP_LAST_GOOD_MS
+  ))) {
+    return { ...view, data: outcome.data, source: "live" };
+  }
+  return view;
+}
+
+export function resolveValidWindows(raw: UsageData[]): ValidWindowItem[] {
+  const keys = windowKeys(raw);
+  const out: ValidWindowItem[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const item = raw[index];
+    if (item.is_valid === false) continue;
+    const windowKey = keys[index];
+    out.push({
+      item, index, name: trimWindowKey(item.plan_name), windowKey,
+      renderKey: windowKey == null ? `anonymous:${index}` : `stable:${windowKey}`,
+    });
+  }
+  return out;
+}
+
+/** 从有效窗口集合中选择托盘圆环 / Hero 展示的窗口：
+ *  1. 若 `trayWindow` 命中可计算圆环的稳定窗口，返回该窗口；
+ *  2. 否则回退到首个能算出圆环的窗口（与 Rust `ring::data_ring_input_for_window` 同源）；
+ *  3. 全都算不出圆环时没有选中项，Hero 显示空值。 */
+export function resolveTrayWindow(
+  windows: ValidWindowItem[],
+  trayWindow: string | null | undefined,
+  unitsPerCircle: number,
+  metric: PrimaryMetric = "auto",
+): ValidWindowItem | null {
+  if (windows.length === 0) return null;
+  const target = trimWindowKey(trayWindow);
+  if (target) {
+    const hit = windows.find((w) => w.windowKey === target);
+    if (hit && hoverRingView(hit.item, unitsPerCircle, metric) != null) {
+      return hit;
+    }
+  }
+  return windows.find((w) => hoverRingView(w.item, unitsPerCircle, metric) != null) ?? null;
+}
+
 /** 列表行的单个额度窗口指标（label 已含「剩余」族措辞）。 */
 export interface HoverRowMetric {
   key: string;
@@ -101,6 +167,8 @@ export interface HoverRowMetric {
   reset: string | null;
   /** 剩余百分比 ≤ 低余额阈值时为真（警示色）。 */
   alert: boolean;
+  /** 该窗口是否为本条目当前用于托盘圆环 / Hero 的默认显示窗口。 */
+  isTrayWindow: boolean;
 }
 
 /** 多条目列表的一行：账户身份 + 全部窗口指标 + 显示目标标记。 */
@@ -108,7 +176,8 @@ export interface HoverRow {
   id: string;
   entry: ProviderEntry;
   kind: ProviderCardKind;
-  data: UsageData[];
+  windows: ValidWindowItem[];
+  selectedWindow: ValidWindowItem | null;
   at: number | null;
   errorMessage: string | null;
   metrics: HoverRowMetric[];
@@ -146,43 +215,46 @@ export function hoverRows({
   return providers
     .filter((provider) => provider.enabled)
     .map((entry) => {
-      const view = deriveProviderCardState({
+      const view = deriveHoverCardState({
         enabled: true,
         outcome: states?.[entry.id],
         snapshot: snapshots?.[entry.id],
         nowMs,
       });
-      const data = view.data.filter((item) => item.is_valid !== false);
-      const metrics: HoverRowMetric[] = data.map((item, index) => {
+      const validWindows = resolveValidWindows(view.data);
+      const selectedWindow = resolveTrayWindow(
+        validWindows,
+        entry.tray_window,
+        unitsPerCircle,
+        entry.primary_metric,
+      );
+      const ring = selectedWindow
+        ? hoverRingView(selectedWindow.item, unitsPerCircle, entry.primary_metric)
+        : null;
+      const ringFill = ring?.fillPercent ?? null;
+      const metrics: HoverRowMetric[] = validWindows.map((w) => {
         const windowLabel =
-          data.length > 1 ? windowShortLabel(item.plan_name, index, lang) : undefined;
-        const value = primaryValue(item, lang, windowLabel, entry.primary_metric);
-        const percent = remainingPercent(item);
+          validWindows.length > 1
+            ? windowShortLabel(w.name, w.index, lang)
+            : undefined;
+        const value = primaryValue(w.item, lang, windowLabel, entry.primary_metric);
+        const percent = remainingPercent(w.item);
         return {
-          // windowsFrom 模板会让同一行多个窗口复用 plan_name，索引必须入 key
-          key: `${entry.id}:${index}:${item.plan_name ?? ""}`,
+          key: w.renderKey,
           label: value.label,
           value: value.value,
           unit: value.unit,
-          reset: resetCountdown(item.reset_at, nowMs),
+          reset: resetCountdown(w.item.reset_at, nowMs),
           alert: (percent ?? Number.POSITIVE_INFINITY) <= threshold,
+          isTrayWindow: selectedWindow === w,
         };
       });
-      // 与托盘 ring.rs 的 data_ring_input 同规则：跳过算不出弧长的窗口，
-      // 取首个可用窗口（只看 data[0] 会在首窗口缺字段时误报无环）。
-      let ringFill: number | null = null;
-      for (const item of data) {
-        const ring = hoverRingView(item, unitsPerCircle, entry.primary_metric);
-        if (ring) {
-          ringFill = ring.fillPercent;
-          break;
-        }
-      }
       return {
         id: entry.id,
         entry,
         kind: view.kind,
-        data,
+        windows: validWindows,
+        selectedWindow,
         at: view.at,
         errorMessage: view.errorMessage,
         metrics,
@@ -195,6 +267,15 @@ export function hoverRows({
 /** on/off 环的悬停提示文案键（按目标状态区分）。 */
 export function hoverTargetHintKey(isTarget: boolean): "hover.targetOn" | "hover.targetOff" {
   return isTarget ? "hover.targetOn" : "hover.targetOff";
+}
+
+/** 窗口选择器迷你圆环的悬停提示文案键（区分当前激活 / 账户预设 / 未选中）。 */
+export function hoverWindowHintKey(
+  selected: boolean,
+  isTarget: boolean,
+): "hover.windowActive" | "hover.windowDefault" | "hover.windowSelect" {
+  if (!selected) return "hover.windowSelect";
+  return isTarget ? "hover.windowActive" : "hover.windowDefault";
 }
 
 /** 全量刷新失败汇总。
