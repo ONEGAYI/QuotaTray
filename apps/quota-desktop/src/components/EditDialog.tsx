@@ -432,6 +432,22 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       )}
     </label>
   );
+  const antigravitySourceField = isAntigravity && !mobile && (
+    <label className="qt-field">
+      <span>{t("edit.antigravityQuotaSource")}</span>
+      <select
+        value={preferAntigravityCli ? "cli" : "desktop"}
+        onChange={(event) => setPreferAntigravityCli(event.target.value === "cli")}
+        className={`${inputCls} qt-select`}
+      >
+        <option value="desktop">{t("edit.antigravitySourceDesktop")}</option>
+        <option value="cli">{t("edit.antigravitySourceCli")}</option>
+      </select>
+      {preferAntigravityCli && (
+        <small className="qt-field-hint">{t("edit.antigravitySourceCliHint")}</small>
+      )}
+    </label>
+  );
   const pricingSection = (
     <>
       {catalogUpdatedMidEdit && (
@@ -657,22 +673,9 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
               {desktopNativeCred || mobileNativePolicyPending
                 ? cliCredentialField
                 : credentialField}
-              {isAntigravity && !mobile && (
-                <label className="qt-field">
-                  <span>{t("edit.antigravityQuotaSource")}</span>
-                  <select
-                    value={preferAntigravityCli ? "cli" : "desktop"}
-                    onChange={(event) => setPreferAntigravityCli(event.target.value === "cli")}
-                    className={`${inputCls} qt-select`}
-                  >
-                    <option value="desktop">{t("edit.antigravitySourceDesktop")}</option>
-                    <option value="cli">{t("edit.antigravitySourceCli")}</option>
-                  </select>
-                  {preferAntigravityCli && <small>{t("edit.antigravitySourceCliHint")}</small>}
-                </label>
-              )}
               {nativeKey2Required && credential2Field}
             </div>
+            {antigravitySourceField}
             {consoleUrlField}
             {primaryMetricField}
             {pricingSection}
