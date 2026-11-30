@@ -179,8 +179,7 @@ export interface ProviderEntry {
   /** 条目头像覆盖：`brand:<slug>` 选内置品牌图，或 `data:image/...` 上传图；
    *  缺省 = 跟随平台品牌图。取值契约见 core `avatar` 模块与 CONTEXT.md 词条。 */
   avatar?: string;
-  /** 托盘默认显示窗口键（多窗口条目时指定托盘圆环/悬停面板默认展示哪个窗口；
-   *  缺省 = 回退首个可用窗口；格式与 core `window_keys` 一致）。 */
+  /** 托盘圆环与悬停面板选中的窗口 ID；未设置为自动，已选 ID 未命中则留空。 */
   tray_window?: string;
 }
 
@@ -410,6 +409,8 @@ export interface QueryOutcome {
   data: UsageData[] | null;
   error: ErrorInfo | null;
   at: number | null;
+  /** 由后端分配，与 data 同序；keep-last-good 保留原 ID，试查不分配。 */
+  tray_window_ids?: string[];
 }
 
 export interface NativeMeta {
@@ -441,6 +442,7 @@ export interface TemplateErrorDto {
 export interface SnapshotEntry {
   data: UsageData[];
   at: number;
+  tray_window_ids?: string[];
 }
 
 /** keep-last-good 展示窗口：瞬时失败后保留旧值的时限（GUI-spec §3）。

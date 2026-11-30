@@ -3604,6 +3604,7 @@ dependencies = [
  "tokio",
  "ttf-parser",
  "url",
+ "uuid",
  "windows-sys 0.61.2",
  "winreg 0.55.0",
 ]

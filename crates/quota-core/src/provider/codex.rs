@@ -178,10 +178,12 @@ fn parse_usage(body: &Value) -> Result<Vec<UsageData>, QueryError> {
             reset_at,
             // plan_type（plus/prolite/pro）透传 extra 供排查；
             // additional_rate_limits（按模型的额外限流）首版不解析
-            extra: body
-                .get("plan_type")
-                .filter(|v| !v.is_null())
-                .map(|p| serde_json::json!({ "plan_type": p })),
+            extra: Some(super::tray_window_extra(
+                format!("codex:{key}:{seconds}"),
+                body.get("plan_type")
+                    .filter(|v| !v.is_null())
+                    .map(|p| serde_json::json!({ "plan_type": p })),
+            )),
             ..Default::default()
         });
     }
@@ -214,12 +216,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(data.len(), 2);
-        assert!(data[0].extra.is_none(), "无 plan_type 的响应不伪造 extra");
+        assert!(data[0].extra.as_ref().unwrap().get("plan_type").is_none());
         assert_eq!(data[0].plan_name.as_deref(), Some("Codex（5h）"));
         assert_eq!(data[0].used, Some(42.0));
         assert_eq!(data[0].remaining, Some(58.0));
         assert_eq!(data[0].reset_at, Some(1787659200000));
         assert_eq!(data[1].plan_name.as_deref(), Some("Codex（week）"));
+    }
+
+    #[test]
+    fn same_duration_windows_keep_distinct_tray_ids_even_if_primary_disappears() {
+        let primary = serde_json::json!({ "used_percent": 20, "limit_window_seconds": 18000 });
+        let secondary = serde_json::json!({ "used_percent": 70, "limit_window_seconds": 18000 });
+        let before = parse_usage(&serde_json::json!({"rate_limit": {
+            "primary_window": primary, "secondary_window": secondary.clone(),
+        }}))
+        .unwrap();
+        let after = parse_usage(&serde_json::json!({"rate_limit": {
+            "secondary_window": secondary,
+        }}))
+        .unwrap();
+        assert_eq!(before[0].plan_name, before[1].plan_name);
+        assert_eq!(
+            before[0]
+                .extra
+                .as_ref()
+                .and_then(|v| v["tray_window_id"].as_str()),
+            Some("codex:primary_window:18000")
+        );
+        assert_eq!(
+            before[1]
+                .extra
+                .as_ref()
+                .and_then(|v| v["tray_window_id"].as_str()),
+            Some("codex:secondary_window:18000")
+        );
+        assert_eq!(
+            after[0]
+                .extra
+                .as_ref()
+                .and_then(|v| v["tray_window_id"].as_str()),
+            Some("codex:secondary_window:18000")
+        );
     }
 
     /// used_percent 越界钳制（>100 不产负 remaining）。

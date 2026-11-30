@@ -916,7 +916,8 @@ fn preserve_avatar_on_upsert(
     incoming
 }
 
-/// 设置条目托盘默认显示窗口（`window_key = None` 或空白串 = 清空偏好、回退首可用窗口）。
+/// 设置条目托盘默认显示窗口 ID（沿用 IPC 参数名 windowKey）。
+/// None 或空白串是显式清空偏好、恢复自动。刷新不改写偏好。
 ///
 /// 独立命令而非走 `upsert_provider`：悬停面板点选窗口是高频轻量元数据切换，
 /// 不应触发整条 upsert、不清空既有查询结果、也不触发平台网络重查。
@@ -955,7 +956,7 @@ pub fn set_provider_tray_window(
     Ok(())
 }
 
-/// 规整 IPC 传入的托盘窗口键（纯函数）：trim 首尾空白，空串/None 折为 `None`。
+/// 规整 IPC 传入的托盘窗口 ID：trim 首尾空白，空串/None 折为 `None`。
 fn resolve_tray_window_request(window_key: Option<String>) -> Option<String> {
     window_key
         .map(|s| s.trim().to_string())
@@ -1426,6 +1427,7 @@ pub async fn test_template(
                     detail: None,
                 }),
                 at: None,
+                ..Default::default()
             });
         }
         None => "-".into(),
@@ -1444,6 +1446,7 @@ pub async fn test_template(
                     detail: None,
                 }),
                 at: None,
+                ..Default::default()
             });
         }
         None => None,
@@ -1485,12 +1488,14 @@ pub async fn test_template(
             data: Some(data),
             error: None,
             at: Some(now_ms()),
+            ..Default::default()
         },
         Err(e) => QueryOutcome {
             ok: false,
             data: None,
             error: Some(ErrorInfo::from_query_error(&e)),
             at: None,
+            ..Default::default()
         },
     };
     Ok(outcome)
@@ -1538,6 +1543,7 @@ pub async fn test_script(
                     detail: None,
                 }),
                 at: None,
+                ..Default::default()
             });
         }
         None => "-".into(),
@@ -1554,6 +1560,7 @@ pub async fn test_script(
                     detail: None,
                 }),
                 at: None,
+                ..Default::default()
             });
         }
         None => None,
@@ -1595,12 +1602,14 @@ pub async fn test_script(
             data: Some(data),
             error: None,
             at: Some(now_ms()),
+            ..Default::default()
         },
         Err(e) => QueryOutcome {
             ok: false,
             data: None,
             error: Some(ErrorInfo::from_query_error(&e)),
             at: None,
+            ..Default::default()
         },
     };
     Ok(outcome)
@@ -2380,38 +2389,15 @@ where
         let prev_data = results.get(id).and_then(|st| st.data.clone());
         match result {
             Ok(data) => {
-                let at = now_ms();
-                results.insert(
-                    id.to_string(),
-                    EntryState {
-                        data: Some(data.clone()),
-                        at: Some(at),
-                        error: None,
-                    },
-                );
-                (
-                    QueryOutcome {
-                        ok: true,
-                        data: Some(data),
-                        error: None,
-                        at: Some(at),
-                    },
-                    prev_data,
-                )
+                let sample = EntryState::from_sample(data, now_ms(), Some(&entry.kind));
+                let outcome = sample.outcome();
+                results.insert(id.to_string(), sample);
+                (outcome, prev_data)
             }
             Err(e) => {
-                let info = ErrorInfo::from_query_error(&e);
                 let st = results.entry(id.to_string()).or_default();
-                st.error = Some(info.clone());
-                (
-                    QueryOutcome {
-                        ok: false,
-                        data: st.data.clone(),
-                        error: Some(info),
-                        at: st.at,
-                    },
-                    prev_data,
-                )
+                st.error = Some(ErrorInfo::from_query_error(&e));
+                (st.outcome(), prev_data)
             }
         }
     };
@@ -2499,13 +2485,8 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
             }
             let mut results = state.results.write().unwrap();
             let stored = results.entry(id.clone()).or_default();
-            stored.error = Some(info.clone());
-            QueryOutcome {
-                ok: false,
-                data: stored.data.clone(),
-                error: Some(info),
-                at: stored.at,
-            }
+            stored.error = Some(info);
+            stored.outcome()
         };
         after_state_change(app, &state);
         let _ = app.emit("provider-state-changed", &id);
@@ -2561,17 +2542,7 @@ fn states_from_results(
 ) -> std::collections::HashMap<String, QueryOutcome> {
     results
         .iter()
-        .map(|(id, entry)| {
-            (
-                id.clone(),
-                QueryOutcome {
-                    ok: entry.error.is_none(),
-                    data: entry.data.clone(),
-                    error: entry.error.clone(),
-                    at: entry.at,
-                },
-            )
-        })
+        .map(|(id, entry)| (id.clone(), entry.outcome()))
         .collect()
 }
 
@@ -2581,17 +2552,10 @@ fn states_from_results(
 pub fn get_provider_state(state: State<'_, AppState>, id: String) -> QueryOutcome {
     let results = state.results.read().unwrap();
     match results.get(&id) {
-        Some(entry) => QueryOutcome {
-            ok: entry.error.is_none(),
-            data: entry.data.clone(),
-            error: entry.error.clone(),
-            at: entry.at,
-        },
+        Some(entry) => entry.outcome(),
         None => QueryOutcome {
             ok: true,
-            data: None,
-            error: None,
-            at: None,
+            ..Default::default()
         },
     }
 }
@@ -2907,12 +2871,31 @@ fn apply_autostart(app: &AppHandle, enable: bool, lang: Lang) -> Result<(), Stri
     }
 }
 
-/// 启动渲染用快照（与 cache.json 同形状）。
+/// 启动渲染用快照：选窗 ID 与内存结果表共用，cache.json 保持原有形状。
+#[derive(Serialize)]
+pub struct SnapshotView {
+    #[serde(flatten)]
+    snapshot: SnapshotEntry,
+    tray_window_ids: Vec<String>,
+}
+
 #[tauri::command]
-pub fn get_snapshots(
-    state: State<'_, AppState>,
-) -> Result<BTreeMap<String, SnapshotEntry>, String> {
-    Ok(snapshots_from_results(&state.results.read().unwrap()).entries)
+pub fn get_snapshots(state: State<'_, AppState>) -> Result<BTreeMap<String, SnapshotView>, String> {
+    let results = state.results.read().unwrap();
+    Ok(snapshots_from_results(&results)
+        .entries
+        .into_iter()
+        .map(|(id, snapshot)| {
+            let tray_window_ids = results[&id].tray_window_ids.clone();
+            (
+                id,
+                SnapshotView {
+                    snapshot,
+                    tray_window_ids,
+                },
+            )
+        })
+        .collect())
 }
 
 // ---- 便携启动门控（BootGate） ----------------------------------------------
@@ -5750,11 +5733,7 @@ mod tests {
         let mut results = std::collections::HashMap::new();
         results.insert(
             "ok".to_string(),
-            EntryState {
-                data: Some(vec![UsageData::default()]),
-                at: Some(7),
-                error: None,
-            },
+            EntryState::from_sample(vec![UsageData::default()], 7, None),
         );
         results.insert(
             "failed".to_string(),
@@ -5773,9 +5752,12 @@ mod tests {
         assert_eq!(states.len(), 2);
         assert!(states["ok"].ok);
         assert_eq!(states["ok"].at, Some(7));
+        assert_eq!(states["ok"].tray_window_ids.len(), 1);
+        assert_eq!(states["ok"].tray_window_ids, results["ok"].tray_window_ids);
         assert!(!states["failed"].ok);
         assert_eq!(states["failed"].at, None);
         assert!(states["failed"].error.is_some());
+        assert!(states["failed"].tray_window_ids.is_empty());
 
         // 空结果表 → 空映射（前端据此整体回退启动快照）
         assert!(states_from_results(&std::collections::HashMap::new()).is_empty());
@@ -5804,7 +5786,7 @@ mod tests {
                     ..Default::default()
                 }]),
                 at: Some(42),
-                error: None,
+                ..Default::default()
             },
         );
         results.insert(
@@ -5817,6 +5799,7 @@ mod tests {
                     message: "x".into(),
                     detail: None,
                 }),
+                ..Default::default()
             },
         );
         results.insert(
@@ -6773,7 +6756,7 @@ mod tests {
                             ..Default::default()
                         }]),
                         at: Some(1_000),
-                        error: None,
+                        ..Default::default()
                     },
                 );
                 res.insert(
@@ -6785,7 +6768,7 @@ mod tests {
                             ..Default::default()
                         }]),
                         at: Some(1_000),
-                        error: None,
+                        ..Default::default()
                     },
                 );
             }
@@ -6803,7 +6786,7 @@ mod tests {
                             ..Default::default()
                         }]),
                         at: Some(2_000),
-                        error: None,
+                        ..Default::default()
                     },
                 );
                 drop(snap_hold);

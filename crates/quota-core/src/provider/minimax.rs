@@ -50,6 +50,7 @@ fn window_row(
     percent_field: &str,
     label: &str,
     reset_field: &str,
+    stable: bool,
 ) -> Option<UsageData> {
     let remain = parse_num(item.get(percent_field))?;
     Some(UsageData {
@@ -61,19 +62,20 @@ fn window_row(
         reset_at: item.get(reset_field).and_then(parse_int),
         is_valid: None,
         invalid_message: None,
-        extra: None,
+        extra: stable.then(|| super::tray_window_extra(format!("minimax:{percent_field}"), None)),
         ..Default::default()
     })
 }
 
 /// general 条目 → 5h / 周 两行（顺序固定）；剩余百分比缺失的窗口跳过，
 /// 两窗口全无由调用方按结构异常报错。
-fn parse_rows(general: &Value) -> Vec<UsageData> {
+fn parse_rows(general: &Value, stable: bool) -> Vec<UsageData> {
     let five_hour = window_row(
         general,
         "current_interval_remaining_percent",
         "5h",
         "end_time",
+        stable,
     );
     // ==1 才是有周限额的套餐；==3（无周限，剩余恒 100）等一律不展示
     let weekly_active = general.get("current_weekly_status").and_then(Value::as_i64) == Some(1);
@@ -84,6 +86,7 @@ fn parse_rows(general: &Value) -> Vec<UsageData> {
                 "current_weekly_remaining_percent",
                 "week",
                 "weekly_end_time",
+                stable,
             )
         })
         .flatten();
@@ -134,16 +137,17 @@ impl NativeProvider for MiniMax {
             ));
         }
 
-        // general 条目位置无关；缺失即结构异常（video 等其他模型条目丢弃）
-        let general = body
+        // 仍展示首个 general；多条时不把数组位置当作稳定身份。
+        let mut general = body
             .get("model_remains")
             .and_then(Value::as_array)
-            .and_then(|items| {
-                items
-                    .iter()
-                    .find(|item| item.get("model_name").and_then(Value::as_str) == Some("general"))
-            });
-        let rows = general.map(parse_rows).unwrap_or_default();
+            .into_iter()
+            .flatten()
+            .filter(|item| item.get("model_name").and_then(Value::as_str) == Some("general"));
+        let rows = general
+            .next()
+            .map(|item| parse_rows(item, general.next().is_none()))
+            .unwrap_or_default();
         if rows.is_empty() {
             return Err(parse_error(
                 self.name,
@@ -165,6 +169,17 @@ mod tests {
 
     async fn query_cn(mock: MockHttp) -> Result<Vec<UsageData>, QueryError> {
         MINIMAX_CN.query(&creds(), &mock, PlanVariant::Auto).await
+    }
+
+    #[tokio::test]
+    async fn duplicate_general_candidates_do_not_claim_a_stable_tray_id() {
+        let body = r#"{"model_remains":[
+            {"model_name":"general","current_interval_remaining_percent":30},
+            {"model_name":"general","current_interval_remaining_percent":55}
+        ]}"#;
+        let rows = query_cn(MockHttp::ok(body)).await.unwrap();
+        assert_eq!(rows[0].remaining, Some(30.0));
+        assert!(rows[0].extra.is_none());
     }
 
     /// 主路径（cc-switch 单测真实样例）：general 5h 剩 98% / 周剩 95%，

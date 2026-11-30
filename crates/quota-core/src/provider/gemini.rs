@@ -280,6 +280,10 @@ fn parse_buckets(quota: &Value) -> Result<Vec<UsageData>, QueryError> {
                 remaining: Some(g.min_remaining * 100.0),
                 unit: Some("%".into()),
                 reset_at: g.reset_at,
+                extra: Some(super::tray_window_extra(
+                    format!("gemini:{}:quota", g.label),
+                    None,
+                )),
                 ..Default::default()
             }
         })

@@ -100,32 +100,42 @@ fn parse_windows(data: &Value, variant: PlanVariant) -> Vec<UsageData> {
     let mut weekly: Option<(f64, &Value)> = None;
     let mut mcp: Option<(f64, &Value)> = None;
     let mut unclassified: Vec<(f64, Option<i64>, &Value)> = Vec::new();
+    let mut declared_counts = [0; 3];
 
     if let Some(limits) = data.get("limits").and_then(Value::as_array) {
         for item in limits {
             let limit_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let declared = if limit_type.eq_ignore_ascii_case("TIME_LIMIT") {
+                Some(ZhipuWindow::Mcp)
+            } else if limit_type.eq_ignore_ascii_case("TOKENS_LIMIT") {
+                classify_window(item)
+            } else {
+                continue;
+            };
+            // 无额度的行也占用其声明的槽，不能把它的 ID 交给同类的另一行。
+            if let Some(window) = declared {
+                declared_counts[window as usize] += 1;
+            }
             // 大小写不敏感：上游若改变大小写仍能识别
             let Some(raw) = parse_num(item.get("percentage")) else {
                 continue;
             };
             let used = raw.clamp(0.0, 100.0);
-            if limit_type.eq_ignore_ascii_case("TIME_LIMIT") {
-                // MCP 工具限额：独立行，多条时取第一条
-                if mcp.is_none() {
-                    mcp = Some((used, item));
+            match declared {
+                Some(ZhipuWindow::Mcp) => {
+                    // MCP 工具限额：独立行，多条时仍展示第一条。
+                    if mcp.is_none() {
+                        mcp = Some((used, item));
+                    }
                 }
-                continue;
-            }
-            if !limit_type.eq_ignore_ascii_case("TOKENS_LIMIT") {
-                continue;
-            }
-            let reset = item.get("nextResetTime").and_then(Value::as_i64);
-            match classify_window(item) {
                 Some(ZhipuWindow::FiveHour) if five_hour.is_none() => {
                     five_hour = Some((used, item))
                 }
                 Some(ZhipuWindow::Weekly) if weekly.is_none() => weekly = Some((used, item)),
-                _ => unclassified.push((used, reset, item)),
+                _ => {
+                    let reset = item.get("nextResetTime").and_then(Value::as_i64);
+                    unclassified.push((used, reset, item));
+                }
             }
         }
     }
@@ -157,9 +167,16 @@ fn parse_windows(data: &Value, variant: PlanVariant) -> Vec<UsageData> {
         let mut extra = item.clone();
         if let Some(obj) = extra.as_object_mut() {
             obj.remove("window_key_contract");
+            obj.remove("tray_window_id");
+        }
+        // 展示分槽沿用原规则，但猜测补位或存在同槽候选都不能续用稳定 ID。
+        let identified = window == ZhipuWindow::Mcp || classify_window(item) == Some(window);
+        let label = window_label(window);
+        if identified && declared_counts[window as usize] == 1 {
+            extra = super::tray_window_extra(format!("glm:{label}"), Some(extra));
         }
         Some(UsageData {
-            plan_name: Some(format!("GLM Coding Plan（{}）", window_label(window))),
+            plan_name: Some(format!("GLM Coding Plan（{label}）")),
             total: Some(100.0),
             used: Some(used),
             remaining: Some(100.0 - used),
@@ -223,6 +240,50 @@ mod tests {
             .find(|(k, _)| k == "Authorization")
             .map(|(_, v)| v.as_str())
             .unwrap()
+    }
+
+    #[test]
+    fn guessed_or_duplicate_slots_do_not_claim_stable_tray_ids() {
+        let body = serde_json::json!({"limits": [
+            {"type":"TOKENS_LIMIT","unit":3,"percentage":70},
+            {"type":"TOKENS_LIMIT","percentage":45,"tray_window_id":"glm:5h"}
+        ]});
+        let original = parse_windows(&body, PlanVariant::Auto);
+        assert_eq!(
+            original[0].extra.as_ref().unwrap()["tray_window_id"],
+            "glm:5h"
+        );
+        let replacement = parse_windows(
+            &serde_json::json!({"limits": [body["limits"][1].clone()]}),
+            PlanVariant::Auto,
+        );
+        assert_eq!(replacement[0].plan_name, original[0].plan_name);
+        assert_eq!(replacement[0].remaining, Some(55.0));
+        assert!(
+            replacement[0]
+                .extra
+                .as_ref()
+                .unwrap()
+                .get("tray_window_id")
+                .is_none()
+        );
+
+        let duplicate = parse_windows(
+            &serde_json::json!({"limits": [
+                {"type":"TOKENS_LIMIT","unit":3},
+                {"type":"TOKENS_LIMIT","unit":3,"percentage":45}
+            ]}),
+            PlanVariant::Auto,
+        );
+        assert_eq!(duplicate[0].remaining, Some(55.0));
+        assert!(
+            duplicate[0]
+                .extra
+                .as_ref()
+                .unwrap()
+                .get("tray_window_id")
+                .is_none()
+        );
     }
 
     /// 正常响应（新套餐两条）：unit 3 → 5h 行在前、unit 6 → week 行在后；

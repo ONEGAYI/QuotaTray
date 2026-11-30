@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::sync::RwLock;
 
 use quota_core::pricing::PeakKind;
-use quota_core::{HistoryStore, QueryEngine, Vault};
+use quota_core::{AppConfig, HistoryStore, ProviderKind, QueryEngine, UsageData, Vault};
 use serde::Serialize;
 
 use crate::settings::Settings;
@@ -100,14 +100,91 @@ impl ErrorInfo {
 /// `error` 是最近一次查询的错误（覆盖式更新）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntryState {
-    pub data: Option<Vec<quota_core::UsageData>>,
+    pub data: Option<Vec<UsageData>>,
     /// 最后一次成功时刻（epoch 毫秒）。
     pub at: Option<u64>,
     pub error: Option<ErrorInfo>,
+    /// 与 data 按原数组位置对齐，随最后一次成功结果保留，不参与历史记录。
+    pub tray_window_ids: Vec<String>,
+}
+
+impl EntryState {
+    pub(crate) fn from_sample(data: Vec<UsageData>, at: u64, kind: Option<&ProviderKind>) -> Self {
+        let tray_window_ids = tray_window_ids(&data, kind);
+        Self {
+            data: Some(data),
+            at: Some(at),
+            error: None,
+            tray_window_ids,
+        }
+    }
+
+    pub(crate) fn outcome(&self) -> QueryOutcome {
+        QueryOutcome {
+            ok: self.error.is_none(),
+            data: self.data.clone(),
+            error: self.error.clone(),
+            at: self.at,
+            tray_window_ids: self.tray_window_ids.clone(),
+        }
+    }
+}
+
+/// 托盘只接受来源明确的身份。没有身份（或声明重复）的窗口分配采样内唯一 ID，
+/// 同一份结果重复渲染/透传 IPC 时不变，下一次成功采样不能命中旧的临时 ID。
+fn tray_window_ids(data: &[UsageData], kind: Option<&ProviderKind>) -> Vec<String> {
+    let native = match kind {
+        Some(ProviderKind::Native { provider }) => Some(provider.as_str()),
+        _ => None,
+    };
+    let stable = data
+        .iter()
+        .map(|item| {
+            if item.ephemeral_identity == Some(true) {
+                return None;
+            }
+            let extra = item.extra.as_ref()?;
+            // extra 也能透传上游附加数据，稳定字段必须由对应适配器产出。
+            let field = match native {
+                Some("antigravity")
+                    if extra.get("window_key_contract").and_then(|v| v.as_str())
+                        == Some("quota-core/v1") =>
+                {
+                    "window_key"
+                }
+                Some(
+                    "codex" | "claude" | "gemini" | "kimi_code_cn" | "kimi_code_global" | "minimax"
+                    | "minimax_global" | "opencode_go" | "zhipu" | "zai",
+                ) => "tray_window_id",
+                _ => return None,
+            };
+            extra
+                .get(field)?
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        })
+        .collect::<Vec<_>>();
+    let mut counts = HashMap::new();
+    for &id in stable.iter().flatten() {
+        *counts.entry(id).or_insert(0) += 1;
+    }
+    let mut sample_id = None;
+    stable
+        .into_iter()
+        .enumerate()
+        .map(|(index, stable)| match stable {
+            Some(id) if counts[id] == 1 => id.to_owned(),
+            _ => {
+                let sample_id = sample_id.get_or_insert_with(uuid::Uuid::new_v4);
+                format!("tray:snapshot:{sample_id}:{index}")
+            }
+        })
+        .collect()
 }
 
 /// 查询命令的 IPC 返回形状。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct QueryOutcome {
     /// 本次查询是否成功。
     pub ok: bool,
@@ -116,6 +193,9 @@ pub struct QueryOutcome {
     pub error: Option<ErrorInfo>,
     /// 最后成功时刻（epoch 毫秒）。
     pub at: Option<u64>,
+    /// 只用于已发布结果的选窗，试查不分配。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tray_window_ids: Vec<String>,
 }
 
 /// 单条查询票据：绑定查询开始时刻的配置全局纪元、条目配置版本号与递增采样序号（#11）。
@@ -617,17 +697,20 @@ impl AppState {
         };
         // last_check 展示镜像从磁盘恢复（info 留空：启动后调度任务会补检）
         let last_check = settings.update_last_check;
-        let mut results = HashMap::new();
-        for (id, snap) in Snapshots::load(&paths.snapshot()).entries {
-            results.insert(
-                id,
-                EntryState {
-                    data: Some(snap.data),
-                    at: Some(snap.at),
-                    error: None,
-                },
-            );
-        }
+        let config = AppConfig::load(&paths.config()).unwrap_or_default();
+        let results = Snapshots::load(&paths.snapshot())
+            .entries
+            .into_iter()
+            .map(|(id, snap)| {
+                let kind = config
+                    .providers
+                    .iter()
+                    .find(|entry| entry.id == id)
+                    .map(|entry| &entry.kind);
+                let state = EntryState::from_sample(snap.data, snap.at, kind);
+                (id, state)
+            })
+            .collect();
         // 历史库（M5）非关键：打开失败降级内存库，不阻断启动
         let history = match HistoryStore::open(&paths.history()) {
             Ok(store) => store,

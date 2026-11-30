@@ -37,6 +37,7 @@ sys-locale = "0.3"   # language=system 时解析系统 locale
 image = { version = "0.25", default-features = false, features = ["png"] }
 thiserror = { workspace = true } # 头像规整错误的确定性分类（文案随 i18n 呈现）
 async-trait = "0.1"  # update_ctl 测试注入 mock HttpClient/AssetDownloader
+uuid = { version = "1", features = ["v4"] } # 无稳定身份的托盘窗口仅绑定本次采样
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

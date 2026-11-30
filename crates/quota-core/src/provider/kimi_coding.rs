@@ -41,7 +41,7 @@ fn reset_at(value: Option<&Value>) -> Option<i64> {
         .map(|time| time.timestamp_millis())
 }
 
-fn usage_row(detail: &Value, label: &str) -> Option<UsageData> {
+fn usage_row(detail: &Value, label: &str, stable: bool) -> Option<UsageData> {
     let used = parse_num(detail.get("used"))?;
     let total = parse_num(detail.get("limit"))?;
     Some(UsageData {
@@ -56,28 +56,34 @@ fn usage_row(detail: &Value, label: &str) -> Option<UsageData> {
         is_valid: None,
         invalid_message: None,
         // 响应还含账户钱包信息，不整包透传，避免调试烟测误输出。
-        extra: None,
+        extra: stable.then(|| super::tray_window_extra(format!("kimi-coding:{label}"), None)),
         ..Default::default()
     })
 }
 
 fn parse_rows(body: &Value) -> Vec<UsageData> {
-    let five_hour = body
+    let mut short_limits = body
         .get("limits")
         .and_then(Value::as_array)
-        .and_then(|limits| {
-            limits.iter().find_map(|item| {
-                let window = item.get("window")?;
-                let duration = parse_num(window.get("duration"))?;
-                let time_unit = window.get("timeUnit")?.as_str()?;
-                if duration == 300.0 && time_unit == "TIME_UNIT_MINUTE" {
-                    usage_row(item.get("detail")?, "5h")
-                } else {
-                    None
-                }
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item.get("window").is_some_and(|window| {
+                parse_num(window.get("duration")) == Some(300.0)
+                    && window.get("timeUnit").and_then(Value::as_str) == Some("TIME_UNIT_MINUTE")
             })
-        });
-    let weekly = body.get("usage").and_then(|usage| usage_row(usage, "week"));
+        })
+        .peekable();
+    let first = short_limits.next();
+    let unique = short_limits.peek().is_none();
+    // 多个 300 分钟候选依然可展示首个可解析项，但不能承诺是同一个窗口。
+    let five_hour = first
+        .into_iter()
+        .chain(short_limits)
+        .find_map(|item| usage_row(item.get("detail")?, "5h", unique));
+    let weekly = body
+        .get("usage")
+        .and_then(|usage| usage_row(usage, "week", true));
 
     [five_hour, weekly].into_iter().flatten().collect()
 }
@@ -204,13 +210,30 @@ mod tests {
         assert_eq!(rows[0].remaining, Some(54.5));
         assert_eq!(rows[0].unit, None);
         assert_eq!(rows[0].reset_at, Some(1_785_734_451_000));
-        assert_eq!(rows[0].extra, None, "不得透传钱包等完整响应");
+        assert_eq!(
+            rows[0].extra,
+            Some(serde_json::json!({"tray_window_id": "kimi-coding:5h"})),
+            "extra 只含适配器生成的 ID，不透传钱包"
+        );
 
         assert_eq!(rows[1].plan_name.as_deref(), Some("Kimi Code（week）"));
         assert_eq!(rows[1].used, Some(120.0));
         assert_eq!(rows[1].total, Some(100.0));
         assert_eq!(rows[1].remaining, Some(0.0), "超额时钳到零");
         assert_eq!(rows[1].reset_at, Some(1_786_339_251_000));
+    }
+
+    #[test]
+    fn duplicate_five_hour_candidates_do_not_claim_a_stable_tray_id() {
+        let limit = |used| {
+            serde_json::json!({
+                "window": {"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},
+                "detail": {"used":used,"limit":100},
+            })
+        };
+        let rows = parse_rows(&serde_json::json!({"limits": [limit(70), limit(45)]}));
+        assert_eq!(rows[0].remaining, Some(30.0));
+        assert!(rows[0].extra.is_none());
     }
 
     /// 两种窗口互不依赖：任一字段组有效即可成功；无有效行才确定性失败。

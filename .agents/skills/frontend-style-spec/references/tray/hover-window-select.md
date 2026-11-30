@@ -9,10 +9,12 @@
 
 **标准样式**（以同源圆环建立「圆环 = 托盘显示」心智模型，零说明长文）：
 
-- **单窗口门控**：窗口数 `≤ 1` 时保持静态 `.qt-hover-usage` 展示，不渲染单选组与迷你圆环，避免无意义的交互噪音。
-- **多窗口（`≥ 2`）抽屉 / 单账户窗口行（`.qt-hover-usage.is-selectable`）**：
+- **单窗口门控**：窗口数 `≤ 1` 时通常静态展示；已有选择未命中时，保留唯一剩余窗口的点选入口。
+- **抽屉 / 单账户的可选窗口行（`.qt-hover-usage.is-selectable`）**：
   - 使用 `role="radiogroup"` + `role="radio"` / `aria-checked`，圆角 `--qt-radius-sm`，内边距 `7px 9px`，焦点环遵循 T-003。
-  - Tab 进入选中项，方向键循环切换，Enter / Space 确认。写入在途保留焦点、阻止重复提交；无可计算额度或身份临时匿名的窗口保留展示，但不能保存为默认窗口。
+  - Tab 进入选中项；没有选中项时进入首个可选项，不触发选择。方向键循环切换，Enter / Space 确认。写入在途保留焦点、阻止重复提交。可计算额度的窗口都能点选，临时 ID 仅在本次结果中匹配。
+  - 自动显示的首窗也能点选固定；只有再次点击已保存的同一窗口才不提交。
+  - **已选 ID 未命中**：保留原选择，圆环仅留底槽和空值占位；列表不高亮其他窗口。原 ID 再次可用时恢复原窗口。
   - 压缩态单账户仍保留多窗口选择器，通过内容区滚动到达；峰谷卡和页脚沿用压缩态隐藏规则。
   - **激活态（`.is-selected.is-target-active`，条目为托盘目标 `on`）**：浅强调底 `color-mix(in srgb, var(--qt-accent) 9%, transparent)`、边框 `color-mix(in srgb, var(--qt-accent) 26%, transparent)`；左侧 12×12 同心迷你圆环取 `--qt-accent-strong`，进度条满饱和 `--qt-accent`。
   - **待命态（`.is-selected.is-standby`，条目非托盘目标 `off`）**：柔和底 `--qt-surface-soft`、边框 `--qt-border-strong`；迷你圆环取 `--qt-text-soft`，进度条 `color-mix(in srgb, var(--qt-accent) 72%, var(--qt-text-soft))`。

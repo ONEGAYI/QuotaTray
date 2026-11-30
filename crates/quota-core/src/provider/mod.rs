@@ -368,6 +368,16 @@ fn error_detail(body: &str, req: &HttpRequest) -> Option<String> {
     }
 }
 
+/// 内置适配器提供独立于展示名的托盘窗口 ID，不占用历史窗口键。
+/// 正常的对象 extra 保留原有字段；非对象的原始 extra 原样透传。
+fn tray_window_extra(id: String, extra: Option<Value>) -> Value {
+    let mut extra = extra.unwrap_or_else(|| Value::Object(Default::default()));
+    if let Some(fields) = extra.as_object_mut() {
+        fields.insert("tray_window_id".into(), Value::String(id));
+    }
+    extra
+}
+
 /// 数值解析：兼容 JSON number 与字符串数字（各平台 API 风格不一），
 /// 拒绝非有限值——`"NaN"`/`"Infinity"` 等在 Rust 中可成功 parse，
 /// 会静默绕过比较判断并污染序列化（f64 非有限值序列化为 null）。

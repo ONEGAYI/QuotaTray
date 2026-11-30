@@ -1,4 +1,4 @@
-import { preferMetric, remainingPercent, resetCountdown, trimWindowKey, windowKeys, windowShortLabel } from "../display";
+import { preferMetric, remainingPercent, resetCountdown, trimWindowKey, windowShortLabel } from "../display";
 import {
   KEEP_LAST_GOOD_MS,
   type PrimaryMetric,
@@ -93,13 +93,12 @@ export function hoverPanelMode(mode: string | null | undefined): HoverPanelMode 
   return mode === "single" ? "single" : "multi";
 }
 
-/** 有效窗口项：在完整响应数组里先按 core `windowKeys` 计算稳定键与原始序数，
- *  再过滤掉 `is_valid === false` 项，确保失效窗口靠前时不改变后续无名窗口的 `wN` 键。 */
+/** 保留有效窗口的原序数作展示标签；选窗用同一份采样自带的 ID。 */
 export interface ValidWindowItem {
   item: UsageData;
   index: number;
   name: string;
-  windowKey: string | null;
+  windowId: string | null;
   renderKey: string;
 }
 
@@ -107,40 +106,40 @@ export interface ValidWindowItem {
  *  保留原数组和失效项序号；旧值只在托盘的保鲜窗口内参与显示。 */
 export function deriveHoverCardState(
   input: Parameters<typeof deriveProviderCardState>[0],
-): ReturnType<typeof deriveProviderCardState> {
-  const view = deriveProviderCardState(input);
-  if (view.kind !== "invalid") return view;
-
+) {
+  let view = deriveProviderCardState(input);
   const { outcome, snapshot, nowMs = Date.now() } = input;
-  if (!outcome && snapshot) return { ...view, data: snapshot.data, source: "snapshot" };
-  if (outcome?.data && (outcome.ok || (
-    outcome.error?.kind === "transient"
-    && outcome.at != null && nowMs - outcome.at <= KEEP_LAST_GOOD_MS
-  ))) {
-    return { ...view, data: outcome.data, source: "live" };
+  if (view.kind === "invalid") {
+    if (!outcome && snapshot) {
+      view = { ...view, data: snapshot.data, source: "snapshot" };
+    } else if (outcome?.data && (outcome.ok || (
+      outcome.error?.kind === "transient"
+      && outcome.at != null && nowMs - outcome.at <= KEEP_LAST_GOOD_MS
+    ))) {
+      view = { ...view, data: outcome.data, source: "live" };
+    }
   }
-  return view;
+  const trayWindowIds = view.source === "live" ? outcome?.tray_window_ids
+    : view.source === "snapshot" ? snapshot?.tray_window_ids
+    : undefined;
+  return { ...view, trayWindowIds };
 }
 
-export function resolveValidWindows(raw: UsageData[]): ValidWindowItem[] {
-  const keys = windowKeys(raw);
+export function resolveValidWindows(raw: UsageData[], ids?: readonly string[]): ValidWindowItem[] {
   const out: ValidWindowItem[] = [];
   for (let index = 0; index < raw.length; index += 1) {
     const item = raw[index];
     if (item.is_valid === false) continue;
-    const windowKey = keys[index];
+    const windowId = ids?.[index] ?? null;
     out.push({
-      item, index, name: trimWindowKey(item.plan_name), windowKey,
-      renderKey: windowKey == null ? `anonymous:${index}` : `stable:${windowKey}`,
+      item, index, name: trimWindowKey(item.plan_name), windowId,
+      renderKey: windowId == null ? `row:${index}` : `id:${windowId}`,
     });
   }
   return out;
 }
 
-/** 从有效窗口集合中选择托盘圆环 / Hero 展示的窗口：
- *  1. 若 `trayWindow` 命中可计算圆环的稳定窗口，返回该窗口；
- *  2. 否则回退到首个能算出圆环的窗口（与 Rust `ring::data_ring_input_for_window` 同源）；
- *  3. 全都算不出圆环时没有选中项，Hero 显示空值。 */
+/** 有显式选择时只按 ID 匹配；未选才自动取首个可展示窗口，与 Rust 圆环成对。 */
 export function resolveTrayWindow(
   windows: ValidWindowItem[],
   trayWindow: string | null | undefined,
@@ -150,10 +149,8 @@ export function resolveTrayWindow(
   if (windows.length === 0) return null;
   const target = trimWindowKey(trayWindow);
   if (target) {
-    const hit = windows.find((w) => w.windowKey === target);
-    if (hit && hoverRingView(hit.item, unitsPerCircle, metric) != null) {
-      return hit;
-    }
+    const hit = windows.find((w) => w.windowId === target);
+    return hit && hoverRingView(hit.item, unitsPerCircle, metric) != null ? hit : null;
   }
   return windows.find((w) => hoverRingView(w.item, unitsPerCircle, metric) != null) ?? null;
 }
@@ -221,7 +218,7 @@ export function hoverRows({
         snapshot: snapshots?.[entry.id],
         nowMs,
       });
-      const validWindows = resolveValidWindows(view.data);
+      const validWindows = resolveValidWindows(view.data, view.trayWindowIds);
       const selectedWindow = resolveTrayWindow(
         validWindows,
         entry.tray_window,
