@@ -11,7 +11,7 @@
 //! `{ utilization: 已用百分比, resets_at: RFC3339 }` 的 map。已知
 //! 四窗口按固定顺序取，未知顶层 key（跳过 `extra_usage`）同样解析
 //! ——API 新增窗口自动兼容；`extra_usage`（Claude API 月度积分）以
-//! 原始 JSON 透传首行 extra。
+//! 原有字段透传首行 extra；各窗口的托盘 ID 来自响应的窗口字段名。
 //!
 //! 契约移植自 cc-switch subscription.rs:99-446（未经真机验证，
 //! 端点与文件格式均无官方文档）。
@@ -105,10 +105,13 @@ async fn query_with_token(
 /// 窗口 map → UsageData 行：已知四窗口固定顺序 + 未知窗口自动兼容。
 fn parse_usage(body: &Value) -> Result<Vec<UsageData>, QueryError> {
     let mut rows = Vec::new();
-    let mut first_extra: Option<Value> = None;
-    if let Some(extra) = body.get("extra_usage") {
-        first_extra = Some(extra.clone());
-    }
+    let mut first_extra = body
+        .get("extra_usage")
+        .filter(|extra| !extra.is_null())
+        .map(|extra| match extra {
+            Value::Object(_) => extra.clone(),
+            _ => serde_json::json!({ "extra_usage": extra }),
+        });
 
     let known: Vec<&str> = KNOWN_TIERS.iter().map(|(k, _)| *k).collect();
     // 已知窗口（固定顺序）在前，未知顶层 key 按键序补后
@@ -137,9 +140,10 @@ fn parse_usage(body: &Value) -> Result<Vec<UsageData>, QueryError> {
             .map(|(_, label)| *label)
             .unwrap_or(key);
         let mut row = window_row(utilization, label, window);
-        if let Some(extra) = first_extra.take() {
-            row.extra = Some(extra);
-        }
+        row.extra = Some(super::tray_window_extra(
+            format!("claude:{key}:quota"),
+            first_extra.take(),
+        ));
         rows.push(row);
     }
 
@@ -208,8 +212,32 @@ mod tests {
         assert_eq!(data[0].remaining, Some(97.0));
         assert_eq!(data[0].unit.as_deref(), Some("%"));
         // extra_usage 只透传首行
-        assert!(data[0].extra.is_some());
-        assert!(data[1].extra.is_none());
+        assert_eq!(data[0].extra.as_ref().unwrap()["monthly_limit"], 5.0);
+        assert!(
+            data[1]
+                .extra
+                .as_ref()
+                .unwrap()
+                .get("monthly_limit")
+                .is_none()
+        );
+        assert_eq!(
+            data[1].extra.as_ref().unwrap()["tray_window_id"],
+            "claude:seven_day:quota"
+        );
+    }
+
+    #[test]
+    fn null_extra_usage_does_not_drop_the_stable_tray_id() {
+        let rows = parse_usage(&serde_json::json!({
+            "five_hour": { "utilization": 20 },
+            "extra_usage": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            rows[0].extra.as_ref().unwrap()["tray_window_id"],
+            "claude:five_hour:quota"
+        );
     }
 
     /// resets_at RFC3339 → epoch 毫秒；非法字符串不伪造时间戳。

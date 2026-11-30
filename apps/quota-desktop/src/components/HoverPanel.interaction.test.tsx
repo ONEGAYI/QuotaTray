@@ -6,7 +6,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ProviderEntry, QueryOutcome, SnapshotEntry } from "../types";
+import type { ProviderEntry, QueryOutcome, SnapshotEntry, UsageData } from "../types";
 import HoverPanel from "./HoverPanel";
 
 const ctx = vi.hoisted(() => ({
@@ -56,7 +56,6 @@ vi.mock("../i18n", () => ({
         "hover.windowDefault": "本条目默认托盘显示窗口",
         "hover.windowSelect": "设为本条目默认托盘窗口",
         "hover.windowUnavailable": "此窗口暂无可显示额度",
-        "hover.windowUnstable": "临时匿名窗口不能设为默认",
         "hover.openMain": "打开主窗口",
         "hover.availableBalance": "可用余额",
         "hover.remainingQuota": "剩余额度",
@@ -477,6 +476,7 @@ describe("多窗口直接点选默认托盘窗口", () => {
           { used: 40, unit: "%", plan_name: "Codex（week）" },
         ],
         at: multiAt,
+        tray_window_ids: ["codex:primary_window:18000", "codex:secondary_window:604800"],
       },
       b: {
         data: [
@@ -484,12 +484,90 @@ describe("多窗口直接点选默认托盘窗口", () => {
           { used: 2, unit: "%", plan_name: "GLM Coding Plan（MCP）" },
         ],
         at: multiAt,
+        tray_window_ids: ["glm:5h", "glm:MCP"],
       },
     };
   });
 
+  it.each(["multi", "single"] as const)("%s 模式按所选 ID 跨刷新取窗，缺失时留空，恢复后仍选原窗", async (mode) => {
+    const quota = (id: string, remaining: number) => ({
+      id,
+      item: { plan_name: "Quota", unit: "%", remaining },
+    });
+    const first = quota("quota:a", 80);
+    const chosen = quota("quota:b", 30);
+    const last = quota("quota:c", 55);
+    const publish = (windows: { id: string; item: UsageData }[]) => {
+      ctx.states = {
+        a: {
+          ok: true,
+          data: windows.map((window) => window.item),
+          tray_window_ids: windows.map((window) => window.id),
+          at: multiAt,
+          error: null,
+        },
+      };
+    };
+    ctx.mode = mode;
+    ctx.providers = [provider("a", "账户甲")];
+    ctx.snapshots = {};
+    publish([first, chosen, last]);
+    const { rerender } = render(<HoverPanel />);
+    apiMock.setProviderTrayWindow.mockImplementation(async (_id, key) => {
+      ctx.providers = [{ ...ctx.providers[0], tray_window: key ?? undefined }];
+      rerender(<HoverPanel />);
+    });
+    if (mode === "multi") fireEvent.click(rowButton("账户甲"));
+    const panel = () => mode === "multi" ? within(drawer()) : screen;
+    const ring = () => document.querySelector(".qt-hover-hero .qt-hover-ring");
+    const expectChosen = () => {
+      expect(ring()?.textContent).toBe("30%");
+      expect(within(panel().getByRole("radio", { checked: true })).getByRole("progressbar")
+        .getAttribute("aria-valuenow")).toBe("30");
+    };
+    fireEvent.click(panel().getAllByRole("radio")[1]);
+    await waitFor(expectChosen);
+
+    const invalidFirst = { ...first, item: { ...first.item, is_valid: false } };
+    for (const data of [[invalidFirst, chosen, last], [first, last, chosen]]) {
+      publish(data);
+      rerender(<HoverPanel />);
+      expectChosen();
+    }
+
+    publish([first, last]);
+    rerender(<HoverPanel />);
+    expect(ring()?.textContent).toBe("—");
+    expect(ring()?.querySelector(".qt-hover-ring-value")).toBeNull();
+    expect(panel().queryByRole("radio", { checked: true })).toBeNull();
+    expect(panel().getAllByRole("radio").map((radio) => radio.tabIndex)).toEqual([0, -1]);
+
+    publish([last]);
+    rerender(<HoverPanel />);
+    expect(ring()?.textContent).toBe("—");
+    expect(panel().getByRole("radio", { checked: false }).tabIndex).toBe(0);
+
+    publish([last, chosen, first]);
+    rerender(<HoverPanel />);
+    expectChosen();
+    expect(apiMock.setProviderTrayWindow).toHaveBeenCalledExactlyOnceWith("a", "quota:b");
+  });
+
+  it("旧的同名编号不能在刷新后匹配到其他窗口", () => {
+    ctx.mode = "single";
+    ctx.providers = [{ ...provider("a", "账户甲"), tray_window: "Quota#2" }];
+    ctx.snapshots.a = {
+      at: multiAt,
+      data: [30, 55].map((remaining) => ({ plan_name: "Quota", unit: "%", remaining })),
+      tray_window_ids: ["tray:snapshot:new:0", "tray:snapshot:new:1"],
+    };
+    render(<HoverPanel />);
+    expect(document.querySelector(".qt-hover-hero .qt-hover-ring")?.textContent).toBe("—");
+    expect(screen.queryByRole("radio", { checked: true })).toBeNull();
+  });
+
   it("混合有效性查询仅跳过失效项，列表、抽屉和单账户保留原始窗口序号", async () => {
-    ctx.providers = [{ ...provider("a", "账户甲"), tray_window: "w2" }];
+    ctx.providers = [{ ...provider("a", "账户甲"), tray_window: "tray:snapshot:mixed:2" }];
     ctx.states = {
       a: {
         ok: true,
@@ -498,6 +576,7 @@ describe("多窗口直接点选默认托盘窗口", () => {
           { used: 25, unit: "%" },
           { plan_name: "  ", used: 40, unit: "%" },
         ],
+        tray_window_ids: ["invalid", "tray:snapshot:mixed:1", "tray:snapshot:mixed:2"],
         at: multiAt,
         error: null,
       },
@@ -517,11 +596,12 @@ describe("多窗口直接点选默认托盘窗口", () => {
     expect(screen.getByText("剩余 窗口 3")).toBeTruthy();
   });
 
-  it("恢复混合快照时命中改名后的稳定池，临时匿名窗口只读", async () => {
+  it("恢复混合快照时命中改名后的稳定池，临时匿名窗口可选但不跨快照套用", async () => {
     const windowKey = "Antigravity::gemini::week";
     ctx.providers = [{ ...provider("a", "账户甲"), tray_window: windowKey }];
-    ctx.snapshots.a = {
+    const sample = {
       at: multiAt,
+      tray_window_ids: ["invalid", "tray:snapshot:old:1", windowKey, "stable:5h"],
       data: [
         { is_valid: false, invalid_message: "首窗未授权" },
         { plan_name: "临时匿名窗口", ephemeral_identity: true, used: 25, unit: "%" },
@@ -530,15 +610,25 @@ describe("多窗口直接点选默认托盘窗口", () => {
         { plan_name: "5h", used: 12, unit: "%" },
       ],
     };
-    render(<HoverPanel />);
+    ctx.snapshots.a = sample;
+    const { rerender } = render(<HoverPanel />);
+    apiMock.setProviderTrayWindow.mockImplementation(async (_id, key) => {
+      ctx.providers = [{ ...ctx.providers[0], tray_window: key ?? undefined }];
+      rerender(<HoverPanel />);
+    });
     fireEvent.click(rowButton("账户甲"));
     const panel = within(drawer());
     const anonymous = panel.getByRole("radio", { name: /临时匿名窗口/ });
-    expect(anonymous.getAttribute("aria-disabled")).toBe("true");
-    expect(anonymous.getAttribute("aria-description")).toBe("临时匿名窗口不能设为默认");
+    expect(anonymous.getAttribute("aria-disabled")).toBeNull();
     expect(panel.getByRole("radio", { checked: true }).textContent).toContain("新池名");
     fireEvent.click(anonymous);
-    expect(apiMock.setProviderTrayWindow).not.toHaveBeenCalled();
+    await waitFor(() => expect(drawer().querySelector(".qt-hover-ring")?.textContent).toBe("75%"));
+
+    ctx.snapshots = { a: { ...sample, tray_window_ids: ["invalid", "tray:snapshot:new:1", windowKey, "stable:5h"] } };
+    rerender(<HoverPanel />);
+    expect(drawer().querySelector(".qt-hover-ring")?.textContent).toBe("—");
+    expect(panel.queryByRole("radio", { checked: true })).toBeNull();
+    expect(apiMock.setProviderTrayWindow).toHaveBeenCalledExactlyOnceWith("a", "tray:snapshot:old:1");
   });
 
   it("在 off 态条目抽屉点选另一窗口仅更新该条目窗口偏好，不抢走当前托盘目标（ADR 0021）", async () => {
@@ -562,7 +652,7 @@ describe("多窗口直接点选默认托盘窗口", () => {
     fireEvent.click(radios[1]);
 
     await waitFor(() =>
-      expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("b", "GLM Coding Plan（MCP）"),
+      expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("b", "glm:MCP"),
     );
     // 绝不改写 tray_icon_entry_id
     expect(apiMock.patchSettings).not.toHaveBeenCalled();
@@ -585,10 +675,10 @@ describe("多窗口直接点选默认托盘窗口", () => {
     fireEvent.click(radios[0]);
     expect(apiMock.setProviderTrayWindow).not.toHaveBeenCalled();
 
-    // 点击第二窗：写入对应 windowKey
+    // 点击第二窗：写入对应窗口 ID
     fireEvent.click(radios[1]);
     await waitFor(() =>
-      expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "Codex（week）"),
+      expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "codex:secondary_window:604800"),
     );
   });
 
@@ -605,7 +695,7 @@ describe("多窗口直接点选默认托盘窗口", () => {
     const radios = screen.getAllByRole("radio");
     fireEvent.click(radios[1]);
     await waitFor(() =>
-      expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "Codex（week）"),
+      expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "codex:secondary_window:604800"),
     );
     await waitFor(() => {
       const hero = document.querySelector(".qt-hover-hero") as HTMLElement;
@@ -639,7 +729,7 @@ describe("多窗口直接点选默认托盘窗口", () => {
     expect(radios.map((radio) => radio.tabIndex)).toEqual([0, -1]);
     radios[0].focus();
     fireEvent.keyDown(radios[0], { key: "ArrowUp" });
-    await waitFor(() => expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "Codex（week）"));
+    await waitFor(() => expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "codex:secondary_window:604800"));
     expect(radios[1].getAttribute("aria-checked")).toBe("true");
     expect(document.activeElement).toBe(radios[1]);
     fireEvent.keyDown(radios[1], { key: "ArrowDown" });
@@ -670,6 +760,7 @@ describe("多窗口直接点选默认托盘窗口", () => {
 
   it("无可计算额度的窗口可读但不能写入，方向键跳过它", async () => {
     ctx.snapshots.a.data.splice(1, 0, { plan_name: "缺少额度" });
+    ctx.snapshots.a.tray_window_ids?.splice(1, 0, "tray:snapshot:empty:1");
     render(<HoverPanel />);
     fireEvent.click(rowButton("账户甲"));
     const radios = within(drawer()).getAllByRole("radio");
@@ -679,7 +770,7 @@ describe("多窗口直接点选默认托盘窗口", () => {
     fireEvent.click(radios[1]);
     expect(apiMock.setProviderTrayWindow).not.toHaveBeenCalled();
     fireEvent.keyDown(radios[0], { key: "ArrowDown" });
-    await waitFor(() => expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "Codex（week）"));
+    await waitFor(() => expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "codex:secondary_window:604800"));
   });
 
   it("压缩单账户仍可切换多个窗口", async () => {
@@ -688,7 +779,7 @@ describe("多窗口直接点选默认托盘窗口", () => {
     try {
       render(<HoverPanel />);
       fireEvent.click(screen.getAllByRole("radio")[1]);
-      await waitFor(() => expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "Codex（week）"));
+      await waitFor(() => expect(apiMock.setProviderTrayWindow).toHaveBeenCalledWith("a", "codex:secondary_window:604800"));
     } finally {
       vi.unstubAllGlobals();
     }

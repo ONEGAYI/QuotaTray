@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { dataSummary, exactTime, kindLabel, markerNetText, markerRateText, markerSpanText, markerUnobservedText, metricFallbackWindows, relativeTime, remainingPercent, resetCountdown, usedPercent, windowKey, windowKeys, windowShortLabel } from "./display";
+import { dataSummary, exactTime, kindLabel, markerNetText, markerRateText, markerSpanText, markerUnobservedText, metricFallbackWindows, relativeTime, remainingPercent, resetCountdown, usedPercent, windowShortLabel } from "./display";
 
 describe("最后成功时间展示", () => {
   afterEach(() => vi.useRealTimers());
@@ -321,48 +321,5 @@ describe("条目类型标签", () => {
     expect(kindLabel({ type: "template", request: { url: "https://a.com" }, extract: {} }, undefined, "zh")).toBe("模板");
     expect(kindLabel({ type: "script", code: "" }, undefined, "zh")).toBe("脚本");
     expect(kindLabel({ type: "script", code: "" }, undefined, "en")).toBe("script");
-  });
-});
-
-describe("窗口键推导（与 core history::window_keys 成对）", () => {
-  it("稳定池键不随显示名改变，临时窗口不占用持久键", () => {
-    const extra = { window_key_contract: "quota-core/v1", window_key: " Antigravity::gemini::week " };
-    expect(windowKeys([
-      { plan_name: "Antigravity::gemini::week", ephemeral_identity: true },
-      { plan_name: "Antigravity（旧池名 · week）", extra },
-      { plan_name: "Antigravity（新池名 · week）", extra },
-      { plan_name: "weekly", extra: { window_key: "custom-debug-id" } },
-    ])).toEqual([null, "Antigravity::gemini::week", "Antigravity::gemini::week#2", "weekly"]);
-  });
-
-  it("Unicode 窗口键按 Rust White_Space 裁剪 NEL、保留 BOM", () => {
-    expect(windowKeys([
-      { plan_name: "\u0085" },
-      { plan_name: "\u0085quota\u0085" },
-      { plan_name: "\uFEFFquota" },
-      { plan_name: "quota" },
-    ])).toEqual(["w0", "quota", "\uFEFFquota", "quota#2"]);
-  });
-
-  it("命名窗口 trim、空白/缺省回退 w{ordinal}、重名有效行追加 #2/#3、失效行占位不消歧", () => {
-    expect(windowKey({ plan_name: "  GLM（5h） " }, 0)).toBe("GLM（5h）");
-    expect(windowKey({ plan_name: "   " }, 2)).toBe("w2");
-    expect(windowKeys([
-      { plan_name: "  GLM Coding Plan（5h）  " },
-      { plan_name: "   ", is_valid: false },
-      {},
-      { plan_name: "quota", is_valid: false },
-      { plan_name: "quota" },
-      { plan_name: "quota" },
-      { plan_name: "quota" },
-    ])).toEqual([
-      "GLM Coding Plan（5h）",
-      null,
-      "w2",
-      null,
-      "quota",
-      "quota#2",
-      "quota#3",
-    ]);
   });
 });

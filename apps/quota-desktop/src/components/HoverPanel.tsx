@@ -250,10 +250,11 @@ function TrayWindowHint({ anchor, text }: { anchor: WindowHintAnchor; text: stri
 
 /** 额度窗口列表（单账户视图与详情抽屉共用）：进度条按剩余比例填充，
  *  与同行「剩余 N%」、圆环三口径一致。多窗口（≥2）时直接升级为单选组，
- *  只有有效且具有稳定键、可计算圆环的窗口才能保存为偏好。 */
+ *  有额度的窗口均可按 ID 点选。原选中项不可用时，唯一剩余项也能主动选中。 */
 function UsageWindows({
   windows,
   selectedWindow,
+  hasPreference,
   isTarget,
   busy,
   showHints = true,
@@ -264,10 +265,11 @@ function UsageWindows({
 }: {
   windows: ValidWindowItem[];
   selectedWindow: ValidWindowItem | null;
+  hasPreference: boolean;
   isTarget: boolean;
   busy: boolean;
   showHints?: boolean;
-  onSelectWindow: (windowKey: string) => void;
+  onSelectWindow: (windowId: string) => void;
   metric: ProviderEntry["primary_metric"];
   unitsPerCircle: number;
   nowMs: number;
@@ -275,15 +277,17 @@ function UsageWindows({
   const { lang, t } = useLang();
   const [hovered, setHovered] = useState<WindowHintAnchor | null>(null);
   const [focused, setFocused] = useState<WindowHintAnchor | null>(null);
-  const selectable = windows.length > 1;
+  const selectable = windows.length > 1 || (windows.length === 1 && hasPreference && !selectedWindow);
   const anchor = showHints ? hovered ?? focused : null;
   const options = windows.map((window) => {
-    const usable = selectable && window.windowKey != null && hoverRingView(window.item, unitsPerCircle, metric) != null;
+    const usable = selectable && window.windowId != null && hoverRingView(window.item, unitsPerCircle, metric) != null;
     const selected = selectable && selectedWindow === window;
     const hint = usable || selected ? t(hoverWindowHintKey(selected, isTarget))
-      : t(window.windowKey == null ? "hover.windowUnstable" : "hover.windowUnavailable");
+      : t("hover.windowUnavailable");
     return { ...window, selected, usable, hint };
   });
+  const selectedIndex = options.findIndex((option) => option.selected);
+  const tabStop = selectedIndex >= 0 ? selectedIndex : options.findIndex((option) => option.usable);
   const hintText = anchor ? options.find((option) => option.renderKey === anchor.key)?.hint : null;
   return (
     <section
@@ -292,7 +296,7 @@ function UsageWindows({
       aria-label={selectable ? t("hover.windowGroup") : undefined}
       aria-busy={selectable && busy ? true : undefined}
     >
-      {options.map(({ item, index, name, windowKey, renderKey: key, usable, selected, hint }, position) => {
+      {options.map(({ item, index, name, windowId, renderKey: key, usable, selected, hint }, position) => {
         const percent = remainingPercent(item);
         const reset = resetCountdown(item.reset_at, nowMs);
         const head = (
@@ -345,7 +349,7 @@ function UsageWindows({
             aria-checked={selected}
             aria-description={hint}
             aria-disabled={busy || !usable ? true : undefined}
-            tabIndex={selected ? 0 : -1}
+            tabIndex={position === tabStop ? 0 : -1}
             className={`qt-hover-usage is-selectable ${stateClass}`}
             key={key}
             onFocus={(event) => {
@@ -355,7 +359,7 @@ function UsageWindows({
             }}
             onBlur={() => setFocused(null)}
             onClick={() => {
-              if (!busy && usable && !selected && windowKey != null) onSelectWindow(windowKey);
+              if (!busy && usable && !selected && windowId != null) onSelectWindow(windowId);
             }}
             onKeyDown={(event) => {
               const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
@@ -910,7 +914,7 @@ function HoverPanelInner() {
   // ---- 单账户视图派生（支持多窗口选窗与托盘圆环同源） ----
   const unitsPerCircle = settings.data?.ring_units_per_circle ?? 100;
   const primaryMetric = entry?.primary_metric;
-  const singleValidWindows = resolveValidWindows(view.data);
+  const singleValidWindows = resolveValidWindows(view.data, view.trayWindowIds);
   const singleSelected = resolveTrayWindow(
     singleValidWindows,
     entry?.tray_window,
@@ -1255,10 +1259,11 @@ function HoverPanelInner() {
                       key={displayedDrawerRow.id}
                       windows={displayedDrawerRow.windows}
                       selectedWindow={displayedDrawerRow.selectedWindow}
+                      hasPreference={Boolean(displayedDrawerRow.entry.tray_window)}
                       isTarget={displayedDrawerRow.isTarget}
                       busy={switchTrayWindow.isPending}
                       showHints={drawerOpen}
-                      onSelectWindow={(windowKey) => selectTrayWindow(displayedDrawerRow.id, windowKey)}
+                      onSelectWindow={(windowId) => selectTrayWindow(displayedDrawerRow.id, windowId)}
                       metric={displayedDrawerRow.entry.primary_metric}
                       unitsPerCircle={unitsPerCircle}
                       nowMs={nowMs}
@@ -1351,13 +1356,15 @@ function HoverPanelInner() {
             )}
 
             {(singleValidWindows.length > 1
+              || (singleValidWindows.length === 1 && entry.tray_window && !singleSelected)
               || (!compact && singleValidWindows.some(({ item }) => remainingPercent(item) != null))) && (
               <UsageWindows
                 windows={singleValidWindows}
                 selectedWindow={singleSelected}
+                hasPreference={Boolean(entry.tray_window)}
                 isTarget
                 busy={switchTrayWindow.isPending}
-                onSelectWindow={(windowKey) => selectTrayWindow(entry.id, windowKey)}
+                onSelectWindow={(windowId) => selectTrayWindow(entry.id, windowId)}
                 metric={primaryMetric}
                 unitsPerCircle={unitsPerCircle}
                 nowMs={nowMs}

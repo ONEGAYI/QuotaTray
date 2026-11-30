@@ -381,7 +381,7 @@ describe("tray_window 默认托盘窗口解析与选窗", () => {
   it("指定 tray_window 后 ringFill 与 isTrayWindow 同步切到目标窗口", () => {
     const entry: ProviderEntry = {
       ...provider("a"),
-      tray_window: "GLM Coding Plan（MCP）",
+      tray_window: "glm:MCP",
     };
     const rows = hoverRows({
       providers: [entry],
@@ -392,6 +392,7 @@ describe("tray_window 默认托盘窗口解析与选窗", () => {
             { used: 1, unit: "%", plan_name: "GLM Coding Plan（5h）" },
             { used: 22, unit: "%", plan_name: "GLM Coding Plan（MCP）" },
           ],
+          tray_window_ids: ["glm:5h", "glm:MCP"],
           at,
         },
       },
@@ -399,37 +400,38 @@ describe("tray_window 默认托盘窗口解析与选窗", () => {
       lang: "zh",
       nowMs: at,
     });
-    expect(rows[0].selectedWindow?.windowKey).toBe("GLM Coding Plan（MCP）");
+    expect(rows[0].selectedWindow?.windowId).toBe("glm:MCP");
     expect(rows[0].ringFill).toBe(78);
     expect(rows[0].metrics.map((m) => m.isTrayWindow)).toEqual([false, true]);
   });
 
-  it("失效 tray_window 静默回退首可用窗口；失效项在先时无名窗口键仍保持 w1", () => {
+  it("失效 ID 留空；未设偏好才取首个可用窗口", () => {
     const raw = [
       { is_valid: false, used: 90, unit: "%" },
       { used: 35, unit: "%" },
       { used: 10, unit: "%", plan_name: "MCP" },
     ];
-    const valid = resolveValidWindows(raw);
-    expect(valid.map((w) => w.windowKey)).toEqual(["w1", "MCP"]);
-    expect(resolveTrayWindow(valid, "missing", 100)?.windowKey).toBe("w1");
-    expect(resolveTrayWindow(valid, "MCP", 100)?.windowKey).toBe("MCP");
+    const valid = resolveValidWindows(raw, ["invalid", "temporary", "glm:MCP"]);
+    expect(valid.map((w) => w.windowId)).toEqual(["temporary", "glm:MCP"]);
+    expect(resolveTrayWindow(valid, "invalid", 100)).toBeNull();
+    expect(resolveTrayWindow(valid, null, 100)?.windowId).toBe("temporary");
+    expect(resolveTrayWindow(valid, "glm:MCP", 100)?.windowId).toBe("glm:MCP");
   });
 
-  it("重名窗口按 #2 消歧精确匹配", () => {
+  it("只认采样自带的 ID，不按同名位置消歧", () => {
     const valid = resolveValidWindows([
       { used: 10, unit: "%", plan_name: "quota" },
       { used: 45, unit: "%", plan_name: "quota" },
-    ]);
-    expect(valid.map((w) => w.windowKey)).toEqual(["quota", "quota#2"]);
-    expect(resolveTrayWindow(valid, "quota#2", 100)?.item.used).toBe(45);
+    ], ["slot:a", "slot:b"]);
+    expect(resolveTrayWindow(valid, "quota#2", 100)).toBeNull();
+    expect(resolveTrayWindow(valid, "slot:b", 100)?.item.used).toBe(45);
   });
 
   it("Unicode 窗口键匹配旧偏好时仍保留 BOM", () => {
     const valid = resolveValidWindows([
       { used: 10, unit: "%", plan_name: "quota" },
       { used: 45, unit: "%", plan_name: "\uFEFFquota" },
-    ]);
+    ], ["quota", "\uFEFFquota"]);
     expect(resolveTrayWindow(valid, "\u0085\uFEFFquota\u0085", 100)?.item.used).toBe(45);
   });
 

@@ -184,7 +184,6 @@ export const zh = {
   "hover.windowDefault": "本条目默认托盘显示窗口",
   "hover.windowSelect": "设为本条目默认托盘窗口",
   "hover.windowUnavailable": "此窗口暂无可显示额度",
-  "hover.windowUnstable": "临时匿名窗口不能设为默认",
   "hover.availableBalance": "可用余额",
   "hover.remainingQuota": "剩余额度",
   "hover.openMain": "打开主窗口",

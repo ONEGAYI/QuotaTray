@@ -89,7 +89,7 @@ fn window_row(usage: &Value, name: &str, field: &str, label: &str) -> Option<Usa
             .and_then(rfc3339_to_epoch_ms),
         is_valid: None,
         invalid_message: None,
-        extra: None,
+        extra: Some(super::tray_window_extra(format!("opencode:{field}"), None)),
         ..Default::default()
     })
 }

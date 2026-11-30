@@ -82,9 +82,9 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 /** 快照注入渲染：deriveProviderCardState 的 snapshot 分支（与主页真实链路同构）。 */
-function renderPanel(data: UsageData[]): string {
+function renderPanel(data: UsageData[], tray_window_ids?: string[]): string {
   ctx.snapshots = {
-    p1: { data, at: Date.UTC(2026, 8, 26, 12, 0, 0) },
+    p1: { data, tray_window_ids, at: Date.UTC(2026, 8, 26, 12, 0, 0) },
   };
   return renderToStaticMarkup(<HoverPanel />);
 }
@@ -207,8 +207,9 @@ describe("多条目列表（spec #151 / T-29）", () => {
   it("多窗口条目按 tray_window 在列表挂载同源迷你圆环，单窗口不渲染窗口锚点", () => {
     ctx.providers = [
       provider("p1", "账户甲"),
-      { ...provider("p2", "账户乙"), tray_window: "GLM Coding Plan（MCP）" },
+      { ...provider("p2", "账户乙"), tray_window: "glm:MCP" },
     ];
+    ctx.snapshots.p2.tray_window_ids = ["glm:5h", "glm:MCP"];
     const html = renderToStaticMarkup(<HoverPanel />);
     // p2 有 2 个窗口 → 仅选中的 MCP 指标行带 1 个迷你圆环（is-target-active）
     expect((html.match(/qt-hover-metric-ring/g) ?? []).length).toBe(1);
@@ -232,11 +233,11 @@ describe("默认托盘窗口呈现与单选门控", () => {
   });
 
   it("单账户模式响应 tray_window，hero 与大圆环同步切到指定窗口", () => {
-    ctx.providers = [{ ...provider("p1", "账户"), tray_window: "GLM Coding Plan（MCP）" }];
+    ctx.providers = [{ ...provider("p1", "账户"), tray_window: "glm:MCP" }];
     const html = renderPanel([
       { used: 1, unit: "%", plan_name: "GLM Coding Plan（5h）" },
       { used: 2, unit: "%", plan_name: "GLM Coding Plan（MCP）" },
-    ]);
+    ], ["glm:5h", "glm:MCP"]);
     expect(html).toContain("剩余 MCP");
     expect(html).toContain("98%");
   });

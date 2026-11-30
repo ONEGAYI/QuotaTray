@@ -84,27 +84,23 @@ fn datum_ring_input(d: &UsageData, metric: PrimaryMetric) -> RingInput {
     prefer_metric(metric, percent, balance).unwrap_or(RingInput::Empty)
 }
 
-/// 从多窗口数据取圆环输入（支持条目选定 `tray_window`）：
-/// - 先对完整 `data` 按 `quota_core::window_keys` 生成稳定窗口键（保证序数与重名消歧
-///   与历史库一致）；
-/// - 若 `tray_window` 命中可计算圆环的稳定窗口，返回该窗口输入；
-/// - 否则静默回退到第一个可用窗口（跳过 `is_valid=false` 与无值窗口）。
+/// 有显式选择则只按本次结果的窗口 ID 匹配，未命中或无法展示时返回空环。
+/// 未设置偏好时沿用自动窗口（首个有效且可计算圆环的窗口）。
 pub fn data_ring_input_for_window(
     data: &[UsageData],
+    window_ids: &[String],
     metric: PrimaryMetric,
     tray_window: Option<&str>,
 ) -> RingInput {
     if let Some(target) = tray_window.map(str::trim).filter(|s| !s.is_empty()) {
-        let keys = quota_core::window_keys(data);
-        if let Some((window, _)) = data
+        return data
             .iter()
-            .zip(keys)
-            .find(|(_, key)| key.as_deref() == Some(target))
-            && let input = datum_ring_input(window, metric)
-            && !matches!(input, RingInput::Empty)
-        {
-            return input;
-        }
+            .zip(window_ids)
+            .find_map(|(window, id)| {
+                (id == target && window.is_valid != Some(false))
+                    .then(|| datum_ring_input(window, metric))
+            })
+            .unwrap_or(RingInput::Empty);
     }
     data.iter()
         .filter(|d| d.is_valid != Some(false))
@@ -116,7 +112,7 @@ pub fn data_ring_input_for_window(
 /// 从多窗口数据取圆环输入：取第一个可用窗口（跳过 is_valid=false 与无值窗口）。
 #[cfg(test)]
 pub fn data_ring_input(data: &[UsageData], metric: PrimaryMetric) -> RingInput {
-    data_ring_input_for_window(data, metric, None)
+    data_ring_input_for_window(data, &[], metric, None)
 }
 
 /// 条目状态 → 圆环输入（支持条目选定 `tray_window`）。展示门控与菜单行/红点共用
@@ -132,7 +128,7 @@ pub fn entry_ring_input_for_window(
     }
     st.data
         .as_deref()
-        .map(|data| data_ring_input_for_window(data, metric, tray_window))
+        .map(|data| data_ring_input_for_window(data, &st.tray_window_ids, metric, tray_window))
         .unwrap_or(RingInput::Empty)
 }
 
@@ -744,10 +740,63 @@ mod tests {
         );
     }
 
-    /// 契约：data_ring_input_for_window 选窗规则——指定窗口命中且可算则返回指定窗口；
-    /// 失效窗口 / 无数据 / 未命中均静默回退首可用窗口；重名窗口按 `#2` 消歧精确命中。
     #[test]
-    fn ring_input_selects_configured_tray_window_with_fallback() {
+    fn ring_input_tracks_selected_id_without_switching_windows() {
+        let quota = |id: &str, remaining| UsageData {
+            plan_name: Some("Quota".into()),
+            unit: Some("%".into()),
+            remaining: Some(remaining),
+            extra: Some(serde_json::json!({
+                "window_key_contract": "quota-core/v1",
+                "window_key": id,
+            })),
+            ..Default::default()
+        };
+        let first = quota("quota:a", 80.0);
+        let chosen = quota("quota:b", 30.0);
+        let last = quota("quota:c", 55.0);
+        let invalid = UsageData {
+            is_valid: Some(false),
+            ..first.clone()
+        };
+        let render = |data: &[UsageData]| {
+            let sample = EntryState::from_sample(data.to_vec(), 1, None);
+            entry_ring_input_for_window(&sample, 1, PrimaryMetric::Auto, Some("quota:b"))
+        };
+        let selected = RingInput::Percent {
+            remaining_pct: 30.0,
+        };
+        assert_eq!(
+            render(&[first.clone(), chosen.clone(), last.clone()]),
+            selected
+        );
+        assert_eq!(render(&[invalid, chosen.clone(), last.clone()]), selected);
+        assert_eq!(
+            render(&[first.clone(), last.clone(), chosen.clone()]),
+            selected
+        );
+        assert_eq!(render(&[first.clone(), last.clone()]), RingInput::Empty);
+        assert_eq!(render(&[last, chosen, first]), selected);
+    }
+
+    #[test]
+    fn ring_input_does_not_reinterpret_legacy_duplicate_window_number() {
+        let quota = |remaining| UsageData {
+            plan_name: Some("Quota".into()),
+            unit: Some("%".into()),
+            remaining: Some(remaining),
+            ..Default::default()
+        };
+        let sample = EntryState::from_sample(vec![quota(30.0), quota(55.0)], 1, None);
+        assert_eq!(
+            entry_ring_input_for_window(&sample, 1, PrimaryMetric::Auto, Some("Quota#2")),
+            RingInput::Empty,
+        );
+    }
+
+    /// 失效和无额度都不能改选；只有未设偏好才自动取首个可显示窗口。
+    #[test]
+    fn ring_input_never_substitutes_another_window_for_an_explicit_id() {
         let win_5h = UsageData {
             plan_name: Some("GLM Coding Plan（5h）".into()),
             used: Some(1.0),
@@ -761,27 +810,20 @@ mod tests {
             ..Default::default()
         };
         let list = [win_5h.clone(), win_mcp.clone()];
+        let ids = ["glm:5h", "glm:mcp"].map(str::to_owned);
         assert_eq!(
-            data_ring_input_for_window(&list, PrimaryMetric::Auto, Some("GLM Coding Plan（MCP）")),
+            data_ring_input_for_window(&list, &ids, PrimaryMetric::Auto, Some("glm:mcp")),
             RingInput::Percent {
                 remaining_pct: 85.0
             }
         );
-        // 失效键 / 空白键静默回退首可用窗口（5h → 99%）
         assert_eq!(
-            data_ring_input_for_window(&list, PrimaryMetric::Auto, Some("missing")),
-            RingInput::Percent {
-                remaining_pct: 99.0
-            }
-        );
-        assert_eq!(
-            data_ring_input_for_window(&list, PrimaryMetric::Auto, Some("   ")),
+            data_ring_input_for_window(&list, &ids, PrimaryMetric::Auto, None),
             RingInput::Percent {
                 remaining_pct: 99.0
             }
         );
 
-        // 选定窗口失效或无值时回退首可用窗口
         let invalid_mcp = UsageData {
             is_valid: Some(false),
             ..win_mcp.clone()
@@ -789,12 +831,11 @@ mod tests {
         assert_eq!(
             data_ring_input_for_window(
                 &[win_5h.clone(), invalid_mcp],
+                &ids,
                 PrimaryMetric::Auto,
-                Some("GLM Coding Plan（MCP）")
+                Some("glm:mcp"),
             ),
-            RingInput::Percent {
-                remaining_pct: 99.0
-            }
+            RingInput::Empty,
         );
         let empty_mcp = UsageData {
             plan_name: Some("GLM Coding Plan（MCP）".into()),
@@ -803,39 +844,43 @@ mod tests {
         assert_eq!(
             data_ring_input_for_window(
                 &[win_5h, empty_mcp],
+                &ids,
                 PrimaryMetric::Auto,
-                Some("GLM Coding Plan（MCP）")
+                Some("glm:mcp"),
             ),
-            RingInput::Percent {
-                remaining_pct: 99.0
-            }
+            RingInput::Empty,
         );
+    }
 
-        // 重名窗口精确命中 `#2`
-        let dup1 = UsageData {
-            plan_name: Some("quota".into()),
-            used: Some(10.0),
+    #[test]
+    fn ring_input_uses_a_temporary_id_only_for_its_own_sample() {
+        let quota = |remaining| UsageData {
+            plan_name: Some("Quota".into()),
+            remaining: Some(remaining),
             unit: Some("%".into()),
             ..Default::default()
         };
-        let dup2 = UsageData {
-            plan_name: Some("quota".into()),
-            used: Some(40.0),
-            unit: Some("%".into()),
-            ..Default::default()
-        };
+        let sample = EntryState::from_sample(vec![quota(80.0), quota(30.0), quota(55.0)], 1, None);
+        let id = Some(sample.tray_window_ids[1].as_str());
         assert_eq!(
-            data_ring_input_for_window(&[dup1, dup2], PrimaryMetric::Auto, Some("quota#2")),
+            entry_ring_input_for_window(&sample, 1, PrimaryMetric::Auto, id),
             RingInput::Percent {
-                remaining_pct: 60.0
-            }
+                remaining_pct: 30.0
+            },
+        );
+        // 即使两份结果的时间戳相同，也不能跨采样按序号命中。
+        let refreshed =
+            EntryState::from_sample(vec![quota(80.0), quota(55.0), quota(30.0)], 1, None);
+        assert_eq!(
+            entry_ring_input_for_window(&refreshed, 1, PrimaryMetric::Auto, id),
+            RingInput::Empty,
         );
     }
 
     #[test]
     fn ring_input_prefers_stable_tray_window_over_ephemeral_collision() {
         let window_key = "Antigravity::gemini::week";
-        let data = [
+        let data = vec![
             UsageData {
                 plan_name: Some(window_key.into()),
                 ephemeral_identity: Some(true),
@@ -854,14 +899,15 @@ mod tests {
                 ..Default::default()
             },
         ];
+        let sample = EntryState::from_sample(data, 1, None);
         assert_eq!(
-            data_ring_input_for_window(&data, PrimaryMetric::Auto, Some(window_key)),
+            entry_ring_input_for_window(&sample, 1, PrimaryMetric::Auto, Some(window_key)),
             RingInput::Percent {
                 remaining_pct: 80.0
             }
         );
         assert_eq!(
-            data_ring_input_for_window(&data, PrimaryMetric::Auto, None),
+            entry_ring_input_for_window(&sample, 1, PrimaryMetric::Auto, None),
             RingInput::Percent {
                 remaining_pct: 25.0
             }
@@ -953,7 +999,7 @@ mod tests {
         let st = EntryState {
             data: Some(vec![both]),
             at: Some(now - 60_000),
-            error: None,
+            ..Default::default()
         };
         assert_eq!(
             entry_ring_input(&st, now, PrimaryMetric::Amount),
@@ -975,7 +1021,7 @@ mod tests {
         let good = EntryState {
             data: Some(vec![balance_data(180.0)]),
             at: Some(now - 60_000),
-            error: None,
+            ..Default::default()
         };
         assert_eq!(
             entry_ring_input(&good, now, PrimaryMetric::Auto),

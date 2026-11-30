@@ -780,7 +780,7 @@ mod tests {
         EntryState {
             data: Some(data),
             at: Some(at),
-            error: None,
+            ..Default::default()
         }
     }
 
@@ -1267,6 +1267,7 @@ mod tests {
                 message: "timeout".into(),
                 detail: None,
             }),
+            ..Default::default()
         };
         assert_both(
             "X",
@@ -1292,6 +1293,7 @@ mod tests {
                 message: "timeout".into(),
                 detail: None,
             }),
+            ..Default::default()
         };
         assert_both(
             "X",
@@ -1358,6 +1360,7 @@ mod tests {
                 message: "HTTP 401: Unauthorized".into(),
                 detail: None,
             }),
+            ..Default::default()
         };
         assert_both(
             "X",

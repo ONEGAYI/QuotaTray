@@ -76,9 +76,8 @@ pub struct ProviderEntry {
     /// 文件生命周期。旧配置无此字段天然兼容。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
-    /// 托盘默认显示窗口键（多窗口条目时指定托盘圆环/悬停面板默认展示哪个窗口；
-    /// 键格式与 `history::window_keys` 一致，含重名 `#2` 消歧）。
-    /// None = 回退首个可算圆环的有效窗口；匹配不到时静默回退而不覆写。
+    /// 托盘圆环与悬停面板选中的窗口 ID，独立于历史窗口键。
+    /// None = 自动展示首个可用窗口；已选 ID 不可用时显示空环并保留偏好。
     /// 旧配置无此字段天然兼容，随配置迁移包往返保留。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tray_window: Option<String>,
@@ -302,7 +301,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 契约：tray_window 为可选托盘默认窗口键——旧配置（无该字段）解析为
+    /// 契约：tray_window 为可选托盘窗口 ID——旧配置（无该字段）解析为
     /// None，None 序列化时省略，有值时序列化与磁盘往返保真。
     #[test]
     fn tray_window_field_compat() {
