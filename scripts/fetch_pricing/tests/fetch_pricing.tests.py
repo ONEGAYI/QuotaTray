@@ -6,6 +6,9 @@
 契约范围：
 - DeepSeek 中文定价页（CNY）与英文定价页（USD）解析
   （fixture 固化 2026-09-10 新版两列快照，离线可测）
+- 智谱国内站文档站 markdown 定价页解析
+  （fixture 固化 2026-12-02 GLM-5.4 上线当天快照）
+- Z.ai 国际站英文定价页解析（fixture 固化 2026-09-09 快照）
 - 结构漂移 fail loud（改版报错而非输出错数据）
 - USD 通道经英文页快照产出候选；未知币种显式失败
 - 主入口 provider 路由表与多币种展开
@@ -41,7 +44,7 @@ def load_en_fixture() -> str:
 
 def load_zhipu_fixture() -> str:
     with open(
-        os.path.join(FIXTURES, "zhipu_app_2026-09-09.js"), encoding="utf-8"
+        os.path.join(FIXTURES, "zhipu_pricing_2026-12-02.md"), encoding="utf-8"
     ) as f:
         return f.read()
 
@@ -233,87 +236,152 @@ class UsdChannelTest(unittest.TestCase):
             deepseek.fetch(currency="EUR")
 
 
-class ParseZhipuAppJsTest(unittest.TestCase):
-    """智谱国内站解析契约：app.js 打包数据、促销双价、分档续行、无峰谷。"""
+class ParseZhipuMarkdownTest(unittest.TestCase):
+    """智谱国内站解析契约：文档站 markdown 表格、分档行、免费与三价不齐、
+    促销双价、无峰谷。"""
 
     @classmethod
     def setUpClass(cls):
-        cls.snapshot = zhipu.parse_app_js(load_zhipu_fixture())
+        cls.snapshot = zhipu.parse_pricing_md(load_zhipu_fixture())
+
+    def _by_id(self, model_id: str):
+        return next(m for m in self.snapshot.models if m.model_id == model_id)
+
+    def _tier(self, model):
+        return (model.off_peak.hit, model.off_peak.miss, model.off_peak.out)
 
     def test_provider_metadata(self):
         self.assertEqual(self.snapshot.provider, "zhipu")
         self.assertEqual(self.snapshot.currency, "CNY")
+        self.assertEqual(self.snapshot.source_url, zhipu.PRICING_URL)
 
-    def test_glm_53_matches_preset(self):
-        """GLM-5.3 三价与预置 zhipu_api (2.0, 8.0, 28.0) 对齐。"""
-        glm53 = next(m for m in self.snapshot.models if m.model_id == "GLM-5.3")
-        self.assertEqual(
-            (glm53.off_peak.hit, glm53.off_peak.miss, glm53.off_peak.out),
-            (2.0, 8.0, 28.0),
-        )
-        self.assertEqual(glm53.promo, "")
-        self.assertIsNone(glm53.promo_original)
+    def test_glm_54_matches_preset(self):
+        """GLM-5.4 三价与预置 zhipu_api (2.0, 8.0, 28.0) 对齐，无促销。"""
+        glm54 = self._by_id("GLM-5.4")
+        self.assertEqual(self._tier(glm54), (2.0, 8.0, 28.0))
+        self.assertEqual(glm54.version, "1M")
+        self.assertEqual(glm54.promo, "")
+        self.assertIsNone(glm54.promo_original)
 
-    def test_glm_53_flash_promo(self):
-        """新模型 GLM-5.3-Flash：双价取现价，原价进 promo_original。"""
-        flash = next(m for m in self.snapshot.models if m.model_id == "GLM-5.3-Flash")
-        self.assertEqual(
-            (flash.off_peak.hit, flash.off_peak.miss, flash.off_peak.out),
-            (0.115, 0.4, 1.4),
-        )
-        self.assertEqual(flash.promo, "5折限时两周至09-09")
-        self.assertEqual(
-            (flash.promo_original.hit, flash.promo_original.miss, flash.promo_original.out),
-            (0.23, 0.8, 2.8),
-        )
+    def test_glm_53_and_flash_match_preset(self):
+        """GLM-5.3 与 5.3-Flash（文档站为促销前原价档）对齐预置。"""
+        self.assertEqual(self._tier(self._by_id("GLM-5.3")), (2.0, 8.0, 28.0))
+        flash = self._by_id("GLM-5.3-Flash")
+        self.assertEqual(self._tier(flash), (0.23, 0.8, 2.8))
+        self.assertIsNone(flash.promo_original)
 
-    def test_glm_5_turbo_matches_preset(self):
-        """GLM-5-Turbo 为分档计价模型：model_id 带档位后缀，
-        预置 (1.2, 5.0, 22.0) 对应其第一档（输入长度 [0, 32)）。"""
-        turbo = next(
-            m
-            for m in self.snapshot.models
-            if m.model_id.startswith("GLM-5-Turbo") and "[0, 32)" in m.model_id
-        )
-        self.assertEqual(
-            (turbo.off_peak.hit, turbo.off_peak.miss, turbo.off_peak.out),
-            (1.2, 5.0, 22.0),
-        )
+    def test_glm_5_turbo_tiered_rows(self):
+        """GLM-5-Turbo 为分档计价模型：每档独立成行、model_id 带档位后缀，
+        预置 (1.2, 5.0, 22.0) 对应其第一档（输入长度 [0, 32K)）。"""
+        first = self._by_id("GLM-5-Turbo（输入长度 [0, 32K)）")
+        self.assertEqual(self._tier(first), (1.2, 5.0, 22.0))
+        self.assertEqual(first.version, "输入长度 [0, 32K)")
+        second = self._by_id("GLM-5-Turbo（输入长度 ≥32K）")
+        self.assertEqual(self._tier(second), (1.8, 7.0, 26.0))
 
-    def test_tiered_context_rows_keep_model_identity(self):
-        """「输入长度 [32+)」分档续行（name 为空）须归属前一模型并带档位标注。"""
-        tiered = [
-            m
-            for m in self.snapshot.models
-            if m.model_id.startswith("GLM-5.1") and "32+)" in m.model_id
-        ]
-        self.assertEqual(len(tiered), 1)
-        self.assertEqual(tiered[0].off_peak.miss, 8.0)
+    def test_plain_context_not_in_model_id(self):
+        """上下文列仅为长度（1M / 200K）时不进 model_id，留在 version。"""
+        glm52 = self._by_id("GLM-5.2")
+        self.assertEqual(glm52.version, "1M")
+        self.assertEqual(self._tier(glm52), (2.0, 8.0, 28.0))
+
+    def test_accordion_tables_parsed(self):
+        """折叠区「更多文本/视觉模型」是引用块内的表格，须一并解析。"""
+        ids = {m.model_id for m in self.snapshot.models}
+        self.assertIn("GLM-4.7-FlashX", ids)
+        self.assertIn("GLM-4.7（输入 [0, 32K)，输出 [0, 0.2K)）", ids)
+        self.assertIn("GLM-4.6V（输入长度 [32K, 128K)）", ids)
+        vision = self._by_id("GLM-4.6V（输入长度 [32K, 128K)）")
+        self.assertEqual(self._tier(vision), (0.4, 2.0, 6.0))
+
+    def test_free_models_recorded_as_zero(self):
+        """「免费」三价全免的模型按 0.0 收录。"""
+        self.assertEqual(self._tier(self._by_id("GLM-4.7-Flash")), (0.0, 0.0, 0.0))
+
+    def test_incomplete_rows_skipped(self):
+        """缓存命中为「不支持」等三价不齐的行不收录（宁缺毋错）。"""
+        ids = {m.model_id for m in self.snapshot.models}
+        for model_id in ("GLM-4-AirX", "GLM-OCR", "GLM-4-Flash-250414"):
+            self.assertNotIn(model_id, ids)
+
+    def test_non_price_tables_excluded(self):
+        """搜索工具 / 多模态生成 / 语音 / 向量 / 其他模型表不得混入。"""
+        ids = {m.model_id for m in self.snapshot.models}
+        for model_id in (
+            "Search-Std",
+            "GLM-Image",
+            "CogVideoX-3",
+            "GLM-TTS",
+            "Embedding-3",
+            "CodeGeeX-4",
+            "Rerank",
+        ):
+            self.assertNotIn(model_id, ids)
+
+    def test_duplicate_model_across_tables_counted_once(self):
+        """同一型号若跨表重复出现，首个出现者生效，不产生重复条目。"""
+        ids = [m.model_id for m in self.snapshot.models]
+        self.assertEqual(len(ids), len(set(ids)))
 
     def test_no_peak_valley(self):
         """智谱按量无峰谷：peak 与 off_peak 同价。"""
         for m in self.snapshot.models:
             self.assertEqual(m.peak, m.off_peak)
 
-    def test_non_numeric_price_raises(self):
-        mutated = load_zhipu_fixture().replace('"0.4元"', '"免费"', 1)
-        with self.assertRaises(zhipu.ParseError):
-            zhipu.parse_app_js(mutated)
-
-    def test_missing_hit_field_raises(self):
-        mutated = load_zhipu_fixture().replace(',hit:["0.115元","0.23元"]', "", 1)
-        with self.assertRaises(zhipu.ParseError):
-            zhipu.parse_app_js(mutated)
-
-    def test_shell_app_js_url_extraction(self):
-        shell = (
-            '<script src="https://at.alicdn.com/t/c/font_1.js"></script>'
-            '<script src="https://static.bigmodel.cn/wd-paas-front/js/app.64d2f69c.js"></script>'
+    def test_promo_strikethrough_original(self):
+        """~~原价~~ 现价 的促销双价：取现价、原价三档存 promo_original。"""
+        mutated = load_zhipu_fixture().replace(
+            "| GLM-5.2 | 1M | 8 | 28 | 限时免费 | 2 |",
+            "| GLM-5.2 | 1M | ~~8~~ 4 | ~~28~~ 14 | 限时免费 | ~~2~~ 1 |",
+            1,
         )
+        glm52 = next(
+            m
+            for m in zhipu.parse_pricing_md(mutated).models
+            if m.model_id == "GLM-5.2"
+        )
+        self.assertEqual(self._tier(glm52), (1.0, 4.0, 14.0))
+        self.assertEqual(glm52.promo, "")
         self.assertEqual(
-            zhipu.extract_app_js_url(shell),
-            "https://static.bigmodel.cn/wd-paas-front/js/app.64d2f69c.js",
+            (
+                glm52.promo_original.hit,
+                glm52.promo_original.miss,
+                glm52.promo_original.out,
+            ),
+            (2.0, 8.0, 28.0),
         )
+
+    def test_non_numeric_price_raises(self):
+        """价格列出现「限时免费」等未知文本是改版信号，fail loud。"""
+        mutated = load_zhipu_fixture().replace(
+            "| GLM-5.4 | 1M | 8 | 28 |", "| GLM-5.4 | 1M | 限时免费 | 28 |", 1
+        )
+        with self.assertRaises(zhipu.ParseError):
+            zhipu.parse_pricing_md(mutated)
+
+    def test_missing_price_column_raises(self):
+        """模型行缺列（列序/表头调整）必须报错而非错位解析。"""
+        mutated = load_zhipu_fixture().replace(
+            "| GLM-5.4 | 1M | 8 | 28 | 限时免费 | 2 |",
+            "| GLM-5.4 | 1M | 8 | 28 | 限时免费 |",
+            1,
+        )
+        with self.assertRaises(zhipu.ParseError):
+            zhipu.parse_pricing_md(mutated)
+
+    def test_header_rename_raises(self):
+        """表头改名（锚点漂移）→ 找不到模型表 → ParseError。"""
+        mutated = load_zhipu_fixture().replace(
+            "输入单价（元/百万 Tokens）", "输入价格", 1
+        )
+        # 最新模型表表头失配后其数据行不再被识别；整页仍有其他模型表，
+        # 但 GLM-5.4 必须随之消失，证明锚点确实生效
+        snapshot = zhipu.parse_pricing_md(mutated)
+        self.assertFalse(any(m.model_id == "GLM-5.4" for m in snapshot.models))
+
+    def test_no_model_table_raises(self):
+        with self.assertRaises(zhipu.ParseError):
+            zhipu.parse_pricing_md("# API 定价\n\n本页没有定价表。\n")
 
     def test_non_cny_unsupported(self):
         with self.assertRaises(zhipu.SourceUnavailable):

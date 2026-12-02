@@ -19,8 +19,8 @@
 ------
 - deepseek：中文定价页（CNY）+ 英文定价页（USD，2026-09-10 从断供
   恢复）。Docusaurus SSG 直出，内容关键词锚点解析，双币按序产出。
-- zhipu：智谱国内站（CNY）。定价页为 Vue SPA，价格静态打包在主 bundle
-  app.js 内——抓取链 = 壳 → app.<hash>.js → 对象字面量字段锚点解析。
+- zhipu：智谱国内站（CNY）。文档站定价页 markdown 直出（页面地址加
+  .md），表头形态锚点解析（模型名称/上下文/输入单价/输出单价）。
 - zai：Z.ai 国际站（USD）。SSG 直出，表头形态锚点（Model/Input/Cached
   Input），<del> 划线原价识别。
 - 限时促销双价：现价进主档、原价三档存 promo_original、文案存 promo。
