@@ -5634,7 +5634,7 @@ mod tests {
         for id in ["zhipu_api", "zai_api"] {
             let m = metas.iter().find(|m| m.id == id).unwrap();
             let p = m.pricing.as_ref().unwrap();
-            assert_eq!(p.default_model, "glm-5.3");
+            assert_eq!(p.default_model, "glm-5.4");
             assert!(
                 p.models.iter().all(|model| {
                     serde_json::to_value(model).unwrap()["plan"] == "pay_as_you_go"

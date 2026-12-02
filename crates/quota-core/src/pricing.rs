@@ -399,7 +399,8 @@ pub fn preset_with_currency(native_id: &str, currency: &str) -> Option<PresetPro
 ///   官方英文定价页路由故障暂维持 8·23 旧值，待修复后核实。
 /// - 智谱 GLM-5.3-Flash 为限时促销新模型，预置取促销前原价档；
 ///   国际站已无 GLM-5-Turbo（随官网撤除），国内 5-Turbo 为输入长度
-///   阶梯价、预置取基础档（<32K）。Coding Plan 订阅积分制高峰 =
+///   阶梯价、预置取基础档（<32K）；GLM-5.4（2026-12-02 API 上线）
+///   两站与 5.3 同价，为各套默认模型。Coding Plan 订阅积分制高峰 =
 ///   工作日 14:00–18:00，倍率口径以官网权益说明为准。
 pub fn preset(native_id: &str) -> Option<PresetProvider> {
     let catalog = crate::pricing_catalog::bundled_catalog();
@@ -1223,7 +1224,8 @@ mod tests {
 
     /// 契约：新平台预置数据逐字锁定（官网 2026-08-23 抓取，改价须核对官网）。
     /// Kimi 定价页 platform.kimi.com（CNY）/ platform.kimi.ai（USD）；
-    /// 智谱 open.bigmodel.cn/pricing（SPA 实抓）/ docs.z.ai（USD）。
+    /// 智谱 docs.bigmodel.cn 定价页（CNY，GLM-5.4 于 2026-12-02 核对）/
+    /// docs.z.ai（USD）。
     /// 整 Vec 对比：任何模型/字段的手滑都会击穿本测试。
     #[test]
     fn new_provider_presets_snapshot() {
@@ -1255,23 +1257,24 @@ mod tests {
             ]
         );
 
-        // 智谱国内：GLM-5.3 / 5.3-Flash（原价档）/ 5.2 / 5-Turbo（基础档）
+        // 智谱国内：GLM-5.4 / 5.3 / 5.3-Flash（原价档）/ 5.2 / 5-Turbo（基础档）
         // + Coding Plan 订阅项
         let p = preset("zhipu").unwrap();
         assert_eq!(p.currency, "CNY");
         assert_eq!(p.timezone_offset_minutes, 480);
         assert!(p.windows.is_empty(), "智谱按量无峰谷（平台级恒空闲）");
-        assert_eq!(p.default_model, "glm-5.3");
+        assert_eq!(p.default_model, "glm-5.4");
         assert_eq!(
-            p.models[..4],
+            p.models[..5],
             [
+                flat_payg("glm-5.4", "GLM-5.4", (2.0, 8.0, 28.0)),
                 flat_payg("glm-5.3", "GLM-5.3", (2.0, 8.0, 28.0)),
                 flat_payg("glm-5.3-flash", "GLM-5.3-Flash", (0.23, 0.8, 2.8)),
                 flat_payg("glm-5.2", "GLM-5.2", (2.0, 8.0, 28.0)),
                 flat_payg("glm-5-turbo", "GLM-5-Turbo", (1.2, 5.0, 22.0)),
             ]
         );
-        let coding = &p.models[4];
+        let coding = &p.models[5];
         assert_eq!(coding.id, "coding-plan");
         assert_eq!(coding.display, "GLM Coding Plan（订阅积分）");
         assert_eq!(coding.plan, PlanKind::Subscription);
@@ -1284,29 +1287,30 @@ mod tests {
             Some(&[peak_window_workday("14:00", "18:00")][..]),
             "Coding Plan 高峰 = 工作日 14:00–18:00"
         );
-        assert_eq!(p.models.len(), 5, "不应有第 6 个模型");
+        assert_eq!(p.models.len(), 6, "不应有第 7 个模型");
 
-        // Z.ai：美元价（5.3 与 5.2 同价，5.3-Flash 取原价档）+ 同款订阅项；
+        // Z.ai：美元价（5.4、5.3 与 5.2 同价，5.3-Flash 取原价档）+ 同款订阅项；
         // GLM-5-Turbo 已随国际站下架撤除（2026-09-09 核实）
         let p = preset("zai").unwrap();
         assert_eq!(p.currency, "USD");
         assert_eq!(p.timezone_offset_minutes, 480);
-        assert_eq!(p.default_model, "glm-5.3");
+        assert_eq!(p.default_model, "glm-5.4");
         assert_eq!(
-            p.models[..3],
+            p.models[..4],
             [
+                flat_payg("glm-5.4", "GLM-5.4", (0.26, 1.4, 4.4)),
                 flat_payg("glm-5.3", "GLM-5.3", (0.26, 1.4, 4.4)),
                 flat_payg("glm-5.3-flash", "GLM-5.3-Flash", (0.03, 0.15, 0.50)),
                 flat_payg("glm-5.2", "GLM-5.2", (0.26, 1.4, 4.4)),
             ]
         );
         assert!(!p.models.iter().any(|m| m.id == "glm-5-turbo"));
-        assert_eq!(p.models[3].plan, PlanKind::Subscription);
+        assert_eq!(p.models[4].plan, PlanKind::Subscription);
         assert_eq!(
-            p.models[3].windows,
+            p.models[4].windows,
             Some(vec![peak_window_workday("14:00", "18:00")])
         );
-        assert_eq!(p.models.len(), 4);
+        assert_eq!(p.models.len(), 5);
 
         // 无峰谷预置的平台
         assert!(preset("siliconflow").is_none());
@@ -1335,15 +1339,15 @@ mod tests {
     }
 
     /// 契约：智谱/Z.ai 通用 API Provider 只提供按量模型，不混入
-    /// Coding Plan 订阅项；两站分别使用 CNY/USD。国内含 5.3-Flash 共
-    /// 4 档，国际撤 5-Turbo 后含 5.3-Flash 共 3 档。
+    /// Coding Plan 订阅项；两站分别使用 CNY/USD。国内含 5.4 共
+    /// 5 档，国际撤 5-Turbo 后含 5.4 共 4 档。
     #[test]
     fn zhipu_metered_presets_only_contain_payg_models() {
-        for (id, currency, expect_len) in [("zhipu_api", "CNY", 4usize), ("zai_api", "USD", 3)] {
+        for (id, currency, expect_len) in [("zhipu_api", "CNY", 5usize), ("zai_api", "USD", 4)] {
             let p = preset(id).unwrap();
             assert_eq!(p.native_id, id);
             assert_eq!(p.currency, currency);
-            assert_eq!(p.default_model, "glm-5.3");
+            assert_eq!(p.default_model, "glm-5.4");
             assert_eq!(p.models.len(), expect_len);
             assert!(
                 p.models
@@ -1359,6 +1363,70 @@ mod tests {
         assert!(!zai.models.iter().any(|m| m.id == "glm-5-turbo"));
         assert!(zhipu.models.iter().any(|m| m.id == "glm-5.3-flash"));
         assert!(zai.models.iter().any(|m| m.id == "glm-5.3-flash"));
+    }
+
+    /// 契约：智谱两站四套的 GLM-5.4 档——2026-12-02 API 上线当天登记，
+    /// 三价与 GLM-5.3 相同（按量无峰谷）、作套内默认模型，并带官方定价页
+    /// 来源与核验日期（国内档核验自文档站定价页，SPA 主 bundle 已无价格块）。
+    #[test]
+    fn zhipu_glm_54_entries_carry_sources_and_verification() {
+        use crate::pricing_catalog::{ModelStatus, bundled_catalog, find_suite};
+
+        let cat = bundled_catalog();
+        for (native_id, currency, prices, source) in [
+            (
+                "zhipu",
+                "CNY",
+                (2.0, 8.0, 28.0),
+                "https://docs.bigmodel.cn/cn/guide/start/pricing",
+            ),
+            (
+                "zhipu_api",
+                "CNY",
+                (2.0, 8.0, 28.0),
+                "https://docs.bigmodel.cn/cn/guide/start/pricing",
+            ),
+            (
+                "zai",
+                "USD",
+                (0.26, 1.4, 4.4),
+                "https://docs.z.ai/guides/overview/pricing",
+            ),
+            (
+                "zai_api",
+                "USD",
+                (0.26, 1.4, 4.4),
+                "https://docs.z.ai/guides/overview/pricing",
+            ),
+        ] {
+            let suite = find_suite(cat, native_id, Some(currency)).unwrap();
+            let model = suite
+                .models
+                .iter()
+                .find(|m| m.id == "glm-5.4")
+                .unwrap_or_else(|| panic!("{native_id} 应含 GLM-5.4"));
+            assert_eq!(model.display, "GLM-5.4");
+            assert_eq!(model.plan, PlanKind::PayAsYouGo);
+            assert_eq!(model.status, ModelStatus::Active);
+            let expect = (Some(prices.0), Some(prices.1), Some(prices.2));
+            for tier in [model.peak.as_ref(), model.off_peak.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                assert_eq!(
+                    (tier.cache_hit_input, tier.cache_miss_input, tier.output),
+                    expect,
+                    "{native_id} GLM-5.4 三价与 GLM-5.3 相同且无峰谷"
+                );
+            }
+            assert_eq!(
+                suite.default_model.as_deref(),
+                Some("glm-5.4"),
+                "{native_id} 默认模型跟随新旗舰"
+            );
+            assert_eq!(model.verified_at.as_deref(), Some("2026-12-02"));
+            assert_eq!(model.source_urls, vec![source.to_string()]);
+        }
     }
 
     /// 契约：DeepSeek 单站双币——余额 API 的 currency 决定取哪套预置；

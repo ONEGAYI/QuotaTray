@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "revision": 2,
-  "published_at": "2026-09-10",
+  "revision": 20261202001,
+  "published_at": "2026-12-02",
   "providers": [
     {
       "native_id": "deepseek",
@@ -248,8 +248,20 @@
           "currency": "CNY",
           "timezone_offset_minutes": 480,
           "windows": [],
-          "default_model": "glm-5.3",
+          "default_model": "glm-5.4",
           "models": [
+            {
+              "id": "glm-5.4",
+              "display": "GLM-5.4",
+              "plan": "pay_as_you_go",
+              "windows": null,
+              "peak": { "cache_hit_input": 2.0, "cache_miss_input": 8.0, "output": 28.0 },
+              "off_peak": { "cache_hit_input": 2.0, "cache_miss_input": 8.0, "output": 28.0 },
+              "status": "active",
+              "source_urls": ["https://docs.bigmodel.cn/cn/guide/start/pricing"],
+              "verified_at": "2026-12-02",
+              "retired_at": null
+            },
             {
               "id": "glm-5.3",
               "display": "GLM-5.3",
@@ -324,8 +336,20 @@
           "currency": "CNY",
           "timezone_offset_minutes": 480,
           "windows": [],
-          "default_model": "glm-5.3",
+          "default_model": "glm-5.4",
           "models": [
+            {
+              "id": "glm-5.4",
+              "display": "GLM-5.4",
+              "plan": "pay_as_you_go",
+              "windows": null,
+              "peak": { "cache_hit_input": 2.0, "cache_miss_input": 8.0, "output": 28.0 },
+              "off_peak": { "cache_hit_input": 2.0, "cache_miss_input": 8.0, "output": 28.0 },
+              "status": "active",
+              "source_urls": ["https://docs.bigmodel.cn/cn/guide/start/pricing"],
+              "verified_at": "2026-12-02",
+              "retired_at": null
+            },
             {
               "id": "glm-5.3",
               "display": "GLM-5.3",
@@ -386,8 +410,20 @@
           "currency": "USD",
           "timezone_offset_minutes": 480,
           "windows": [],
-          "default_model": "glm-5.3",
+          "default_model": "glm-5.4",
           "models": [
+            {
+              "id": "glm-5.4",
+              "display": "GLM-5.4",
+              "plan": "pay_as_you_go",
+              "windows": null,
+              "peak": { "cache_hit_input": 0.26, "cache_miss_input": 1.4, "output": 4.4 },
+              "off_peak": { "cache_hit_input": 0.26, "cache_miss_input": 1.4, "output": 4.4 },
+              "status": "active",
+              "source_urls": ["https://docs.z.ai/guides/overview/pricing"],
+              "verified_at": "2026-12-02",
+              "retired_at": null
+            },
             {
               "id": "glm-5.3",
               "display": "GLM-5.3",
@@ -450,8 +486,20 @@
           "currency": "USD",
           "timezone_offset_minutes": 480,
           "windows": [],
-          "default_model": "glm-5.3",
+          "default_model": "glm-5.4",
           "models": [
+            {
+              "id": "glm-5.4",
+              "display": "GLM-5.4",
+              "plan": "pay_as_you_go",
+              "windows": null,
+              "peak": { "cache_hit_input": 0.26, "cache_miss_input": 1.4, "output": 4.4 },
+              "off_peak": { "cache_hit_input": 0.26, "cache_miss_input": 1.4, "output": 4.4 },
+              "status": "active",
+              "source_urls": ["https://docs.z.ai/guides/overview/pricing"],
+              "verified_at": "2026-12-02",
+              "retired_at": null
+            },
             {
               "id": "glm-5.3",
               "display": "GLM-5.3",
