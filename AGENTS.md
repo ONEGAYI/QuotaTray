@@ -272,10 +272,10 @@ QuotaTray/
 │   │   │   ├── deepseek.py # DeepSeek 中文定价页抓取组件
 │   │   │   ├── model.py    # 通用数据结构与异常
 │   │   │   ├── zai.py      # Z.ai 国际站定价页抓取组件
-│   │   │   └── zhipu.py    # 智谱国内站 app.js 价格解析组件
+│   │   │   └── zhipu.py    # 智谱文档站定价页解析组件
 │   │   └── tests/           # 契约测试与快照
 │   │       ├── fetch_pricing.tests.py # 抓取契约测试
-│   │       └── fixtures/…             # 官网页 HTML 固化快照
+│   │       └── fixtures/…             # 官网定价页固化快照
 │   ├── package.ps1             # 一键发布资产打包脚本
 │   ├── package.tests.ps1       # 打包脚本契约测试
 │   ├── release-notes.ps1       # Release notes 组装脚本
