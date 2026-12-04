@@ -1445,7 +1445,7 @@ async fn query_via_cdp(
     let mut saw_not_ready: Option<String> = None;
     let mut saw_region_unavailable = false;
 
-    // 两地址族独立核验并为 IPv6 保留固定预算份额，避免 IPv4 多次超时先耗尽 provider 的 12 秒总预算（#4）
+    // 两地址族独立核验并为 IPv6 保留固定预算份额，避免 IPv4 多次超时先耗尽本路径的剩余预算（#4）
     for (idx, probe_host) in ["127.0.0.1", "[::1]"].into_iter().enumerate() {
         let now = tokio::time::Instant::now();
         if now >= cand_deadline {
@@ -12341,7 +12341,7 @@ mod tests {
         }
         assert_eq!(completed_at - entered_at, Duration::from_secs(12));
         let res_b = res_b
-            .expect("B 排队等待后必须在 12 秒总预算内受控收口")
+            .expect("B 排队等待后不得被 15 秒外层超时取消")
             .expect("B 回退超时必须保留已确认停用哨兵而非报错丢失");
         assert_eq!(res_b[0].is_valid, Some(false));
         assert_eq!(
