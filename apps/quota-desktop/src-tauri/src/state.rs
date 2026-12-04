@@ -922,25 +922,13 @@ pub fn reconcile_proxy_from_disk(state: &AppState) -> bool {
 /// 按代理主机/端口构造双通道查询引擎：直连通道恒在，代理通道仅在配了
 /// 全局网络代理端口时装配（条目 use_proxy 决定路由，未配端口而条目
 /// 开代理 → 引擎路由层确定性引导）。主机缺省回退 127.0.0.1（桌面本机
-/// 代理语义；Android 经主机字段指向电脑等远程代理）。查询通道客户端的
-/// HTTP 栈兜底由 `ReqwestHttpClient::new_query_channel` 固化，业务超时
-/// 由引擎按查询路径分档。
+/// 代理语义；Android 经主机字段指向电脑等远程代理）。
 pub(crate) fn build_engine(
     proxy_host: Option<&str>,
     proxy_port: Option<u16>,
 ) -> Result<QueryEngine, quota_core::http::HttpError> {
-    let direct = quota_core::http::ReqwestHttpClient::new_query_channel(None)?;
-    let proxied = match quota_core::update::proxy_url_of_host(proxy_host, proxy_port).as_deref() {
-        Some(url) => Some(quota_core::http::ReqwestHttpClient::new_query_channel(
-            Some(url),
-        )?),
-        None => None,
-    };
-    Ok(QueryEngine::with_proxied(
-        std::sync::Arc::new(direct),
-        proxied.map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn quota_core::http::HttpClient>),
-        quota_core::DEFAULT_TIMEOUT,
-    ))
+    let proxy = quota_core::update::proxy_url_of_host(proxy_host, proxy_port);
+    QueryEngine::with_query_channels(proxy.as_deref(), quota_core::DEFAULT_TIMEOUT)
 }
 
 impl AppState {

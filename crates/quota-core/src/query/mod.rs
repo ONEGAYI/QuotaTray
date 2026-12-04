@@ -56,12 +56,9 @@ pub(crate) const OUTER_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 /// 「antigravity + prefer_antigravity_cli」分支的外层超时：provider 的单次总
 /// 预算（官方 CLI 30 秒 + 桌面兜底份额 8 秒）加 [`OUTER_TIMEOUT_MARGIN`]——
 /// 外层必须盖过它，否则 CLI 预算被外层先一步截断、桌面兜底拿不到份额。
-pub(crate) const ANTIGRAVITY_CLI_TIMEOUT: Duration =
-    match provider::CLI_FALLBACK_QUERY_BUDGET.checked_add(OUTER_TIMEOUT_MARGIN) {
-        Some(total) => total,
-        // 两个常量相加，溢出只可能是改错了数量级
-        None => panic!("engine outer timeout overflows"),
-    };
+pub(crate) const ANTIGRAVITY_CLI_TIMEOUT: Duration = Duration::from_secs(
+    provider::CLI_FALLBACK_QUERY_BUDGET.as_secs() + OUTER_TIMEOUT_MARGIN.as_secs(),
+);
 
 /// HTTP 栈兜底超时：`reqwest::Client` 的整请求超时（从发起到读完响应体）。
 /// 恒取引擎各路径超时的最大值——查询用的客户端一律以它构造（见
@@ -144,15 +141,31 @@ impl QueryEngine {
         }
     }
 
-    /// 生产默认构造：reqwest 查询通道客户端（HTTP 栈兜底见
-    /// [`ReqwestHttpClient::new_query_channel`]）+ [`DEFAULT_TIMEOUT`] 业务超时。
-    /// 自备客户端的装配方（[`Self::new`] / [`Self::with_proxied`]）同样用
-    /// `new_query_channel` 构造查询通道。
+    /// 生产默认构造：直连查询通道 + [`DEFAULT_TIMEOUT`] 业务超时。需要代理
+    /// 通道的装配方用 [`Self::with_query_channels`]。
+    pub fn with_default_client() -> Result<Self, crate::http::HttpError> {
+        Self::with_query_channels(None, DEFAULT_TIMEOUT)
+    }
+
+    /// 双通道生产装配：直连通道恒在；给了全局代理 URL 时再装配代理通道
+    /// （条目 `use_proxy` 决定路由）。两条通道的客户端都走
+    /// [`ReqwestHttpClient::new_query_channel`]，HTTP 栈兜底由此固化——桌面、
+    /// CLI 的装配方只传代理 URL，不自行选择构造函数。`timeout` 是业务超时，
+    /// 引擎按查询路径分档、各档以它为下限。
     ///
     /// 引擎应全局复用单个实例——reqwest Client 内部持有连接池与 DNS 缓存。
-    pub fn with_default_client() -> Result<Self, crate::http::HttpError> {
-        let http = ReqwestHttpClient::new_query_channel(None)?;
-        Ok(Self::new(Arc::new(http), DEFAULT_TIMEOUT))
+    pub fn with_query_channels(
+        proxy: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Self, crate::http::HttpError> {
+        let direct = Arc::new(ReqwestHttpClient::new_query_channel(None)?);
+        let proxied =
+            match proxy {
+                Some(url) => Some(Arc::new(ReqwestHttpClient::new_query_channel(Some(url))?)
+                    as Arc<dyn HttpClient>),
+                None => None,
+            };
+        Ok(Self::with_proxied(direct, proxied, timeout))
     }
 
     /// 按条目的代理开关选择通道：本机回环客户端平台始终直连且不受
@@ -860,24 +873,15 @@ mod tests {
         assert_eq!(query_path_timeout(&cli_first, generous, false), generous);
 
         // 模板 / 脚本不属于 CLI 路径
-        let template: crate::TemplateConfig = serde_json::from_value(serde_json::json!({
-            "request": { "url": "{{baseUrl}}/user/balance" },
-            "extract": { "remaining": "$.balance" }
-        }))
-        .unwrap();
-        let tpl = ProviderEntry {
-            kind: ProviderKind::Template(Box::new(template)),
-            ..entry("tpl")
-        };
-        let script = ProviderEntry {
-            kind: ProviderKind::Script(Box::new(crate::ScriptConfig {
-                code: "function request(){}".into(),
-                allow_insecure: false,
-            })),
-            ..entry("scr")
-        };
-        assert_eq!(query_path_timeout(&tpl, base, false), base);
-        assert_eq!(query_path_timeout(&script, base, false), base);
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+        assert_eq!(
+            query_path_timeout(&template_entry(&vault, "tpl"), base, false),
+            base
+        );
+        assert_eq!(
+            query_path_timeout(&script_entry(&vault, "scr"), base, false),
+            base
+        );
     }
 
     /// 契约：HTTP 栈兜底不早于任何一条路径的引擎超时——先超时的永远是
@@ -889,26 +893,39 @@ mod tests {
         assert!(HTTP_FALLBACK_TIMEOUT > DEFAULT_TIMEOUT);
     }
 
-    /// 契约：生产默认装配的查询通道走 `new_query_channel`——HTTP 栈兜底是
-    /// `HTTP_FALLBACK_TIMEOUT`，而不是会让 CLI 路径 30 秒放宽失效的
-    /// `DEFAULT_TIMEOUT`。
+    /// 契约：生产装配（`with_query_channels`——默认构造与桌面、CLI 的装配方
+    /// 都走它）的直连与代理两条查询通道，HTTP 栈兜底都是 `HTTP_FALLBACK_TIMEOUT`，
+    /// 而不是会让 CLI 路径 30 秒放宽失效的 `DEFAULT_TIMEOUT`。
     #[cfg(not(target_os = "android"))]
     #[test]
-    fn default_client_comes_from_the_query_channel_constructor() {
+    fn production_assembly_comes_from_the_query_channel_constructor() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .start_paused(true)
             .build()
             .unwrap();
         rt.block_on(async {
-            let port = crate::http::reqwest::spawn_hanging_server().await;
-            let engine = QueryEngine::with_default_client().unwrap();
-            let elapsed = crate::http::reqwest::hanging_elapsed(
-                engine.http.as_ref(),
-                &format!("http://127.0.0.1:{port}/hang"),
-            )
-            .await;
-            assert_eq!(elapsed, HTTP_FALLBACK_TIMEOUT);
+            let port = crate::http::testing::spawn_hanging_server().await;
+            // 挂起的服务器同时充当代理：经代理的请求同样发往它、同样挂起
+            let proxy_url = format!("http://127.0.0.1:{port}");
+            let direct_url = format!("http://127.0.0.1:{port}/hang");
+            let default = QueryEngine::with_default_client().unwrap();
+            let direct = QueryEngine::with_query_channels(None, DEFAULT_TIMEOUT).unwrap();
+            let dual = QueryEngine::with_query_channels(Some(&proxy_url), DEFAULT_TIMEOUT).unwrap();
+
+            let channels: [(&dyn HttpClient, &str); 4] = [
+                (default.http.as_ref(), &direct_url),
+                (direct.http.as_ref(), &direct_url),
+                (dual.http.as_ref(), &direct_url),
+                (
+                    dual.http_proxied.as_ref().unwrap().as_ref(),
+                    "http://quotatray.invalid/hang",
+                ),
+            ];
+            for (client, url) in channels {
+                let elapsed = crate::http::testing::hanging_elapsed(client, url).await;
+                assert_eq!(elapsed, HTTP_FALLBACK_TIMEOUT, "{url}");
+            }
         });
     }
 }

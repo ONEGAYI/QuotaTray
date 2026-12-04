@@ -77,38 +77,6 @@ impl ReqwestHttpClient {
     }
 }
 
-/// 测试支撑：起一个「接受连接、读掉请求、永不响应」的回环服务器，返回端口。
-/// 请求方看到的是挂起的连接，可在暂停时钟下量出客户端的整请求超时。
-#[cfg(test)]
-pub(crate) async fn spawn_hanging_server() -> u16 {
-    use tokio::io::AsyncReadExt;
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = socket.read(&mut buf).await;
-                std::future::pending::<()>().await;
-            });
-        }
-    });
-    port
-}
-
-/// 测试支撑：用 `client` 请求挂起的服务器，返回从发起到以超时收场的时长。
-#[cfg(test)]
-pub(crate) async fn hanging_elapsed(client: &dyn HttpClient, url: &str) -> Duration {
-    let started = tokio::time::Instant::now();
-    let err = client
-        .execute(HttpRequest::get(url))
-        .await
-        .expect_err("挂起的连接必须以超时收场");
-    assert!(matches!(err, HttpError::Timeout), "实际：{err:?}");
-    started.elapsed()
-}
-
 #[async_trait]
 impl HttpClient for ReqwestHttpClient {
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
@@ -313,6 +281,7 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[test]
     fn query_channel_fallback_bounds_hanging_request_no_earlier_than_cli_tier() {
+        use crate::http::testing::{hanging_elapsed, spawn_hanging_server};
         use crate::query::{CLI_PATH_TIMEOUT, DEFAULT_TIMEOUT, HTTP_FALLBACK_TIMEOUT};
 
         let rt = tokio::runtime::Builder::new_current_thread()
