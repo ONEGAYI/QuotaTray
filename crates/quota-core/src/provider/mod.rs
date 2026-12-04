@@ -21,8 +21,8 @@ pub mod zhipu;
 pub mod zhipu_metered;
 
 pub use aliyun_bss::AliyunBss;
-/// 「官方 CLI + 桌面兜底」的 provider 单次总预算（引擎为该分支的外层超时须覆盖它）。
-pub(crate) use antigravity::CLI_FALLBACK_QUERY_BUDGET as ANTIGRAVITY_CLI_QUERY_BUDGET;
+/// 「官方 CLI + 桌面兜底」的 provider 单次总预算（引擎为该分支的外层超时须盖过它）。
+pub(crate) use antigravity::CLI_FALLBACK_QUERY_BUDGET;
 pub(crate) use antigravity::query_with_official_cli as query_antigravity_with_cli;
 pub use claude::Claude;
 pub use codex::Codex;

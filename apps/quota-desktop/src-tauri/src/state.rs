@@ -374,8 +374,24 @@ impl EntryCommitTracker {
 }
 
 /// 条目配置代次：`EntryCommitTracker` 票据的 (epoch, rev)。配置变更（编辑/
-/// 删除/导入）会推进它，使在途的旧查询结果作废。
-pub type ConfigGeneration = (u64, u64);
+/// 删除/导入）会推进它，使在途的旧查询结果作废。先后次序按字段顺序比较：
+/// epoch（全库变更）优先于 rev（单条目变更），与票据的推进方式一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ConfigGeneration {
+    pub epoch: u64,
+    pub rev: u64,
+}
+
+impl ConfigGeneration {
+    /// 票据所属的配置代次——采样序号 `seq` 不参与：同一代次内的多次采样
+    /// 共用一个在途闸门。
+    pub(crate) fn of(ticket: QueryTicket) -> Self {
+        Self {
+            epoch: ticket.epoch,
+            rev: ticket.rev,
+        }
+    }
+}
 
 /// 条目在途查询单飞闸门：同一条目、同一配置代次任一时刻至多一个在途查询。
 ///
@@ -385,8 +401,11 @@ pub type ConfigGeneration = (u64, u64);
 /// IPC 也不可取消。后端在这里做硬保证：在途期间到达的触发**并入**在途那次
 /// （等它走完、复用其已提交的结果），不排队、不叠加第二个在途请求；查询
 /// 成功、失败、超时都算「走完」。查询预算放宽后（Antigravity CLI 优先分支
-/// 含重试最坏 78.5 秒）这一点尤其重要——否则连续触发会叠出一串并发查询，
+/// 含重试最坏 80.5 秒）这一点尤其重要——否则连续触发会叠出一串并发查询，
 /// 先发起的那次还会因「被新采样超越」被拒收。
+///
+/// 先行者走完却未能提交（票据被拒收、条目已删除或禁用）时没有可复用的
+/// 结果，它的错误原样交给并入者——并入者不拿结果表里的旧值充数。
 ///
 /// 配置变更后的触发不并入旧代次：旧结果本就会被票据拒收，新配置必须立即用
 /// 自己的查询拿到结果（旧代次的在途查询成为孤儿，与 #11 的迟到结果丢弃
@@ -406,6 +425,9 @@ pub struct QueryFlight {
     /// 已走完的查询计数（成功/失败/超时均计）——后来者据此判断在途那次
     /// 是否已替自己完成。
     finished: std::sync::atomic::AtomicU64,
+    /// 先行者未能提交时的错误，并入者原样取用；`None` = 先行者已提交，
+    /// 并入者复用共享结果表里的结果。
+    failure: Mutex<Option<String>>,
 }
 
 impl QuerySingleFlight {
@@ -439,24 +461,36 @@ impl QueryFlight {
             generation,
             gate: tokio::sync::Mutex::new(()),
             finished: std::sync::atomic::AtomicU64::new(0),
+            failure: Mutex::new(None),
         }
     }
 
-    /// 运行一次「查询 + 提交」；若本次到达之前已在途的同代次查询先行走完，
-    /// 则并入它并返回 `None`（调用方复用先行者已提交的结果，不再查询）。
+    /// 运行一次「查询 + 提交」并在结束后返回 `Ok(Some(output))`。若本次到达
+    /// 之前已有同代次查询在途，则等它走完并并入：它已提交时返回 `Ok(None)`
+    /// （调用方复用先行者已提交的结果，不再查询），它未能提交时返回它的
+    /// 错误。
     ///
-    /// `run` 必须把提交也包含在内：完成计数在 `run` 返回之后才递增，保证
-    /// 并入者被唤醒时先行者的结果已经落到共享结果表。
-    pub(crate) async fn run_or_join<F: std::future::Future>(&self, run: F) -> Option<F::Output> {
+    /// `run` 必须把提交也包含在内，且只有提交成功才返回 `Ok`：产出与错误在
+    /// `run` 返回之后才发布，保证并入者被唤醒时先行者的结果已经落到共享
+    /// 结果表——或者确实没有结果可复用。
+    pub(crate) async fn run_or_join<T, F>(&self, run: F) -> Result<Option<T>, String>
+    where
+        F: std::future::Future<Output = Result<T, String>>,
+    {
         let seen = self.finished.load(std::sync::atomic::Ordering::SeqCst);
         let _permit = self.gate.lock().await;
         if self.finished.load(std::sync::atomic::Ordering::SeqCst) != seen {
-            return None;
+            let failure = self.failure.lock().unwrap_or_else(|p| p.into_inner());
+            return match failure.as_deref() {
+                Some(error) => Err(error.to_string()),
+                None => Ok(None),
+            };
         }
-        let output = run.await;
+        let result = run.await;
+        *self.failure.lock().unwrap_or_else(|p| p.into_inner()) = result.as_ref().err().cloned();
         self.finished
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(output)
+        result.map(Some)
     }
 }
 
@@ -505,6 +539,10 @@ mod query_single_flight_tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
+    fn generation(epoch: u64, rev: u64) -> ConfigGeneration {
+        ConfigGeneration { epoch, rev }
+    }
+
     /// 契约：同一条目同一配置代次的并发触发只运行一次，其余全部并入在途那次
     /// （在它走完的时刻一起返回），不排队再各跑一遍。
     #[tokio::test(start_paused = true)]
@@ -514,7 +552,7 @@ mod query_single_flight_tests {
         let started = tokio::time::Instant::now();
         let mut handles = Vec::new();
         for _ in 0..6 {
-            let flight = flights.acquire("e1", (0, 0));
+            let flight = flights.acquire("e1", generation(0, 0));
             let runs = std::sync::Arc::clone(&runs);
             handles.push(tokio::spawn(async move {
                 let arrived_at = tokio::time::Instant::now();
@@ -522,7 +560,7 @@ mod query_single_flight_tests {
                     .run_or_join(async {
                         runs.fetch_add(1, Ordering::SeqCst);
                         tokio::time::sleep(Duration::from_secs(30)).await;
-                        "leader"
+                        Ok::<_, String>("leader")
                     })
                     .await;
                 (arrived_at, tokio::time::Instant::now(), outcome)
@@ -534,9 +572,9 @@ mod query_single_flight_tests {
             let (arrived_at, done_at, outcome) = handle.await.unwrap();
             assert_eq!(arrived_at, started, "全部触发都在在途期间到达");
             match outcome {
-                Some("leader") => leaders += 1,
-                Some(_) => panic!("未知结果"),
-                None => joined_at.push(done_at),
+                Ok(Some("leader")) => leaders += 1,
+                Ok(None) => joined_at.push(done_at),
+                other => panic!("未知结果：{other:?}"),
             }
         }
         assert_eq!(leaders, 1, "只应有一个在途查询");
@@ -555,22 +593,35 @@ mod query_single_flight_tests {
     #[tokio::test(start_paused = true)]
     async fn trigger_after_completion_runs_its_own_query() {
         let flights = QuerySingleFlight::default();
-        let flight = flights.acquire("e1", (0, 0));
-        assert_eq!(flight.run_or_join(async { 1 }).await, Some(1));
-        assert_eq!(flight.run_or_join(async { 2 }).await, Some(2));
-        // 失败也算走完：先行者让出一次保证并入者在其在途期间到达；
-        // 并入者拿到先行者的失败，之后的触发照常运行
-        let leader = flights.acquire("e2", (0, 0));
+        let flight = flights.acquire("e1", generation(0, 0));
+        assert_eq!(
+            flight.run_or_join(async { Ok::<_, String>(1) }).await,
+            Ok(Some(1))
+        );
+        assert_eq!(
+            flight.run_or_join(async { Ok::<_, String>(2) }).await,
+            Ok(Some(2))
+        );
+        // 未能提交也算走完：先行者让出一次保证并入者在其在途期间到达；
+        // 并入者拿到先行者的错误，之后的触发照常运行
+        let leader = flights.acquire("e2", generation(0, 0));
         let (first, second) = tokio::join!(
             leader.run_or_join(async {
                 tokio::task::yield_now().await;
-                Err::<(), _>("timeout")
+                Err::<(), _>("not committed".to_string())
             }),
-            leader.run_or_join(async { Err::<(), _>("must not run") }),
+            leader.run_or_join(async { Err::<(), _>("must not run".to_string()) }),
         );
-        assert_eq!(first, Some(Err("timeout")));
-        assert_eq!(second, None);
-        assert_eq!(leader.run_or_join(async { "fresh" }).await, Some("fresh"));
+        assert_eq!(first, Err("not committed".to_string()));
+        assert_eq!(
+            second,
+            Err("not committed".to_string()),
+            "并入者拿到先行者未能提交的错误"
+        );
+        assert_eq!(
+            leader.run_or_join(async { Ok::<_, String>("fresh") }).await,
+            Ok(Some("fresh"))
+        );
     }
 
     /// 契约：配置变更后的触发不并入旧代次的在途查询——立即运行自己的，
@@ -578,25 +629,25 @@ mod query_single_flight_tests {
     #[tokio::test(start_paused = true)]
     async fn trigger_of_a_new_generation_does_not_join_the_stale_flight() {
         let flights = QuerySingleFlight::default();
-        let stale = flights.acquire("e1", (0, 0));
+        let stale = flights.acquire("e1", generation(0, 0));
         let started = tokio::time::Instant::now();
         let (stale_out, (new_done_at, new_out)) = tokio::join!(
             stale.run_or_join(async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                "stale"
+                Ok::<_, String>("stale")
             }),
             async {
                 // 让旧代次先进入在途
                 tokio::task::yield_now().await;
                 let done = flights
-                    .acquire("e1", (0, 1))
-                    .run_or_join(async { "current" })
+                    .acquire("e1", generation(0, 1))
+                    .run_or_join(async { Ok::<_, String>("current") })
                     .await;
                 (tokio::time::Instant::now(), done)
             }
         );
-        assert_eq!(stale_out, Some("stale"));
-        assert_eq!(new_out, Some("current"));
+        assert_eq!(stale_out, Ok(Some("stale")));
+        assert_eq!(new_out, Ok(Some("current")));
         assert_eq!(new_done_at, started, "新代次不应等待旧代次");
     }
 
@@ -604,20 +655,20 @@ mod query_single_flight_tests {
     #[tokio::test(start_paused = true)]
     async fn flights_are_isolated_per_entry() {
         let flights = QuerySingleFlight::default();
-        let slow_flight = flights.acquire("a", (0, 0));
-        let fast_flight = flights.acquire("b", (0, 0));
+        let slow_flight = flights.acquire("a", generation(0, 0));
+        let fast_flight = flights.acquire("b", generation(0, 0));
         let (slow, fast) = tokio::join!(
             slow_flight.run_or_join(async {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                "a"
+                Ok::<_, String>("a")
             }),
             fast_flight.run_or_join(async {
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                "b"
+                Ok::<_, String>("b")
             }),
         );
-        assert_eq!(slow, Some("a"));
-        assert_eq!(fast, Some("b"));
+        assert_eq!(slow, Ok(Some("a")));
+        assert_eq!(fast, Ok(Some("b")));
     }
 
     /// 契约：迟到的旧代次触发（取票据之后才发生配置变更）不挤掉新代次的
@@ -627,20 +678,26 @@ mod query_single_flight_tests {
         use std::sync::Arc;
         let flights = QuerySingleFlight::default();
         assert!(Arc::ptr_eq(
-            &flights.acquire("e1", (0, 0)),
-            &flights.acquire("e1", (0, 0))
+            &flights.acquire("e1", generation(0, 0)),
+            &flights.acquire("e1", generation(0, 0))
         ));
-        let current = flights.acquire("e1", (0, 1));
-        let stale = flights.acquire("e1", (0, 0));
+        let current = flights.acquire("e1", generation(0, 1));
+        let stale = flights.acquire("e1", generation(0, 0));
         assert!(!Arc::ptr_eq(&stale, &current), "旧代次触发不得并入新代次");
         assert!(
-            Arc::ptr_eq(&flights.acquire("e1", (0, 1)), &current),
+            Arc::ptr_eq(&flights.acquire("e1", generation(0, 1)), &current),
             "新代次闸门不得被迟到的旧代次触发挤掉"
         );
         // 全库变更推进 epoch 后同理
-        let bumped = flights.acquire("e1", (1, 2));
-        assert!(!Arc::ptr_eq(&flights.acquire("e1", (0, 9)), &bumped));
-        assert!(Arc::ptr_eq(&flights.acquire("e1", (1, 2)), &bumped));
+        let bumped = flights.acquire("e1", generation(1, 2));
+        assert!(!Arc::ptr_eq(
+            &flights.acquire("e1", generation(0, 9)),
+            &bumped
+        ));
+        assert!(Arc::ptr_eq(
+            &flights.acquire("e1", generation(1, 2)),
+            &bumped
+        ));
     }
 }
 
@@ -865,19 +922,16 @@ pub fn reconcile_proxy_from_disk(state: &AppState) -> bool {
 /// 按代理主机/端口构造双通道查询引擎：直连通道恒在，代理通道仅在配了
 /// 全局网络代理端口时装配（条目 use_proxy 决定路由，未配端口而条目
 /// 开代理 → 引擎路由层确定性引导）。主机缺省回退 127.0.0.1（桌面本机
-/// 代理语义；Android 经主机字段指向电脑等远程代理）。
-///
-/// 客户端的 HTTP 栈兜底取 `HTTP_FALLBACK_TIMEOUT`（引擎各路径超时的最大值），
-/// 业务超时仍由引擎按路径收紧（`DEFAULT_TIMEOUT` 15 秒起）：兜底若用
-/// `DEFAULT_TIMEOUT`，会先于引擎掐断 CLI 路径的 30 秒档。
+/// 代理语义；Android 经主机字段指向电脑等远程代理）。查询通道客户端的
+/// HTTP 栈兜底由 `ReqwestHttpClient::new_query_channel` 固化，业务超时
+/// 由引擎按查询路径分档。
 pub(crate) fn build_engine(
     proxy_host: Option<&str>,
     proxy_port: Option<u16>,
 ) -> Result<QueryEngine, quota_core::http::HttpError> {
-    let direct = quota_core::http::ReqwestHttpClient::new(quota_core::HTTP_FALLBACK_TIMEOUT)?;
+    let direct = quota_core::http::ReqwestHttpClient::new_query_channel(None)?;
     let proxied = match quota_core::update::proxy_url_of_host(proxy_host, proxy_port).as_deref() {
-        Some(url) => Some(quota_core::http::ReqwestHttpClient::new_with_proxy(
-            quota_core::HTTP_FALLBACK_TIMEOUT,
+        Some(url) => Some(quota_core::http::ReqwestHttpClient::new_query_channel(
             Some(url),
         )?),
         None => None,

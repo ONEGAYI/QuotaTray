@@ -20,7 +20,7 @@ use crate::vault::Vault;
 /// 单条目最坏总时长 = 单次超时 + [`TRANSIENT_RETRY_DELAY`] + 单次超时：
 /// - 非 CLI 路径：15 + 2.5 + 15 ≈ 32.5 秒；
 /// - CLI 凭据型平台（[`CLI_PATH_TIMEOUT`]）：30 + 2.5 + 30 = 62.5 秒；
-/// - Antigravity CLI 优先分支（[`ANTIGRAVITY_CLI_TIMEOUT`]）：38 + 2.5 + 38 = 78.5 秒。
+/// - Antigravity CLI 优先分支（[`ANTIGRAVITY_CLI_TIMEOUT`]）：39 + 2.5 + 39 = 80.5 秒。
 ///
 /// 消费方时限核对：
 /// - 桌面轮询周期 ≥ 1 分钟（设置 sanitize 的下限）且从上一次查询**结束**时刻
@@ -47,17 +47,28 @@ pub const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(2500);
 /// 确定性失败，不占超时）。
 pub const CLI_PATH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// 「antigravity + prefer_antigravity_cli」分支的外层超时：必须覆盖 provider
-/// 的单次总预算（官方 CLI 30 秒 + 桌面兜底份额 8 秒），否则 CLI 预算被
-/// 外层先一步截断、桌面兜底拿不到份额。
-pub(crate) const ANTIGRAVITY_CLI_TIMEOUT: Duration = provider::ANTIGRAVITY_CLI_QUERY_BUDGET;
+/// 引擎外层超时在 provider 单次总预算之外的余量。provider 的截止时间在被首次
+/// 轮询时才锁定，比外层计时晚一截；余量为零时，CLI 用满 30 秒后需要完整份额
+/// 的桌面兜底会被外层先一步掐断——到手的兜底结果被当成超时丢弃，或只剩笼统
+/// 的「查询超时」而看不到桌面兜底的失败原因。
+pub(crate) const OUTER_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
+
+/// 「antigravity + prefer_antigravity_cli」分支的外层超时：provider 的单次总
+/// 预算（官方 CLI 30 秒 + 桌面兜底份额 8 秒）加 [`OUTER_TIMEOUT_MARGIN`]——
+/// 外层必须盖过它，否则 CLI 预算被外层先一步截断、桌面兜底拿不到份额。
+pub(crate) const ANTIGRAVITY_CLI_TIMEOUT: Duration =
+    match provider::CLI_FALLBACK_QUERY_BUDGET.checked_add(OUTER_TIMEOUT_MARGIN) {
+        Some(total) => total,
+        // 两个常量相加，溢出只可能是改错了数量级
+        None => panic!("engine outer timeout overflows"),
+    };
 
 /// HTTP 栈兜底超时：`reqwest::Client` 的整请求超时（从发起到读完响应体）。
-/// 恒取引擎各路径超时的最大值——查询用的客户端一律以它构造，由引擎按
-/// 路径收紧（非 CLI 15 秒 / CLI 30 秒 / Antigravity CLI 优先 38 秒），
-/// 先超时的永远是引擎，用户看到的是与实际预算一致的「查询超时（N 秒）」
-/// 而非 HTTP 栈的「请求超时」。兜底若小于引擎给 CLI 路径的超时，30 秒
-/// 放宽会被 HTTP 栈在 15 秒掐掉而不生效。
+/// 恒取引擎各路径超时的最大值——查询用的客户端一律以它构造（见
+/// [`ReqwestHttpClient::new_query_channel`]），由引擎按路径收紧（非 CLI 15 秒 /
+/// CLI 30 秒 / Antigravity CLI 优先 39 秒），先超时的永远是引擎，用户看到的
+/// 是与实际预算一致的「查询超时（N 秒）」而非 HTTP 栈的「请求超时」。兜底若
+/// 小于引擎给 CLI 路径的超时，30 秒放宽会被 HTTP 栈在 15 秒掐掉而不生效。
 pub const HTTP_FALLBACK_TIMEOUT: Duration =
     if ANTIGRAVITY_CLI_TIMEOUT.as_secs() > CLI_PATH_TIMEOUT.as_secs() {
         ANTIGRAVITY_CLI_TIMEOUT
@@ -81,13 +92,24 @@ pub(crate) fn query_path_timeout(entry: &ProviderEntry, base: Duration, android:
     let ProviderKind::Native { provider } = &entry.kind else {
         return base;
     };
-    if provider == "antigravity" && entry.prefer_antigravity_cli {
+    if is_official_cli_first(entry) {
         base.max(ANTIGRAVITY_CLI_TIMEOUT)
     } else if provider::uses_cli_credentials(provider) {
         base.max(CLI_PATH_TIMEOUT)
     } else {
         base
     }
+}
+
+/// 官方 CLI 优先分支的条目（「antigravity + prefer_antigravity_cli」）。路由
+/// （[`QueryEngine::query_once`]）与超时档（[`query_path_timeout`]）按同一
+/// 判定走，避免二者失配。
+fn is_official_cli_first(entry: &ProviderEntry) -> bool {
+    matches!(
+        &entry.kind,
+        ProviderKind::Native { provider }
+            if provider == "antigravity" && entry.prefer_antigravity_cli
+    )
 }
 
 #[derive(Clone)]
@@ -122,16 +144,14 @@ impl QueryEngine {
         }
     }
 
-    /// 生产默认构造：reqwest 客户端（rustls）+ [`DEFAULT_TIMEOUT`] 业务超时。
-    ///
-    /// 客户端的 HTTP 栈兜底取 [`HTTP_FALLBACK_TIMEOUT`] 而非 DEFAULT_TIMEOUT：
-    /// 引擎按路径收紧，HTTP 栈不得先于引擎掐断 CLI 路径的 30 秒档。自备
-    /// 客户端的装配方（[`Self::new`] / [`Self::with_proxied`]）同样应以
-    /// HTTP_FALLBACK_TIMEOUT 构造查询通道客户端。
+    /// 生产默认构造：reqwest 查询通道客户端（HTTP 栈兜底见
+    /// [`ReqwestHttpClient::new_query_channel`]）+ [`DEFAULT_TIMEOUT`] 业务超时。
+    /// 自备客户端的装配方（[`Self::new`] / [`Self::with_proxied`]）同样用
+    /// `new_query_channel` 构造查询通道。
     ///
     /// 引擎应全局复用单个实例——reqwest Client 内部持有连接池与 DNS 缓存。
     pub fn with_default_client() -> Result<Self, crate::http::HttpError> {
-        let http = ReqwestHttpClient::new(HTTP_FALLBACK_TIMEOUT)?;
+        let http = ReqwestHttpClient::new_query_channel(None)?;
         Ok(Self::new(Arc::new(http), DEFAULT_TIMEOUT))
     }
 
@@ -222,7 +242,7 @@ impl QueryEngine {
         let timeout = query_path_timeout(entry, self.timeout, cfg!(target_os = "android"));
         match &entry.kind {
             ProviderKind::Native { provider: id } => {
-                if id == "antigravity" && entry.prefer_antigravity_cli {
+                if is_official_cli_first(entry) {
                     return self
                         .with_timeout(provider::query_antigravity_with_cli(), timeout)
                         .await;
@@ -548,17 +568,15 @@ mod tests {
         assert!(err.message().contains("401"), "实际：{err}");
     }
 
-    /// 契约：Template 条目经引擎全链执行（解密→模板→mock HTTP→UsageData）。
-    #[tokio::test]
-    async fn engine_executes_template_entry() {
-        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+    /// 模板条目：`GET {{baseUrl}}/user/balance`，余额取 `$.balance`。
+    fn template_entry(vault: &Vault, id: &str) -> ProviderEntry {
         let template: crate::TemplateConfig = serde_json::from_value(serde_json::json!({
             "request": { "url": "{{baseUrl}}/user/balance" },
             "extract": { "remaining": "$.balance" }
         }))
         .unwrap();
         let mut e = ProviderEntry {
-            id: "tpl1".into(),
+            id: id.into(),
             name: "模板测试".into(),
             kind: ProviderKind::Template(Box::new(template)),
             enabled: true,
@@ -575,20 +593,12 @@ mod tests {
             avatar: None,
             tray_window: None,
         };
-        e.set_api_key(&vault, "sk-tpl").unwrap();
-
-        let engine = QueryEngine::new(
-            Arc::new(MockHttp::ok(r#"{"balance":"7.5"}"#)),
-            DEFAULT_TIMEOUT,
-        );
-        let data = engine.query(&vault, &e).await.unwrap();
-        assert_eq!(data[0].remaining, Some(7.5));
+        e.set_api_key(vault, "sk-tpl").unwrap();
+        e
     }
 
-    /// 契约：Script 条目经引擎全链执行（解密→沙箱→mock HTTP→UsageData）。
-    #[tokio::test]
-    async fn engine_executes_script_entry() {
-        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+    /// 脚本条目：带 `X-Key` 头请求 `{{baseUrl}}/v1/balance`，余额取 `resp.balance`。
+    fn script_entry(vault: &Vault, id: &str) -> ProviderEntry {
         let script = crate::ScriptConfig {
             code: r#"
                 function request() {
@@ -600,7 +610,7 @@ mod tests {
             allow_insecure: false,
         };
         let mut e = ProviderEntry {
-            id: "scr1".into(),
+            id: id.into(),
             name: "脚本测试".into(),
             kind: ProviderKind::Script(Box::new(script)),
             enabled: true,
@@ -617,7 +627,29 @@ mod tests {
             avatar: None,
             tray_window: None,
         };
-        e.set_api_key(&vault, "sk-scr").unwrap();
+        e.set_api_key(vault, "sk-scr").unwrap();
+        e
+    }
+
+    /// 契约：Template 条目经引擎全链执行（解密→模板→mock HTTP→UsageData）。
+    #[tokio::test]
+    async fn engine_executes_template_entry() {
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+        let e = template_entry(&vault, "tpl1");
+
+        let engine = QueryEngine::new(
+            Arc::new(MockHttp::ok(r#"{"balance":"7.5"}"#)),
+            DEFAULT_TIMEOUT,
+        );
+        let data = engine.query(&vault, &e).await.unwrap();
+        assert_eq!(data[0].remaining, Some(7.5));
+    }
+
+    /// 契约：Script 条目经引擎全链执行（解密→沙箱→mock HTTP→UsageData）。
+    #[tokio::test]
+    async fn engine_executes_script_entry() {
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+        let e = script_entry(&vault, "scr1");
 
         let http = Arc::new(MockHttp::ok(r#"{"balance":"3.25"}"#));
         let engine = QueryEngine::new(http.clone(), DEFAULT_TIMEOUT);
@@ -764,6 +796,13 @@ mod tests {
         let err = engine.query(&vault, &deep).await.unwrap_err();
         assert!(err.is_transient());
         assert_eq!(err.message(), "查询超时（15 秒）");
+
+        let (engine, _) = slow_response_engine(Duration::from_secs(20), r#"{"balance":"7.5"}"#);
+        for e in [template_entry(&vault, "tpl"), script_entry(&vault, "scr")] {
+            let err = engine.query(&vault, &e).await.unwrap_err();
+            assert!(err.is_transient(), "{}", e.id);
+            assert_eq!(err.message(), "查询超时（15 秒）", "{}", e.id);
+        }
     }
 
     /// 契约：超时按路径分档——非 CLI 路径保持 15 秒；CLI 凭据型平台 30 秒档；
@@ -793,7 +832,11 @@ mod tests {
             ..entry("antigravity")
         };
         let outer = query_path_timeout(&cli_first, base, false);
-        assert_eq!(outer, provider::ANTIGRAVITY_CLI_QUERY_BUDGET);
+        assert_eq!(
+            outer,
+            provider::CLI_FALLBACK_QUERY_BUDGET + OUTER_TIMEOUT_MARGIN,
+            "外层超时 = provider 单次总预算 + 余量"
+        );
         assert!(
             outer > CLI_PATH_TIMEOUT,
             "外层超时必须在 CLI 预算之外给桌面兜底留出份额：{outer:?}"
@@ -844,5 +887,28 @@ mod tests {
         assert!(HTTP_FALLBACK_TIMEOUT >= ANTIGRAVITY_CLI_TIMEOUT);
         assert!(HTTP_FALLBACK_TIMEOUT > CLI_PATH_TIMEOUT);
         assert!(HTTP_FALLBACK_TIMEOUT > DEFAULT_TIMEOUT);
+    }
+
+    /// 契约：生产默认装配的查询通道走 `new_query_channel`——HTTP 栈兜底是
+    /// `HTTP_FALLBACK_TIMEOUT`，而不是会让 CLI 路径 30 秒放宽失效的
+    /// `DEFAULT_TIMEOUT`。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn default_client_comes_from_the_query_channel_constructor() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let port = crate::http::reqwest::spawn_hanging_server().await;
+            let engine = QueryEngine::with_default_client().unwrap();
+            let elapsed = crate::http::reqwest::hanging_elapsed(
+                engine.http.as_ref(),
+                &format!("http://127.0.0.1:{port}/hang"),
+            )
+            .await;
+            assert_eq!(elapsed, HTTP_FALLBACK_TIMEOUT);
+        });
     }
 }

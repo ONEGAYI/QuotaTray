@@ -93,7 +93,7 @@ impl Ctx {
             .map_err(|e| format!("{}{e}", t(self.lang, T::VaultOpenFailCtx)))
     }
 
-    /// 构造生产查询引擎（reqwest + 15 秒超时）。每进程调用一次即可。
+    /// 构造生产查询引擎（reqwest，超时按查询路径分档）。每进程调用一次即可。
     pub fn new_engine(&self) -> Result<QueryEngine, String> {
         build_engine_from_settings(&self.config_path, self.lang)
     }
@@ -127,25 +127,20 @@ impl Ctx {
 
 /// 按 settings.json 的网络代理端口构造查询引擎（None = 直连）。
 /// 代理与更新检测共用同一端口（chatgpt.com 等被墙站点的订阅查询必需）。
-///
-/// 客户端的 HTTP 栈兜底取 `HTTP_FALLBACK_TIMEOUT`（引擎各路径超时的最大值），
-/// 业务超时仍由引擎按路径收紧（`DEFAULT_TIMEOUT` 15 秒起）——兜底若用
-/// `DEFAULT_TIMEOUT`，会先于引擎掐断 CLI 路径的 30 秒档。
+/// 查询通道客户端的 HTTP 栈兜底由 `ReqwestHttpClient::new_query_channel`
+/// 固化，业务超时由引擎按查询路径分档。
 pub fn build_engine_from_settings(
     config_path: &std::path::Path,
     lang: crate::lang::Lang,
 ) -> Result<QueryEngine, String> {
     let prefs = crate::settings_io::load_prefs(config_path);
     let proxy_url = quota_core::update::proxy_url_of(prefs.update_proxy_port);
-    let direct = quota_core::http::ReqwestHttpClient::new(quota_core::HTTP_FALLBACK_TIMEOUT)
+    let direct = quota_core::http::ReqwestHttpClient::new_query_channel(None)
         .map_err(|e| format!("{}{e}", t(lang, T::EngineInitFail)))?;
     let proxied = match proxy_url.as_deref() {
         Some(url) => Some(
-            quota_core::http::ReqwestHttpClient::new_with_proxy(
-                quota_core::HTTP_FALLBACK_TIMEOUT,
-                Some(url),
-            )
-            .map_err(|e| format!("代理配置无效：{e}"))?,
+            quota_core::http::ReqwestHttpClient::new_query_channel(Some(url))
+                .map_err(|e| format!("代理配置无效：{e}"))?,
         ),
         None => None,
     };

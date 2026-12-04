@@ -2517,22 +2517,24 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
 /// （并入在途查询时动作为 None：提醒已由先行者派发）。
 ///
 /// 经条目在途查询单飞闸门（[`crate::state::QuerySingleFlight`]）：同一条目
-/// 同一配置代次至多一个在途查询，在途期间到达的触发并入在途那次；配置
-/// 变更后的触发不并入旧代次。
+/// 同一配置代次至多一个在途查询，在途期间到达的触发并入在途那次；先行者
+/// 未能提交（票据被拒收等）时并入者得到它的错误；配置变更后的触发不并入
+/// 旧代次。
 async fn query_and_commit(
     state: &AppState,
     entry: &ProviderEntry,
     ticket: QueryTicket,
 ) -> Result<(QueryOutcome, Option<BalanceAlertAction>), String> {
+    let generation = crate::state::ConfigGeneration::of(ticket);
     let flight = state
         .commit_guard
         .query_flights
-        .acquire(&entry.id, (ticket.epoch, ticket.rev));
+        .acquire(&entry.id, generation);
     match flight
         .run_or_join(run_query_and_commit(state, entry, ticket))
-        .await
+        .await?
     {
-        Some(committed) => committed,
+        Some(committed) => Ok(committed),
         None => {
             // 并入在途那次：先行者已把结果提交进共享结果表并完成提醒与广播，
             // 这里只复用其已提交的结果，不再查询、不重复提交
@@ -6654,6 +6656,48 @@ mod tests {
             2,
             "配置变更后的触发应立即发起自己的查询"
         );
+    }
+
+    /// 契约：并入的触发不拿旧值充数——在途期间发生配置变更，先行者的结果被
+    /// 票据拒收时，并入者得到同一个过期错误，而不是结果表里的陈旧结果或凭空
+    /// 的默认值。
+    #[tokio::test(start_paused = true)]
+    async fn joined_trigger_reports_the_rejected_flight_instead_of_a_stale_outcome() {
+        use std::sync::atomic::Ordering;
+        let (state, http, entry, _sandbox) = sandbox_with_slow_http(
+            "single-flight-voided",
+            std::time::Duration::from_secs(10),
+            false,
+        );
+        let leader_ticket = state.commit_guard.tracker.issue_ticket(&entry.id);
+        let leader_state = std::sync::Arc::clone(&state);
+        let leader_entry = entry.clone();
+        let leader = tokio::spawn(async move {
+            query_and_commit(&leader_state, &leader_entry, leader_ticket).await
+        });
+        tokio::task::yield_now().await; // 先行者已进入在途
+
+        let joiner_ticket = state.commit_guard.tracker.issue_ticket(&entry.id);
+        let joiner_state = std::sync::Arc::clone(&state);
+        let joiner_entry = entry.clone();
+        let joiner = tokio::spawn(async move {
+            query_and_commit(&joiner_state, &joiner_entry, joiner_ticket).await
+        });
+        tokio::task::yield_now().await; // 并入者已排在在途查询之后
+        state.commit_guard.tracker.bump_entry_rev(&entry.id, false);
+
+        let (leader, joiner) = tokio::join!(leader, joiner);
+        let leader_err = leader.unwrap().unwrap_err();
+        let joiner_err = joiner
+            .unwrap()
+            .expect_err("并入者不得拿结果表里的旧值或默认值充数");
+        assert_eq!(joiner_err, leader_err);
+        assert!(joiner_err.contains("已过期"), "{joiner_err}");
+        assert!(
+            state.results.read().unwrap().get(&entry.id).is_none(),
+            "被拒收的结果谁都不得提交"
+        );
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1, "并入者不追加查询");
     }
 
     #[test]

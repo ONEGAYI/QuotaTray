@@ -17,15 +17,23 @@ impl ReqwestHttpClient {
     /// 超时，从发起到读完响应体）；业务级超时（区分瞬时/确定性错误）由 query
     /// 引擎的 tokio::time::timeout 承担。
     ///
-    /// 用作查询通道的客户端应传 [`crate::HTTP_FALLBACK_TIMEOUT`]（引擎各路径
-    /// 超时的最大值）而不是 [`crate::DEFAULT_TIMEOUT`]：引擎按路径收紧，兜底
-    /// 若更小，会先于引擎掐断 CLI 路径的 30 秒档。
+    /// 查询通道的客户端不要用本构造：兜底该取哪个值由
+    /// [`Self::new_query_channel`] 固化，随引擎各路径超时分档同步。
     pub fn new(fallback_timeout: Duration) -> Result<Self, HttpError> {
         Self::new_with_proxy(fallback_timeout, None)
     }
 
-    /// 带可选代理构造（更新检测等 GitHub 访问通道；业务查询仍走 [`Self::new`]）。
-    /// 显式设置代理后 reqwest 不再叠加环境变量代理。
+    /// 查询通道客户端：直连传 `None`，经全局代理传代理 URL。HTTP 栈兜底固定为
+    /// [`crate::HTTP_FALLBACK_TIMEOUT`]（引擎各路径超时的最大值）而不是
+    /// [`crate::DEFAULT_TIMEOUT`]：引擎按路径收紧，兜底若更小，会先于引擎掐断
+    /// CLI 路径的 30 秒档。更新检测等 GitHub 访问通道有自己的时限，仍走
+    /// [`Self::new_with_proxy`] / [`Self::new_direct`]。
+    pub fn new_query_channel(proxy: Option<&str>) -> Result<Self, HttpError> {
+        Self::new_with_proxy(crate::HTTP_FALLBACK_TIMEOUT, proxy)
+    }
+
+    /// 带可选代理构造（更新检测等 GitHub 访问通道；业务查询走
+    /// [`Self::new_query_channel`]）。显式设置代理后 reqwest 不再叠加环境变量代理。
     pub fn new_with_proxy(
         fallback_timeout: Duration,
         proxy: Option<&str>,
@@ -67,6 +75,38 @@ impl ReqwestHttpClient {
             .map_err(|e| HttpError::Network(e.to_string()))?;
         Ok(Self { client })
     }
+}
+
+/// 测试支撑：起一个「接受连接、读掉请求、永不响应」的回环服务器，返回端口。
+/// 请求方看到的是挂起的连接，可在暂停时钟下量出客户端的整请求超时。
+#[cfg(test)]
+pub(crate) async fn spawn_hanging_server() -> u16 {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf).await;
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    port
+}
+
+/// 测试支撑：用 `client` 请求挂起的服务器，返回从发起到以超时收场的时长。
+#[cfg(test)]
+pub(crate) async fn hanging_elapsed(client: &dyn HttpClient, url: &str) -> Duration {
+    let started = tokio::time::Instant::now();
+    let err = client
+        .execute(HttpRequest::get(url))
+        .await
+        .expect_err("挂起的连接必须以超时收场");
+    assert!(matches!(err, HttpError::Timeout), "实际：{err:?}");
+    started.elapsed()
 }
 
 #[async_trait]
@@ -263,10 +303,10 @@ mod tests {
         }
     }
 
-    /// 契约：查询通道客户端的 HTTP 栈兜底（`HTTP_FALLBACK_TIMEOUT`）对挂起
-    /// 的连接不早于 CLI 路径的 30 秒档才超时——引擎按路径收紧，HTTP 栈不得
-    /// 先一步掐断。对照：以 `DEFAULT_TIMEOUT` 构造的客户端 15 秒即超时，
-    /// 正是只改引擎超时时 30 秒放宽不生效的原因。
+    /// 契约：查询通道客户端（生产装配入口 `new_query_channel`，直连与代理
+    /// 两条）的 HTTP 栈兜底对挂起的连接不早于 CLI 路径的 30 秒档才超时——
+    /// 引擎按路径收紧，HTTP 栈不得先一步掐断。对照：以 `DEFAULT_TIMEOUT`
+    /// 构造的客户端 15 秒即超时，正是只改引擎超时时 30 秒放宽不生效的原因。
     ///
     /// 暂停时钟：reqwest 的整请求超时走 tokio 定时器，挂起的真实连接无需
     /// 真实等待即可量出兜底取值。
@@ -274,8 +314,6 @@ mod tests {
     #[test]
     fn query_channel_fallback_bounds_hanging_request_no_earlier_than_cli_tier() {
         use crate::query::{CLI_PATH_TIMEOUT, DEFAULT_TIMEOUT, HTTP_FALLBACK_TIMEOUT};
-        use tokio::io::AsyncReadExt;
-        use tokio::net::TcpListener;
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -283,41 +321,33 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            // 接受连接、读掉请求后永不响应
-            tokio::spawn(async move {
-                while let Ok((mut socket, _)) = listener.accept().await {
-                    tokio::spawn(async move {
-                        let mut buf = [0u8; 1024];
-                        let _ = socket.read(&mut buf).await;
-                        std::future::pending::<()>().await;
-                    });
-                }
-            });
+            let port = spawn_hanging_server().await;
+            let direct_url = format!("http://127.0.0.1:{port}/hang");
+            // 挂起的服务器同时充当代理：经代理的请求同样发往它、同样挂起
+            let proxy_url = format!("http://127.0.0.1:{port}");
+            let direct = ReqwestHttpClient::new_query_channel(None).unwrap();
+            let proxied = ReqwestHttpClient::new_query_channel(Some(&proxy_url)).unwrap();
 
-            let hanging_elapsed = |fallback: Duration| async move {
-                let client = ReqwestHttpClient::new(fallback).unwrap();
-                let started = tokio::time::Instant::now();
-                let err = client
-                    .execute(HttpRequest::get(format!("http://127.0.0.1:{port}/hang")))
-                    .await
-                    .expect_err("挂起的连接必须以超时收场");
-                assert!(matches!(err, HttpError::Timeout), "实际：{err:?}");
-                started.elapsed()
-            };
-
-            let control = hanging_elapsed(DEFAULT_TIMEOUT).await;
+            let control = hanging_elapsed(
+                &ReqwestHttpClient::new(DEFAULT_TIMEOUT).unwrap(),
+                &direct_url,
+            )
+            .await;
             assert!(
                 control < CLI_PATH_TIMEOUT,
                 "对照组应以 15 秒兜底超时：{control:?}"
             );
-            let elapsed = hanging_elapsed(HTTP_FALLBACK_TIMEOUT).await;
-            assert!(
-                elapsed >= CLI_PATH_TIMEOUT,
-                "查询通道兜底早于 CLI 路径 30 秒档：{elapsed:?}"
-            );
-            assert_eq!(elapsed, HTTP_FALLBACK_TIMEOUT);
+            for (client, url) in [
+                (&direct, direct_url.as_str()),
+                (&proxied, "http://quotatray.invalid/hang"),
+            ] {
+                let elapsed = hanging_elapsed(client, url).await;
+                assert!(
+                    elapsed >= CLI_PATH_TIMEOUT,
+                    "查询通道兜底早于 CLI 路径 30 秒档：{elapsed:?}"
+                );
+                assert_eq!(elapsed, HTTP_FALLBACK_TIMEOUT);
+            }
         });
     }
 }

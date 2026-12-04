@@ -242,9 +242,9 @@ pub(crate) async fn query_with_cache(
     loopback_http: &dyn HttpClient,
     prefer_cli: bool,
 ) -> Result<Vec<UsageData>, QueryError> {
-    // 排队等待单飞锁前先锁定全局截止时间，保证排队者在引擎外层超时内
-    // （非 CLI 优先 15s / CLI 优先 38s，见 `query::query_path_timeout`）完成
-    // 受控回退与哨兵保留（M2）
+    // 排队等待单飞锁前先锁定全局截止时间，保证排队者在引擎外层超时内完成
+    // 受控回退与哨兵保留（M2）；外层超时按查询路径分档，见
+    // `query::query_path_timeout`
     let total_budget = if prefer_cli {
         CLI_FALLBACK_QUERY_BUDGET
     } else {
@@ -471,8 +471,8 @@ pub(crate) const DESKTOP_FALLBACK_SHARE: Duration = Duration::from_secs(8);
 
 /// CLI 优先时的 provider 单次总预算 = CLI 预算 + 桌面兜底份额。引擎为
 /// 「antigravity + prefer_antigravity_cli」分支给的外层超时
-/// （`crate::query::ANTIGRAVITY_CLI_TIMEOUT`）据此取值——外层必须覆盖它，
-/// 否则 CLI 预算被外层先一步截断、桌面兜底拿不到份额。
+/// （`crate::query::ANTIGRAVITY_CLI_TIMEOUT`）在本预算之上再加余量——外层
+/// 必须盖过它，否则 CLI 预算被外层先一步截断、桌面兜底拿不到份额。
 pub(crate) const CLI_FALLBACK_QUERY_BUDGET: Duration =
     Duration::from_secs(OFFICIAL_CLI_BUDGET.as_secs() + DESKTOP_FALLBACK_SHARE.as_secs());
 
@@ -8826,8 +8826,57 @@ mod tests {
         assert_eq!(result.message(), "desktop only");
     }
 
+    /// 契约：引擎外层超时盖得住 provider 的完整预算并留有余量。provider 的
+    /// 截止时间在被首次轮询时才锁定，比引擎外层计时晚一截；外层若恰好等于
+    /// 总预算，余量就是零——CLI 用满 30 秒后桌面兜底要用完自己的份额，外层
+    /// 会先一步掐断：失败时用户看到的是笼统的「查询超时」而不是「CLI 超时 +
+    /// 桌面兜底失败原因」，成功时到手的兜底结果被当成超时丢弃。
+    #[tokio::test(start_paused = true)]
+    async fn engine_outer_timeout_outlasts_a_late_locked_provider_budget() {
+        let outer = crate::query::ANTIGRAVITY_CLI_TIMEOUT;
+        async fn provider_run<D>(desktop: D) -> Result<Vec<UsageData>, QueryError>
+        where
+            D: Future<Output = Result<Vec<UsageData>, SourceError>>,
+        {
+            // 进入 provider 前的耗时（路由、凭据装配），使 provider 的截止晚于外层
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let deadline = tokio::time::Instant::now() + CLI_FALLBACK_QUERY_BUDGET;
+            query_preferred_sources(true, deadline, std::future::pending(), desktop).await
+        }
+
+        let slow_failure = async {
+            tokio::time::sleep(DESKTOP_FALLBACK_SHARE).await;
+            Err::<Vec<UsageData>, _>(QueryError::deterministic("desktop window unavailable").into())
+        };
+        let err = tokio::time::timeout(outer, provider_run(slow_failure))
+            .await
+            .expect("外层不得先于 provider 的预算掐断")
+            .unwrap_err();
+        let message = err.message();
+        assert!(message.contains("CLI 查询超时"), "实际：{message}");
+        assert!(
+            message.contains("desktop window unavailable"),
+            "实际：{message}"
+        );
+
+        let last_moment_success = async {
+            tokio::time::sleep(DESKTOP_FALLBACK_SHARE - Duration::from_millis(50)).await;
+            parse_quota_summary(&json!({"groups": [{
+                "groupId": "gemini",
+                "buckets": [{"window": "5h", "remainingFraction": 0.37}]
+            }]}))
+            .map_err(SourceError::from)
+        };
+        let rows = tokio::time::timeout(outer, provider_run(last_moment_success))
+            .await
+            .expect("份额内成功的桌面兜底不得被外层当成超时丢弃")
+            .unwrap();
+        assert_eq!(crate::remaining_percent(&rows[0]), Some(37.0));
+    }
+
     /// 契约：预算链各环节数值自洽——CLI 30 秒；桌面兜底份额沿用 8 秒；
-    /// provider 单次总预算 = 二者之和，且不超过引擎为该分支给的外层超时。
+    /// provider 单次总预算 = 二者之和；引擎为该分支给的外层超时在总预算之上
+    /// 留出余量。
     #[test]
     fn cli_first_budget_chain_is_self_consistent() {
         assert_eq!(OFFICIAL_CLI_BUDGET, Duration::from_secs(30));
@@ -8836,10 +8885,14 @@ mod tests {
             CLI_FALLBACK_QUERY_BUDGET,
             OFFICIAL_CLI_BUDGET + DESKTOP_FALLBACK_SHARE
         );
+        assert!(
+            crate::query::OUTER_TIMEOUT_MARGIN >= Duration::from_secs(1),
+            "余量须盖得住 provider 截止晚于外层计时的那一截"
+        );
         assert_eq!(
             crate::query::ANTIGRAVITY_CLI_TIMEOUT,
-            CLI_FALLBACK_QUERY_BUDGET,
-            "引擎外层超时必须覆盖 provider 单次总预算，否则 CLI 预算被外层截断"
+            CLI_FALLBACK_QUERY_BUDGET + crate::query::OUTER_TIMEOUT_MARGIN,
+            "引擎外层超时须盖过 provider 单次总预算，否则 CLI 预算被外层截断"
         );
     }
 
