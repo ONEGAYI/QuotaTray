@@ -2500,15 +2500,7 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
         crate::state::reconcile_proxy_from_disk(&state);
     }
 
-    let engine = state.engine.read().unwrap().clone();
-    let result = engine.query(&state.vault, &entry).await;
-    // 在途查询迟到复核：同时核验条目仍在启用且配置版本/采样序数未被超越（#11）
-    let (outcome, maybe_action) =
-        commit_refetch_result_with_live_check(&state, &entry, result, ticket, || {
-            AppConfig::load(&state.paths.config())
-                .map(|cfg| cfg.providers.iter().any(|p| p.id == id && p.enabled))
-                .unwrap_or(true)
-        })?;
+    let (outcome, maybe_action) = query_and_commit(&state, &entry, ticket).await?;
 
     if matches!(
         maybe_action,
@@ -2519,6 +2511,59 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
     after_state_change(app, &state);
     let _ = app.emit("provider-state-changed", &id);
     Ok(outcome)
+}
+
+/// 引擎查询 + 票据校验提交，返回本次查询对调用方的结果与待派发的提醒动作
+/// （并入在途查询时动作为 None：提醒已由先行者派发）。
+///
+/// 经条目在途查询单飞闸门（[`crate::state::QuerySingleFlight`]）：同一条目
+/// 同一配置代次至多一个在途查询，在途期间到达的触发并入在途那次；配置
+/// 变更后的触发不并入旧代次。
+async fn query_and_commit(
+    state: &AppState,
+    entry: &ProviderEntry,
+    ticket: QueryTicket,
+) -> Result<(QueryOutcome, Option<BalanceAlertAction>), String> {
+    let flight = state
+        .commit_guard
+        .query_flights
+        .acquire(&entry.id, (ticket.epoch, ticket.rev));
+    match flight
+        .run_or_join(run_query_and_commit(state, entry, ticket))
+        .await
+    {
+        Some(committed) => committed,
+        None => {
+            // 并入在途那次：先行者已把结果提交进共享结果表并完成提醒与广播，
+            // 这里只复用其已提交的结果，不再查询、不重复提交
+            let outcome = state
+                .results
+                .read()
+                .unwrap()
+                .get(&entry.id)
+                .map(crate::state::EntryState::outcome)
+                .unwrap_or_default();
+            Ok((outcome, None))
+        }
+    }
+}
+
+/// 真正发起一次引擎查询并按票据提交（单飞闸门保护的「查询」段——必须把
+/// 提交也包在内，并入者被唤醒时结果才已落到共享结果表）。
+async fn run_query_and_commit(
+    state: &AppState,
+    entry: &ProviderEntry,
+    ticket: QueryTicket,
+) -> Result<(QueryOutcome, Option<BalanceAlertAction>), String> {
+    // clone（Arc 浅拷贝）后立即释放读锁，避免 guard 跨 await 破坏 Send
+    let engine = state.engine.read().unwrap().clone();
+    let result = engine.query(&state.vault, entry).await;
+    // 在途查询迟到复核：同时核验条目仍在启用且配置版本/采样序数未被超越（#11）
+    commit_refetch_result_with_live_check(state, entry, result, ticket, || {
+        AppConfig::load(&state.paths.config())
+            .map(|cfg| cfg.providers.iter().any(|p| p.id == entry.id && p.enabled))
+            .unwrap_or(true)
+    })
 }
 
 /// 查询单条目（IPC 命令入口）：实现在 [`refetch_and_store`]。
@@ -6406,6 +6451,209 @@ mod tests {
             catalog_updating: std::sync::atomic::AtomicBool::new(false),
             history: std::sync::Mutex::new(quota_core::HistoryStore::open_in_memory().unwrap()),
         })
+    }
+
+    // ---- 条目查询单飞 ------------------------------------------------------
+
+    const DEEPSEEK_BALANCE_BODY: &str =
+        r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"88.00"}]}"#;
+
+    /// 慢响应 mock：每次请求挂起 `delay` 后返回 `body`（`fail` 为真则超时）；
+    /// 统计总次数与并发峰值。
+    struct SlowHttp {
+        delay: std::time::Duration,
+        fail: bool,
+        calls: std::sync::atomic::AtomicUsize,
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak_in_flight: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl quota_core::http::HttpClient for SlowHttp {
+        async fn execute(
+            &self,
+            _req: quota_core::http::HttpRequest,
+        ) -> Result<quota_core::http::HttpResponse, quota_core::http::HttpError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let now = self
+                .in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            self.peak_in_flight
+                .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err(quota_core::http::HttpError::Timeout);
+            }
+            Ok(quota_core::http::HttpResponse {
+                status: 200,
+                body: DEEPSEEK_BALANCE_BODY.to_string(),
+                raw: DEEPSEEK_BALANCE_BODY.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    /// 沙箱目录守卫：测试结束（含 panic 提前返回）时删除目录，不在系统临时
+    /// 目录留残留。
+    struct SandboxDir(std::path::PathBuf);
+
+    impl Drop for SandboxDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// 沙箱状态 + 慢响应引擎 + 已落盘的启用条目。
+    fn sandbox_with_slow_http(
+        tag: &str,
+        delay: std::time::Duration,
+        fail: bool,
+    ) -> (
+        std::sync::Arc<AppState>,
+        std::sync::Arc<SlowHttp>,
+        ProviderEntry,
+        SandboxDir,
+    ) {
+        let root = transfer_path(tag, "unused.json")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let state = make_sandbox_state(&root);
+        let http = std::sync::Arc::new(SlowHttp {
+            delay,
+            fail,
+            calls: Default::default(),
+            in_flight: Default::default(),
+            peak_in_flight: Default::default(),
+        });
+        *state.engine.write().unwrap() =
+            quota_core::QueryEngine::new(http.clone(), quota_core::DEFAULT_TIMEOUT);
+        let mut e = entry(&format!("{tag}-deepseek"));
+        e.set_api_key(&state.vault, "sk-k").unwrap();
+        AppConfig {
+            providers: vec![e.clone()],
+            ..Default::default()
+        }
+        .save(&state.paths.config())
+        .unwrap();
+        (state, http, e, SandboxDir(root))
+    }
+
+    /// 契约：同一条目任一时刻至多一个在途查询——在途期间到达的触发（轮询
+    /// 到点、手动刷新、悬停面板刷新）并入在途那次、拿到同一份结果，不叠加
+    /// 第二个在途请求；上一次查询结束后到点的触发才发起新查询。
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_triggers_for_one_entry_share_a_single_inflight_query() {
+        use std::sync::atomic::Ordering;
+        // 10 秒的慢响应：落在非 CLI 路径 15 秒上限内，一次查询即成功（不走重试）
+        let (state, http, entry, _sandbox) =
+            sandbox_with_slow_http("single-flight", std::time::Duration::from_secs(10), false);
+        let ticket = || state.commit_guard.tracker.issue_ticket(&entry.id);
+        let (first, second, third) = tokio::join!(
+            query_and_commit(&state, &entry, ticket()),
+            query_and_commit(&state, &entry, ticket()),
+            query_and_commit(&state, &entry, ticket()),
+        );
+        assert_eq!(
+            http.calls.load(Ordering::SeqCst),
+            1,
+            "同一条目应只有一个在途查询"
+        );
+        assert_eq!(http.peak_in_flight.load(Ordering::SeqCst), 1);
+        for (outcome, action) in [first.unwrap(), second.unwrap(), third.unwrap()] {
+            assert!(outcome.ok);
+            assert_eq!(outcome.data.unwrap()[0].remaining, Some(88.0));
+            assert!(
+                matches!(action, None | Some(BalanceAlertAction::Silent)),
+                "并入的触发不重复派发提醒：{action:?}"
+            );
+        }
+        // 并入的触发不重复提交：历史只落一份
+        assert_eq!(
+            state.history.lock().unwrap().export_rows().unwrap().len(),
+            1
+        );
+
+        // 上一次查询已结束：下一次到点的触发照常发起新查询
+        let (next, _) = query_and_commit(&state, &entry, ticket()).await.unwrap();
+        assert!(next.ok);
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// 契约：在途查询失败（含超时）同样算「走完」——并入者拿到同一份失败
+    /// 结果，之后的触发照常发起新查询，闸门不因失败而卡死或积压排队。
+    #[tokio::test(start_paused = true)]
+    async fn failed_inflight_query_also_releases_the_flight_for_later_triggers() {
+        use std::sync::atomic::Ordering;
+        let (state, http, entry, _sandbox) = sandbox_with_slow_http(
+            "single-flight-fail",
+            std::time::Duration::from_secs(30),
+            true,
+        );
+        let started = tokio::time::Instant::now();
+        let ticket = || state.commit_guard.tracker.issue_ticket(&entry.id);
+        let (first, second) = tokio::join!(
+            query_and_commit(&state, &entry, ticket()),
+            query_and_commit(&state, &entry, ticket()),
+        );
+        for (outcome, _) in [first.unwrap(), second.unwrap()] {
+            assert!(!outcome.ok);
+            assert_eq!(
+                outcome.error.map(|e| e.kind).as_deref(),
+                Some("transient"),
+                "并入者应拿到与在途那次相同的失败结果"
+            );
+        }
+        // 非 CLI 路径一次查询含一次重试：15s 超时 + 2.5s + 15s 超时；
+        // 并入者等待但不再追加
+        assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(32_500));
+        let (after, _) = query_and_commit(&state, &entry, ticket()).await.unwrap();
+        assert!(!after.ok);
+        assert_eq!(
+            http.calls.load(Ordering::SeqCst),
+            4,
+            "失败后的新触发应重新发起查询"
+        );
+    }
+
+    /// 契约：配置变更后的触发不并入旧代次的在途查询——旧结果本就会被票据
+    /// 拒收，新配置必须立即用自己的查询拿到结果。
+    #[tokio::test(start_paused = true)]
+    async fn trigger_after_config_change_does_not_join_the_stale_inflight_query() {
+        use std::sync::atomic::Ordering;
+        let (state, http, entry, _sandbox) = sandbox_with_slow_http(
+            "single-flight-gen",
+            std::time::Duration::from_secs(10),
+            false,
+        );
+        let stale_ticket = state.commit_guard.tracker.issue_ticket(&entry.id);
+        let stale_state = std::sync::Arc::clone(&state);
+        let stale_entry = entry.clone();
+        let stale = tokio::spawn(async move {
+            query_and_commit(&stale_state, &stale_entry, stale_ticket).await
+        });
+        tokio::task::yield_now().await; // 旧代次查询已进入在途
+
+        state.commit_guard.tracker.bump_entry_rev(&entry.id, false);
+        let (stale, current) = tokio::join!(
+            stale,
+            query_and_commit(
+                &state,
+                &entry,
+                state.commit_guard.tracker.issue_ticket(&entry.id)
+            )
+        );
+        assert!(stale.unwrap().is_err(), "旧代次的迟到结果应被票据拒收");
+        let (outcome, _) = current.unwrap();
+        assert!(outcome.ok);
+        assert_eq!(
+            http.calls.load(Ordering::SeqCst),
+            2,
+            "配置变更后的触发应立即发起自己的查询"
+        );
     }
 
     #[test]

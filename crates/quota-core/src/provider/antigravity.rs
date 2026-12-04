@@ -242,7 +242,9 @@ pub(crate) async fn query_with_cache(
     loopback_http: &dyn HttpClient,
     prefer_cli: bool,
 ) -> Result<Vec<UsageData>, QueryError> {
-    // 排队等待单飞锁前先锁定全局截止时间，保证排队者在 QueryEngine 15s 外层预算内完成受控回退与哨兵保留（M2）
+    // 排队等待单飞锁前先锁定全局截止时间，保证排队者在引擎外层超时内
+    // （非 CLI 优先 15s / CLI 优先 38s，见 `query::query_path_timeout`）完成
+    // 受控回退与哨兵保留（M2）
     let total_budget = if prefer_cli {
         CLI_FALLBACK_QUERY_BUDGET
     } else {
@@ -452,17 +454,34 @@ pub(crate) trait DesktopEnv: Send + Sync {
 
 #[cfg_attr(target_os = "android", allow(dead_code))]
 const TOTAL_QUERY_BUDGET: Duration = Duration::from_secs(12);
-// 开启 CLI 后仍低于 QueryEngine 的 15s 外层超时，并给两个桌面来源留出预算。
-#[cfg(any(not(target_os = "android"), test))]
-const CLI_FALLBACK_QUERY_BUDGET: Duration = Duration::from_secs(14);
+
+/// 官方 CLI（`agy --print /usage`）单次查询预算。
+///
+/// 墙钟按**进程退出**计：实现读到 EOF 后还要 `wait()` 并以退出状态判定，
+/// 而 JSON 就绪后关闭阶段还有 0.9~4 秒。本机实测进程退出耗时：常规 3~5
+/// 秒，慢时 8~14 秒；耗时主要在启动与认证阶段（`--print-timeout` 不约束该
+/// 阶段），后台自更新器每 15 分钟的真实检查还可能多一次网络往返。旧的
+/// 6 秒上限会把这类尚可成功的慢查询误判成「CLI 超时」，放宽到 30 秒。
+pub(crate) const OFFICIAL_CLI_BUDGET: Duration = Duration::from_secs(30);
+
+/// CLI 超时或失败之后，桌面兜底（本地服务 / CDP 窗口）保有的份额：沿用
+/// CLI 预算 6 秒时代的 14 − 6 = 8 秒（发现 3 秒 + 本地服务 4 秒 + 候选
+/// 读取 1 秒），不因 CLI 放宽而被挤占。
+pub(crate) const DESKTOP_FALLBACK_SHARE: Duration = Duration::from_secs(8);
+
+/// CLI 优先时的 provider 单次总预算 = CLI 预算 + 桌面兜底份额。引擎为
+/// 「antigravity + prefer_antigravity_cli」分支给的外层超时
+/// （`crate::query::ANTIGRAVITY_CLI_TIMEOUT`）据此取值——外层必须覆盖它，
+/// 否则 CLI 预算被外层先一步截断、桌面兜底拿不到份额。
+pub(crate) const CLI_FALLBACK_QUERY_BUDGET: Duration =
+    Duration::from_secs(OFFICIAL_CLI_BUDGET.as_secs() + DESKTOP_FALLBACK_SHARE.as_secs());
+
 #[cfg_attr(target_os = "android", allow(dead_code))]
 const DISCOVERY_BUDGET: Duration = Duration::from_secs(3);
 #[cfg_attr(target_os = "android", allow(dead_code))]
 const LS_TOTAL_BUDGET: Duration = Duration::from_secs(4);
 #[cfg_attr(target_os = "android", allow(dead_code))]
 const CDP_CANDIDATES_BUDGET: Duration = Duration::from_secs(1);
-#[cfg(any(not(target_os = "android"), test))]
-const OFFICIAL_CLI_BUDGET: Duration = Duration::from_secs(6);
 #[cfg_attr(target_os = "android", allow(dead_code))]
 const MAX_CDP_HTTP_BYTES: usize = 2 * 1024 * 1024;
 
@@ -486,7 +505,7 @@ async fn query_with_deadline(
     loopback_http: &dyn HttpClient,
     total_deadline: tokio::time::Instant,
 ) -> Result<Vec<UsageData>, SourceError> {
-    // 全局唯一绝对截止时间（低于 QueryEngine 默认 15s），把发现、LS 与双栈 CDP 统一纳入同一预算（#4/M2）
+    // 全局唯一绝对截止时间（低于引擎对该路径给的外层超时），把发现、LS 与双栈 CDP 统一纳入同一预算（#4/M2）
     let now = tokio::time::Instant::now();
     if now >= total_deadline {
         return Err(QueryError::transient(LOCAL_TRANSIENT_ERR).into());
@@ -656,7 +675,9 @@ async fn query_preferred_sources(
     if now >= deadline {
         return Err(QueryError::transient(LOCAL_TRANSIENT_ERR));
     }
-    let cli_deadline = deadline.min(now + OFFICIAL_CLI_BUDGET);
+    // CLI 只用自己的预算（调用方剩余预算更短时取较短者），不挤占桌面兜底份额
+    let cli_budget = OFFICIAL_CLI_BUDGET.min(deadline - now);
+    let cli_deadline = now + cli_budget;
     let cli_error = match tokio::time::timeout_at(cli_deadline, cli).await {
         Ok(Ok(rows)) => {
             if is_disabled_only_sentinel(&rows)
@@ -669,7 +690,11 @@ async fn query_preferred_sources(
             return Ok(with_query_source(rows, "cli"));
         }
         Ok(Err(err)) => err,
-        Err(_) => QueryError::transient("官方 Antigravity CLI 查询超时。").into(),
+        Err(_) => QueryError::transient(format!(
+            "官方 Antigravity CLI 查询超时（{} 秒）。",
+            cli_budget.as_secs()
+        ))
+        .into(),
     };
     desktop.await.map_err(|desktop_error| {
         if let (
@@ -8725,17 +8750,70 @@ mod tests {
         assert_eq!(window_env.cdp_eval_calls.lock().unwrap().len(), 1);
     }
 
+    /// 契约：官方 CLI 分支可用满 30 秒预算——实测 8.4~12 秒、高峰更久的
+    /// `/usage` 不再被 6 秒上限误判成超时；这期间不得落入桌面兜底。
     #[tokio::test(start_paused = true)]
-    async fn official_cli_preference_cannot_consume_desktop_budget_or_run_when_disabled() {
-        let deadline = tokio::time::Instant::now() + TOTAL_QUERY_BUDGET;
-        let desktop = async { Err(QueryError::deterministic("desktop window unavailable").into()) };
-        let err = query_preferred_sources(true, deadline, std::future::pending(), desktop)
-            .await
-            .unwrap_err();
+    async fn official_cli_may_take_up_to_thirty_seconds() {
+        let deadline = tokio::time::Instant::now() + CLI_FALLBACK_QUERY_BUDGET;
+        let started = tokio::time::Instant::now();
+        let cli = async {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            parse_quota_summary(&json!({"groups": [{
+                "groupId": "gemini",
+                "buckets": [{"window": "5h", "remainingFraction": 0.37}]
+            }]}))
+            .map_err(SourceError::from)
+        };
+        let rows = query_preferred_sources(true, deadline, cli, async {
+            panic!("CLI 预算内成功前不得启动桌面兜底")
+        })
+        .await
+        .unwrap();
+        assert_eq!(crate::remaining_percent(&rows[0]), Some(37.0));
+        assert_eq!(rows[0].extra.as_ref().unwrap()["antigravity_source"], "cli");
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
+    }
+
+    /// 契约：CLI 超时只消耗自己的 30 秒，其后的桌面兜底仍保有原有份额
+    /// （6 秒时代 14 − 6 = 8 秒，不因 CLI 放宽而缩水）；关闭 CLI 优先时
+    /// CLI 路由绝不启动。
+    #[tokio::test(start_paused = true)]
+    async fn official_cli_timeout_leaves_desktop_fallback_its_own_share() {
+        let deadline = tokio::time::Instant::now() + CLI_FALLBACK_QUERY_BUDGET;
+        let mut desktop_polled_with = None;
+        let err = query_preferred_sources(true, deadline, std::future::pending(), async {
+            desktop_polled_with = Some(deadline - tokio::time::Instant::now());
+            Err::<Vec<UsageData>, _>(QueryError::deterministic("desktop window unavailable").into())
+        })
+        .await
+        .unwrap_err();
         assert!(err.is_transient());
         assert!(err.message().contains("CLI 查询超时"));
         assert!(err.message().contains("desktop window unavailable"));
-        assert!(tokio::time::Instant::now() < deadline);
+        let share = desktop_polled_with.expect("CLI 超时后应轮询桌面兜底");
+        assert!(
+            share + Duration::from_millis(50) >= DESKTOP_FALLBACK_SHARE,
+            "桌面兜底份额被 CLI 侵占：剩余 {share:?}"
+        );
+
+        // 份额内的慢桌面兜底仍能成功：CLI 30 秒超时 + 桌面 7.9 秒
+        let deadline = tokio::time::Instant::now() + CLI_FALLBACK_QUERY_BUDGET;
+        let started = tokio::time::Instant::now();
+        query_preferred_sources(true, deadline, std::future::pending(), async {
+            tokio::time::sleep(Duration::from_millis(7_900)).await;
+            parse_quota_summary(&json!({"groups": [{
+                "groupId": "gemini",
+                "buckets": [{"window": "5h", "remainingFraction": 0.37}]
+            }]}))
+            .map_err(SourceError::from)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_millis(37_900),
+            "应为 CLI 30 秒超时 + 桌面兜底 7.9 秒"
+        );
 
         let result = query_preferred_sources(
             false,
@@ -8746,6 +8824,23 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(result.message(), "desktop only");
+    }
+
+    /// 契约：预算链各环节数值自洽——CLI 30 秒；桌面兜底份额沿用 8 秒；
+    /// provider 单次总预算 = 二者之和，且不超过引擎为该分支给的外层超时。
+    #[test]
+    fn cli_first_budget_chain_is_self_consistent() {
+        assert_eq!(OFFICIAL_CLI_BUDGET, Duration::from_secs(30));
+        assert_eq!(DESKTOP_FALLBACK_SHARE, Duration::from_secs(8));
+        assert_eq!(
+            CLI_FALLBACK_QUERY_BUDGET,
+            OFFICIAL_CLI_BUDGET + DESKTOP_FALLBACK_SHARE
+        );
+        assert_eq!(
+            crate::query::ANTIGRAVITY_CLI_TIMEOUT,
+            CLI_FALLBACK_QUERY_BUDGET,
+            "引擎外层超时必须覆盖 provider 单次总预算，否则 CLI 预算被外层截断"
+        );
     }
 
     #[tokio::test]

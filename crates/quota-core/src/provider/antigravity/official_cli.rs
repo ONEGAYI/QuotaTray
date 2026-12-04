@@ -146,6 +146,10 @@ pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
     }
     .ok_or_else(|| QueryError::deterministic(NO_INSTALL))?;
     let mut cmd = tokio::process::Command::new(&binary);
+    // `--print-timeout` 与外层 CLI 预算（`super::OFFICIAL_CLI_BUDGET`，30 秒）对齐。
+    // 实测它不约束启动与认证阶段、会截断 agent 轮次；是否约束 `/usage` 本身
+    // 未实测——若约束，沿用 5 秒会在外层预算耗尽前自行中止慢查询，使放宽
+    // 失效。外层仍以 30 秒硬截止（kill_on_drop）兜底。
     let args = [
         "--settings",
         r#"{"disableSlashCommands":false}"#,
@@ -154,7 +158,7 @@ pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
         "--output-format",
         "json",
         "--print-timeout",
-        "5s",
+        "30s",
         "--log-file",
         if cfg!(target_os = "windows") {
             "NUL"

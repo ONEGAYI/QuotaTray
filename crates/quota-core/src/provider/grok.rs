@@ -61,7 +61,7 @@ impl NativeProvider for Grok {
 }
 
 fn read_grok_token() -> Result<String, String> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = super::cli_home_dir() else {
         return Err("无法定位用户主目录".into());
     };
     let path = home.join(".grok").join("auth.json");

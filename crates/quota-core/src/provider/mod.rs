@@ -21,6 +21,8 @@ pub mod zhipu;
 pub mod zhipu_metered;
 
 pub use aliyun_bss::AliyunBss;
+/// 「官方 CLI + 桌面兜底」的 provider 单次总预算（引擎为该分支的外层超时须覆盖它）。
+pub(crate) use antigravity::CLI_FALLBACK_QUERY_BUDGET as ANTIGRAVITY_CLI_QUERY_BUDGET;
 pub(crate) use antigravity::query_with_official_cli as query_antigravity_with_cli;
 pub use claude::Claude;
 pub use codex::Codex;
@@ -190,6 +192,17 @@ fn cli_creds_read_error(
         ),
         _ => format!("读取 {} 失败：{err}", path.display()),
     }
+}
+
+/// CLI 凭据型平台定位登录文件所用的用户主目录。生产恒为 `dirs::home_dir()`；
+/// 测试可经 [`testing::override_cli_home`] 定向到临时目录，使「登录文件缺失 /
+/// 存在」两种分支的契约测试不依赖开发机是否安装并登录过对应 CLI。
+pub(crate) fn cli_home_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = testing::current_cli_home_override() {
+        return Some(dir);
+    }
+    dirs::home_dir()
 }
 
 /// CLI 凭据文件的进程内快照（key = 凭据文件路径，value = 文件内容）。
@@ -406,12 +419,74 @@ pub(crate) fn parse_error(provider: &str, expected: &str) -> QueryError {
 
 #[cfg(test)]
 pub(crate) mod testing {
-    //! 平台实现共用的 mock HTTP 客户端。
+    //! 平台实现共用的 mock HTTP 客户端与 CLI 登录目录测试缝。
 
     use async_trait::async_trait;
     use std::time::Duration;
 
     use crate::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
+
+    thread_local! {
+        static CLI_HOME_OVERRIDE: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// 当前线程生效的主目录定向（见 [`override_cli_home`]）。
+    pub(crate) fn current_cli_home_override() -> Option<std::path::PathBuf> {
+        CLI_HOME_OVERRIDE.with(|slot| slot.borrow().clone())
+    }
+
+    /// 把 [`super::cli_home_dir`] 定向到 `home`，守卫存活期间本线程持续生效
+    /// （引擎重试的第二次查询同样落在临时目录内），析构时还原。
+    /// 同一线程不支持嵌套定向。
+    pub(crate) fn override_cli_home(home: std::path::PathBuf) -> CliHomeOverride {
+        CLI_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = Some(home));
+        CliHomeOverride(())
+    }
+
+    #[must_use]
+    pub(crate) struct CliHomeOverride(());
+
+    impl Drop for CliHomeOverride {
+        fn drop(&mut self) {
+            CLI_HOME_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    /// 临时「用户主目录」：按 `(相对路径, 文件内容)` 写入若干文件（父目录
+    /// 自动创建），守卫析构时整目录删除。用于让 CLI 凭据型平台的分支测试
+    /// 与开发机真实主目录解耦。
+    pub(crate) struct TempHome {
+        root: std::path::PathBuf,
+    }
+
+    impl TempHome {
+        pub(crate) fn with_files(files: &[(&str, &str)]) -> Self {
+            static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let unique = format!(
+                "quota-core-test-home-{}-{}",
+                std::process::id(),
+                NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let root = std::env::temp_dir().join(unique);
+            for (relative, content) in files {
+                let path = root.join(relative);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, content).unwrap();
+            }
+            Self { root }
+        }
+
+        pub(crate) fn path(&self) -> &std::path::Path {
+            &self.root
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
 
     pub struct MockHttp {
         pub status: u16,

@@ -373,11 +373,100 @@ impl EntryCommitTracker {
     }
 }
 
+/// 条目配置代次：`EntryCommitTracker` 票据的 (epoch, rev)。配置变更（编辑/
+/// 删除/导入）会推进它，使在途的旧查询结果作废。
+pub type ConfigGeneration = (u64, u64);
+
+/// 条目在途查询单飞闸门：同一条目、同一配置代次任一时刻至多一个在途查询。
+///
+/// 桌面端触发 `query_provider` 的入口很多——主窗 React Query 轮询、托盘
+/// 「立即刷新」（`invalidateQueries` 默认取消在途并重发）、悬停面板的单条/
+/// 全量刷新 mutation——它们分属两个 WebView 的缓存层，前端去重管不到彼此，
+/// IPC 也不可取消。后端在这里做硬保证：在途期间到达的触发**并入**在途那次
+/// （等它走完、复用其已提交的结果），不排队、不叠加第二个在途请求；查询
+/// 成功、失败、超时都算「走完」。查询预算放宽后（Antigravity CLI 优先分支
+/// 含重试最坏 78.5 秒）这一点尤其重要——否则连续触发会叠出一串并发查询，
+/// 先发起的那次还会因「被新采样超越」被拒收。
+///
+/// 配置变更后的触发不并入旧代次：旧结果本就会被票据拒收，新配置必须立即用
+/// 自己的查询拿到结果（旧代次的在途查询成为孤儿，与 #11 的迟到结果丢弃
+/// 语义一致）。
+#[derive(Debug, Default)]
+pub struct QuerySingleFlight {
+    /// 每条目一个闸门（与 `EntryCommitTracker` 的条目锁同款：随条目 id 常驻）。
+    flights: Mutex<HashMap<String, std::sync::Arc<QueryFlight>>>,
+}
+
+/// 单个条目在某一配置代次下的在途闸门。
+#[derive(Debug)]
+pub struct QueryFlight {
+    generation: ConfigGeneration,
+    /// 在途查询持有；后来者等它释放。
+    gate: tokio::sync::Mutex<()>,
+    /// 已走完的查询计数（成功/失败/超时均计）——后来者据此判断在途那次
+    /// 是否已替自己完成。
+    finished: std::sync::atomic::AtomicU64,
+}
+
+impl QuerySingleFlight {
+    /// 取得条目 `id` 在配置代次 `generation` 下的闸门。代次随配置变更单调
+    /// 递增：到来的代次比现存闸门新时整体替换（旧代次的在途查询继续跑完，
+    /// 其提交由票据拒收）；迟到的旧代次触发（取票据之后才发生配置变更）
+    /// 既不替换新代次闸门也不并入——给一个不入表的独立闸门，其结果本就会
+    /// 被票据拒收。
+    pub(crate) fn acquire(
+        &self,
+        id: &str,
+        generation: ConfigGeneration,
+    ) -> std::sync::Arc<QueryFlight> {
+        let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        let flight = flights
+            .entry(id.to_string())
+            .or_insert_with(|| std::sync::Arc::new(QueryFlight::new(generation)));
+        if flight.generation != generation {
+            if generation < flight.generation {
+                return std::sync::Arc::new(QueryFlight::new(generation));
+            }
+            *flight = std::sync::Arc::new(QueryFlight::new(generation));
+        }
+        std::sync::Arc::clone(flight)
+    }
+}
+
+impl QueryFlight {
+    fn new(generation: ConfigGeneration) -> Self {
+        Self {
+            generation,
+            gate: tokio::sync::Mutex::new(()),
+            finished: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// 运行一次「查询 + 提交」；若本次到达之前已在途的同代次查询先行走完，
+    /// 则并入它并返回 `None`（调用方复用先行者已提交的结果，不再查询）。
+    ///
+    /// `run` 必须把提交也包含在内：完成计数在 `run` 返回之后才递增，保证
+    /// 并入者被唤醒时先行者的结果已经落到共享结果表。
+    pub(crate) async fn run_or_join<F: std::future::Future>(&self, run: F) -> Option<F::Output> {
+        let seen = self.finished.load(std::sync::atomic::Ordering::SeqCst);
+        let _permit = self.gate.lock().await;
+        if self.finished.load(std::sync::atomic::Ordering::SeqCst) != seen {
+            return None;
+        }
+        let output = run.await;
+        self.finished
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some(output)
+    }
+}
+
 /// 同一数据目录（规范化真实路径）的前台与 Android 后台 Worker 共享提交屏障（M7/M8/L4）。
 #[derive(Debug, Default)]
 pub struct DataDirCommitGuard {
     pub barrier: RwLock<()>,
     pub tracker: EntryCommitTracker,
+    /// 条目在途查询单飞闸门（前台 `query_provider` 入口；见 [`QuerySingleFlight`]）。
+    pub query_flights: QuerySingleFlight,
     pub snapshot_lock: Mutex<()>,
     config_write: Mutex<()>,
 }
@@ -408,6 +497,151 @@ fn config_edit_locks_its_read_modify_write_against_import_and_other_edits() {
     });
     assert!(guard.barrier.try_write().is_ok(), "副作用发射前须释放屏障");
     assert!(guard.config_write.try_lock().is_ok());
+}
+
+#[cfg(test)]
+mod query_single_flight_tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    /// 契约：同一条目同一配置代次的并发触发只运行一次，其余全部并入在途那次
+    /// （在它走完的时刻一起返回），不排队再各跑一遍。
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_triggers_run_once_and_the_rest_join() {
+        let flights = QuerySingleFlight::default();
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let flight = flights.acquire("e1", (0, 0));
+            let runs = std::sync::Arc::clone(&runs);
+            handles.push(tokio::spawn(async move {
+                let arrived_at = tokio::time::Instant::now();
+                let outcome = flight
+                    .run_or_join(async {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        "leader"
+                    })
+                    .await;
+                (arrived_at, tokio::time::Instant::now(), outcome)
+            }));
+        }
+        let mut joined_at = Vec::new();
+        let mut leaders = 0;
+        for handle in handles {
+            let (arrived_at, done_at, outcome) = handle.await.unwrap();
+            assert_eq!(arrived_at, started, "全部触发都在在途期间到达");
+            match outcome {
+                Some("leader") => leaders += 1,
+                Some(_) => panic!("未知结果"),
+                None => joined_at.push(done_at),
+            }
+        }
+        assert_eq!(leaders, 1, "只应有一个在途查询");
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        assert_eq!(joined_at.len(), 5);
+        for done_at in joined_at {
+            assert_eq!(
+                done_at,
+                started + Duration::from_secs(30),
+                "并入者应在在途那次走完的时刻返回，不再追加查询"
+            );
+        }
+    }
+
+    /// 契约：上一次查询走完之后到达的触发发起自己的查询（并入只针对在途）。
+    #[tokio::test(start_paused = true)]
+    async fn trigger_after_completion_runs_its_own_query() {
+        let flights = QuerySingleFlight::default();
+        let flight = flights.acquire("e1", (0, 0));
+        assert_eq!(flight.run_or_join(async { 1 }).await, Some(1));
+        assert_eq!(flight.run_or_join(async { 2 }).await, Some(2));
+        // 失败也算走完：先行者让出一次保证并入者在其在途期间到达；
+        // 并入者拿到先行者的失败，之后的触发照常运行
+        let leader = flights.acquire("e2", (0, 0));
+        let (first, second) = tokio::join!(
+            leader.run_or_join(async {
+                tokio::task::yield_now().await;
+                Err::<(), _>("timeout")
+            }),
+            leader.run_or_join(async { Err::<(), _>("must not run") }),
+        );
+        assert_eq!(first, Some(Err("timeout")));
+        assert_eq!(second, None);
+        assert_eq!(leader.run_or_join(async { "fresh" }).await, Some("fresh"));
+    }
+
+    /// 契约：配置变更后的触发不并入旧代次的在途查询——立即运行自己的，
+    /// 不等旧代次走完。
+    #[tokio::test(start_paused = true)]
+    async fn trigger_of_a_new_generation_does_not_join_the_stale_flight() {
+        let flights = QuerySingleFlight::default();
+        let stale = flights.acquire("e1", (0, 0));
+        let started = tokio::time::Instant::now();
+        let (stale_out, (new_done_at, new_out)) = tokio::join!(
+            stale.run_or_join(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                "stale"
+            }),
+            async {
+                // 让旧代次先进入在途
+                tokio::task::yield_now().await;
+                let done = flights
+                    .acquire("e1", (0, 1))
+                    .run_or_join(async { "current" })
+                    .await;
+                (tokio::time::Instant::now(), done)
+            }
+        );
+        assert_eq!(stale_out, Some("stale"));
+        assert_eq!(new_out, Some("current"));
+        assert_eq!(new_done_at, started, "新代次不应等待旧代次");
+    }
+
+    /// 契约：闸门按条目隔离，不同条目的在途查询互不阻塞。
+    #[tokio::test(start_paused = true)]
+    async fn flights_are_isolated_per_entry() {
+        let flights = QuerySingleFlight::default();
+        let slow_flight = flights.acquire("a", (0, 0));
+        let fast_flight = flights.acquire("b", (0, 0));
+        let (slow, fast) = tokio::join!(
+            slow_flight.run_or_join(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                "a"
+            }),
+            fast_flight.run_or_join(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                "b"
+            }),
+        );
+        assert_eq!(slow, Some("a"));
+        assert_eq!(fast, Some("b"));
+    }
+
+    /// 契约：迟到的旧代次触发（取票据之后才发生配置变更）不挤掉新代次的
+    /// 闸门——之后的新代次触发仍能并入在途查询。
+    #[test]
+    fn stale_trigger_does_not_evict_the_current_generation_flight() {
+        use std::sync::Arc;
+        let flights = QuerySingleFlight::default();
+        assert!(Arc::ptr_eq(
+            &flights.acquire("e1", (0, 0)),
+            &flights.acquire("e1", (0, 0))
+        ));
+        let current = flights.acquire("e1", (0, 1));
+        let stale = flights.acquire("e1", (0, 0));
+        assert!(!Arc::ptr_eq(&stale, &current), "旧代次触发不得并入新代次");
+        assert!(
+            Arc::ptr_eq(&flights.acquire("e1", (0, 1)), &current),
+            "新代次闸门不得被迟到的旧代次触发挤掉"
+        );
+        // 全库变更推进 epoch 后同理
+        let bumped = flights.acquire("e1", (1, 2));
+        assert!(!Arc::ptr_eq(&flights.acquire("e1", (0, 9)), &bumped));
+        assert!(Arc::ptr_eq(&flights.acquire("e1", (1, 2)), &bumped));
+    }
 }
 
 fn strip_verbatim(p: PathBuf) -> PathBuf {
@@ -632,14 +866,18 @@ pub fn reconcile_proxy_from_disk(state: &AppState) -> bool {
 /// 全局网络代理端口时装配（条目 use_proxy 决定路由，未配端口而条目
 /// 开代理 → 引擎路由层确定性引导）。主机缺省回退 127.0.0.1（桌面本机
 /// 代理语义；Android 经主机字段指向电脑等远程代理）。
+///
+/// 客户端的 HTTP 栈兜底取 `HTTP_FALLBACK_TIMEOUT`（引擎各路径超时的最大值），
+/// 业务超时仍由引擎按路径收紧（`DEFAULT_TIMEOUT` 15 秒起）：兜底若用
+/// `DEFAULT_TIMEOUT`，会先于引擎掐断 CLI 路径的 30 秒档。
 pub(crate) fn build_engine(
     proxy_host: Option<&str>,
     proxy_port: Option<u16>,
 ) -> Result<QueryEngine, quota_core::http::HttpError> {
-    let direct = quota_core::http::ReqwestHttpClient::new(quota_core::DEFAULT_TIMEOUT)?;
+    let direct = quota_core::http::ReqwestHttpClient::new(quota_core::HTTP_FALLBACK_TIMEOUT)?;
     let proxied = match quota_core::update::proxy_url_of_host(proxy_host, proxy_port).as_deref() {
         Some(url) => Some(quota_core::http::ReqwestHttpClient::new_with_proxy(
-            quota_core::DEFAULT_TIMEOUT,
+            quota_core::HTTP_FALLBACK_TIMEOUT,
             Some(url),
         )?),
         None => None,

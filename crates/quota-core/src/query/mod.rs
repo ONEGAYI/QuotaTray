@@ -13,16 +13,82 @@ use crate::model::UsageData;
 use crate::provider;
 use crate::vault::Vault;
 
-/// 业务级默认超时（取 cc-switch clamp(2,30) 区间内的 15 秒）。
+/// 业务级默认超时（取 cc-switch clamp(2,30) 区间内的 15 秒）：非 CLI 路径
+/// （其余预置平台、模板、脚本）单次查询的端到端上限，也是全部路径的下限
+/// （调用方显式配置了更长的超时不被截短）。
+///
+/// 单条目最坏总时长 = 单次超时 + [`TRANSIENT_RETRY_DELAY`] + 单次超时：
+/// - 非 CLI 路径：15 + 2.5 + 15 ≈ 32.5 秒；
+/// - CLI 凭据型平台（[`CLI_PATH_TIMEOUT`]）：30 + 2.5 + 30 = 62.5 秒；
+/// - Antigravity CLI 优先分支（[`ANTIGRAVITY_CLI_TIMEOUT`]）：38 + 2.5 + 38 = 78.5 秒。
+///
+/// 消费方时限核对：
+/// - 桌面轮询周期 ≥ 1 分钟（设置 sanitize 的下限）且从上一次查询**结束**时刻
+///   起算，在途查询不与下一轮重叠；CLI `--watch` 同为「查完再睡」；
+///   IPC 层没有自己的超时。
+/// - Android 后台刷新是**串行**循环：CLI 路径在 Android 不放宽
+///   （见 [`query_path_timeout`]），N 条全瞬时失败时总时长上限仍为
+///   N × 32.5 秒（18 条逼近、第 19 条即越限 WorkManager 10 分钟限；
+///   典型条目数 ≤10 时 ≤325 秒，安全余量充足）。
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 瞬时失败自动重试的间隔：代理软件切换节点/重载配置的扰动窗口多为
-/// 秒级，2.5 秒足以跨过绝大多数。单条目最坏总时长 15 + 2.5 + 15 ≈
-/// 32.5 秒；消费方时限按条目数核对——桌面/CLI 轮询周期内各条目并发
-/// 查询（≥ 1 分钟周期无虞），Android 后台刷新是**串行**循环，N 条全
-/// 瞬时失败时总时长上限 N × 32.5 秒（18 条逼近、第 19 条即越限
-/// WorkManager 10 分钟限；典型条目数 ≤10 时 ≤325 秒，安全余量充足）。
+/// 秒级，2.5 秒足以跨过绝大多数。
 pub const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(2500);
+
+/// CLI 路径的单次查询超时档：CLI 凭据型平台（claude / codex / gemini /
+/// grok / antigravity，见 [`provider::uses_cli_credentials`]）与 Antigravity
+/// CLI 优先分支都从本机官方 CLI 取数——CLI 的启动与认证阶段耗时以十秒计
+/// （`agy --print /usage` 按进程退出计，慢时 8~14 秒），15 秒会把尚可
+/// 成功的慢查询误判成超时，故放宽到 30 秒。
+///
+/// 只在存在官方 CLI 的平台生效：Android 不放宽（应用层另以
+/// `mobile_cli_provider_blocked` 挡掉这些平台；登录文件缺失本身也是立即的
+/// 确定性失败，不占超时）。
+pub const CLI_PATH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 「antigravity + prefer_antigravity_cli」分支的外层超时：必须覆盖 provider
+/// 的单次总预算（官方 CLI 30 秒 + 桌面兜底份额 8 秒），否则 CLI 预算被
+/// 外层先一步截断、桌面兜底拿不到份额。
+pub(crate) const ANTIGRAVITY_CLI_TIMEOUT: Duration = provider::ANTIGRAVITY_CLI_QUERY_BUDGET;
+
+/// HTTP 栈兜底超时：`reqwest::Client` 的整请求超时（从发起到读完响应体）。
+/// 恒取引擎各路径超时的最大值——查询用的客户端一律以它构造，由引擎按
+/// 路径收紧（非 CLI 15 秒 / CLI 30 秒 / Antigravity CLI 优先 38 秒），
+/// 先超时的永远是引擎，用户看到的是与实际预算一致的「查询超时（N 秒）」
+/// 而非 HTTP 栈的「请求超时」。兜底若小于引擎给 CLI 路径的超时，30 秒
+/// 放宽会被 HTTP 栈在 15 秒掐掉而不生效。
+pub const HTTP_FALLBACK_TIMEOUT: Duration =
+    if ANTIGRAVITY_CLI_TIMEOUT.as_secs() > CLI_PATH_TIMEOUT.as_secs() {
+        ANTIGRAVITY_CLI_TIMEOUT
+    } else {
+        CLI_PATH_TIMEOUT
+    };
+
+/// 按查询路径选单次超时（纯函数；`android` 由调用方以 `cfg!` 传入，主机
+/// 单测得以覆盖 Android 分支）：
+/// - Antigravity CLI 优先分支：覆盖 provider 的「CLI + 桌面兜底」总预算；
+/// - 其余 CLI 凭据型平台：[`CLI_PATH_TIMEOUT`] 档；
+/// - 其余路径（其他预置平台、模板、脚本）：`base`。
+///
+/// 各档均以 `base` 为下限；Android 上 CLI 路径不存在，一律沿用 `base`——
+/// 这是 [`DEFAULT_TIMEOUT`] 文档中 Android 串行上限推导成立的结构性保证，
+/// 不依赖应用层屏蔽是否完备。
+pub(crate) fn query_path_timeout(entry: &ProviderEntry, base: Duration, android: bool) -> Duration {
+    if android {
+        return base;
+    }
+    let ProviderKind::Native { provider } = &entry.kind else {
+        return base;
+    };
+    if provider == "antigravity" && entry.prefer_antigravity_cli {
+        base.max(ANTIGRAVITY_CLI_TIMEOUT)
+    } else if provider::uses_cli_credentials(provider) {
+        base.max(CLI_PATH_TIMEOUT)
+    } else {
+        base
+    }
+}
 
 #[derive(Clone)]
 pub struct QueryEngine {
@@ -56,11 +122,16 @@ impl QueryEngine {
         }
     }
 
-    /// 生产默认构造：reqwest 客户端（rustls）+ 15 秒业务超时。
+    /// 生产默认构造：reqwest 客户端（rustls）+ [`DEFAULT_TIMEOUT`] 业务超时。
+    ///
+    /// 客户端的 HTTP 栈兜底取 [`HTTP_FALLBACK_TIMEOUT`] 而非 DEFAULT_TIMEOUT：
+    /// 引擎按路径收紧，HTTP 栈不得先于引擎掐断 CLI 路径的 30 秒档。自备
+    /// 客户端的装配方（[`Self::new`] / [`Self::with_proxied`]）同样应以
+    /// HTTP_FALLBACK_TIMEOUT 构造查询通道客户端。
     ///
     /// 引擎应全局复用单个实例——reqwest Client 内部持有连接池与 DNS 缓存。
     pub fn with_default_client() -> Result<Self, crate::http::HttpError> {
-        let http = ReqwestHttpClient::new(DEFAULT_TIMEOUT)?;
+        let http = ReqwestHttpClient::new(HTTP_FALLBACK_TIMEOUT)?;
         Ok(Self::new(Arc::new(http), DEFAULT_TIMEOUT))
     }
 
@@ -94,6 +165,11 @@ impl QueryEngine {
     /// 2.5 秒后再打一次对端，固定间隔暂不读 Retry-After）；确定性
     /// 错误（认证/解析类）零重试——立即透出。重试用同一 HTTP 客户端，
     /// 但失败连接已被 hyper 丢弃，重发即新连接。
+    ///
+    /// 单次查询的超时按路径分档（[`query_path_timeout`]）：非 CLI 路径
+    /// [`DEFAULT_TIMEOUT`]，CLI 凭据型平台 [`CLI_PATH_TIMEOUT`]，Antigravity
+    /// CLI 优先分支 [`ANTIGRAVITY_CLI_TIMEOUT`]；超时文案「查询超时（N 秒）」
+    /// 的 N 即该档取值。每次重试各自计一份完整的单次超时。
     pub async fn query(
         &self,
         vault: &Vault,
@@ -143,11 +219,12 @@ impl QueryEngine {
         entry: &ProviderEntry,
     ) -> Result<Vec<UsageData>, QueryError> {
         let http = self.route_http(entry)?;
+        let timeout = query_path_timeout(entry, self.timeout, cfg!(target_os = "android"));
         match &entry.kind {
             ProviderKind::Native { provider: id } => {
                 if id == "antigravity" && entry.prefer_antigravity_cli {
                     return self
-                        .with_timeout(provider::query_antigravity_with_cli())
+                        .with_timeout(provider::query_antigravity_with_cli(), timeout)
                         .await;
                 }
                 let native = provider::find(id)
@@ -161,30 +238,32 @@ impl QueryEngine {
                     entry.credentials(vault)?
                 };
                 let fut = native.query(&creds, http, entry.plan_variant);
-                self.with_timeout(fut).await
+                self.with_timeout(fut, timeout).await
             }
             ProviderKind::Template(config) => {
                 let creds = entry.credentials(vault)?;
                 let fut = crate::template::execute(http, config, &creds, entry.base_url.as_deref());
-                self.with_timeout(fut).await
+                self.with_timeout(fut, timeout).await
             }
             ProviderKind::Script(config) => {
                 let creds = entry.credentials(vault)?;
                 let fut = crate::script::execute(http, config, &creds, entry.base_url.as_deref());
-                self.with_timeout(fut).await
+                self.with_timeout(fut, timeout).await
             }
         }
     }
 
-    async fn with_timeout<F>(&self, fut: F) -> Result<Vec<UsageData>, QueryError>
+    /// 以 `timeout`（调用方按 [`query_path_timeout`] 选定）包裹单次查询；超时
+    /// 归为瞬时失败，文案中的秒数与实际超时一致。
+    async fn with_timeout<F>(&self, fut: F, timeout: Duration) -> Result<Vec<UsageData>, QueryError>
     where
         F: std::future::Future<Output = Result<Vec<UsageData>, QueryError>>,
     {
-        match tokio::time::timeout(self.timeout, fut).await {
+        match tokio::time::timeout(timeout, fut).await {
             Ok(result) => result,
             Err(_elapsed) => Err(QueryError::transient(format!(
                 "查询超时（{} 秒）",
-                self.timeout.as_secs()
+                timeout.as_secs()
             ))),
         }
     }
@@ -569,5 +648,201 @@ mod tests {
             e
         };
         assert!(engine.route_http(&deep).is_err());
+    }
+
+    // ---- 查询超时按路径分档 ------------------------------------------------
+
+    const CLAUDE_LOGIN_FILE: (&str, &str) = (
+        ".claude/.credentials.json",
+        r#"{"claudeAiOauth":{"accessToken":"test-access-token"}}"#,
+    );
+    const CODEX_LOGIN_FILE: (&str, &str) = (
+        ".codex/auth.json",
+        r#"{"auth_mode":"chatgpt","tokens":{"access_token":"test-access-token"}}"#,
+    );
+    const CLAUDE_USAGE: &str = r#"{"five_hour":{"utilization":12.5}}"#;
+    const CODEX_USAGE: &str =
+        r#"{"rate_limit":{"primary_window":{"used_percent":20,"limit_window_seconds":18000}}}"#;
+
+    /// `delay` 秒后才返回 `body` 的慢响应用于平台 `provider`，返回 (引擎, mock)。
+    fn slow_response_engine(
+        delay: Duration,
+        body: &str,
+    ) -> (QueryEngine, std::sync::Arc<MockHttp>) {
+        let mut http = MockHttp::delayed(delay);
+        http.body = body.to_string();
+        let http = std::sync::Arc::new(http);
+        (QueryEngine::new(http.clone(), DEFAULT_TIMEOUT), http)
+    }
+
+    /// 契约：CLI 凭据型平台的单次查询超时放宽到 30 秒档且端到端生效——
+    /// 20 秒才返回的慢响应必须成功（旧的 15 秒上限会把它掐断成瞬时超时，
+    /// 再白等一次重试）。登录文件放在临时主目录，结果与开发机是否安装并
+    /// 登录过对应 CLI 无关。
+    #[tokio::test(start_paused = true)]
+    async fn cli_credential_platform_allows_slow_response_beyond_fifteen_seconds() {
+        let home =
+            crate::provider::testing::TempHome::with_files(&[CLAUDE_LOGIN_FILE, CODEX_LOGIN_FILE]);
+        let _override = crate::provider::testing::override_cli_home(home.path().to_path_buf());
+        assert_eq!(
+            crate::provider::cli_home_dir(),
+            Some(home.path().to_path_buf()),
+            "主目录定向未生效"
+        );
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let (engine, http) = slow_response_engine(Duration::from_secs(20), CLAUDE_USAGE);
+        let data = engine.query(&vault, &entry("claude")).await.unwrap();
+        assert_eq!(data[0].remaining, Some(87.5));
+        assert_eq!(started.elapsed(), Duration::from_secs(20));
+        assert_eq!(http.captured_requests().len(), 1, "不应触发重试");
+
+        let (engine, http) = slow_response_engine(Duration::from_secs(20), CODEX_USAGE);
+        let data = engine.query(&vault, &entry("codex")).await.unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(http.captured_requests().len(), 1, "不应触发重试");
+    }
+
+    /// 契约：CLI 凭据型平台的超时档是 30 秒（不是无限放宽）——更慢的响应
+    /// 在 30 秒被切断，文案与实际超时一致。
+    #[tokio::test(start_paused = true)]
+    async fn cli_credential_platform_times_out_at_thirty_second_tier() {
+        let home = crate::provider::testing::TempHome::with_files(&[CLAUDE_LOGIN_FILE]);
+        let _override = crate::provider::testing::override_cli_home(home.path().to_path_buf());
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let (engine, http) = slow_response_engine(Duration::from_secs(60), CLAUDE_USAGE);
+        let err = engine.query(&vault, &entry("claude")).await.unwrap_err();
+        assert!(err.is_transient());
+        assert_eq!(err.message(), "查询超时（30 秒）");
+        // 首次 30 秒超时 + 2.5 秒重试间隔 + 重试 30 秒超时
+        assert_eq!(started.elapsed(), Duration::from_millis(62_500));
+        assert_eq!(http.captured_requests().len(), 2, "瞬时失败仍重试一次");
+    }
+
+    /// 契约：登录文件缺失是立即的确定性失败——不发起网络请求、不重试、
+    /// 不占用（放宽后的）超时预算。放宽超时不得把「未登录」变成干等 30 秒。
+    #[tokio::test(start_paused = true)]
+    async fn missing_cli_login_file_fails_immediately_without_consuming_timeout() {
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+        for provider in ["claude", "codex", "gemini", "grok"] {
+            let home = crate::provider::testing::TempHome::with_files(&[]);
+            let _override = crate::provider::testing::override_cli_home(home.path().to_path_buf());
+            let started = tokio::time::Instant::now();
+            let (engine, http) = slow_response_engine(Duration::from_secs(60), "{}");
+            let err = engine.query(&vault, &entry(provider)).await.unwrap_err();
+            assert!(
+                !err.is_transient(),
+                "{provider}：登录文件缺失应为确定性失败"
+            );
+            assert!(
+                http.captured_requests().is_empty(),
+                "{provider}：登录文件缺失不得发网络请求"
+            );
+            assert_eq!(
+                tokio::time::Instant::now(),
+                started,
+                "{provider}：登录文件缺失不得占用超时预算"
+            );
+        }
+    }
+
+    /// 契约：非 CLI 路径（其余预置平台、模板、脚本）端到端仍是 15 秒，
+    /// 不随 CLI 路径的放宽而变化。
+    #[tokio::test(start_paused = true)]
+    async fn non_cli_paths_keep_fifteen_second_timeout() {
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+        let mut deep = entry("deepseek");
+        deep.set_api_key(&vault, "sk-k").unwrap();
+
+        let (engine, _) = slow_response_engine(
+            Duration::from_secs(20),
+            r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"88.00"}]}"#,
+        );
+        let err = engine.query(&vault, &deep).await.unwrap_err();
+        assert!(err.is_transient());
+        assert_eq!(err.message(), "查询超时（15 秒）");
+    }
+
+    /// 契约：超时按路径分档——非 CLI 路径保持 15 秒；CLI 凭据型平台 30 秒档；
+    /// Antigravity CLI 优先分支覆盖「CLI 30 秒 + 桌面兜底份额」；显式配置的
+    /// 更长超时不被截短；Android 一律不放宽（后台串行上限推导的结构性保证）。
+    #[test]
+    fn timeout_tiers_follow_the_query_path() {
+        let base = DEFAULT_TIMEOUT;
+        for id in ["deepseek", "openrouter", "aliyun_bss", "zhipu"] {
+            assert_eq!(query_path_timeout(&entry(id), base, false), base, "{id}");
+        }
+        for id in ["claude", "codex", "gemini", "grok", "antigravity"] {
+            assert_eq!(
+                query_path_timeout(&entry(id), base, false),
+                CLI_PATH_TIMEOUT,
+                "{id} 应为 CLI 路径 30 秒档"
+            );
+            assert_eq!(
+                query_path_timeout(&entry(id), base, true),
+                base,
+                "Android 上 {id} 不放宽"
+            );
+        }
+
+        let cli_first = ProviderEntry {
+            prefer_antigravity_cli: true,
+            ..entry("antigravity")
+        };
+        let outer = query_path_timeout(&cli_first, base, false);
+        assert_eq!(outer, provider::ANTIGRAVITY_CLI_QUERY_BUDGET);
+        assert!(
+            outer > CLI_PATH_TIMEOUT,
+            "外层超时必须在 CLI 预算之外给桌面兜底留出份额：{outer:?}"
+        );
+        assert_eq!(
+            query_path_timeout(&cli_first, base, true),
+            base,
+            "Android 上 Antigravity CLI 分支不放宽"
+        );
+
+        // 下限语义：显式配置的更长超时不被截短
+        let generous = Duration::from_secs(120);
+        assert_eq!(
+            query_path_timeout(&entry("deepseek"), generous, false),
+            generous
+        );
+        assert_eq!(
+            query_path_timeout(&entry("claude"), generous, false),
+            generous
+        );
+        assert_eq!(query_path_timeout(&cli_first, generous, false), generous);
+
+        // 模板 / 脚本不属于 CLI 路径
+        let template: crate::TemplateConfig = serde_json::from_value(serde_json::json!({
+            "request": { "url": "{{baseUrl}}/user/balance" },
+            "extract": { "remaining": "$.balance" }
+        }))
+        .unwrap();
+        let tpl = ProviderEntry {
+            kind: ProviderKind::Template(Box::new(template)),
+            ..entry("tpl")
+        };
+        let script = ProviderEntry {
+            kind: ProviderKind::Script(Box::new(crate::ScriptConfig {
+                code: "function request(){}".into(),
+                allow_insecure: false,
+            })),
+            ..entry("scr")
+        };
+        assert_eq!(query_path_timeout(&tpl, base, false), base);
+        assert_eq!(query_path_timeout(&script, base, false), base);
+    }
+
+    /// 契约：HTTP 栈兜底不早于任何一条路径的引擎超时——先超时的永远是
+    /// 引擎，用户看到的才是与预算一致的「查询超时（N 秒）」。
+    #[test]
+    fn http_stack_fallback_never_precedes_engine_timeouts() {
+        assert!(HTTP_FALLBACK_TIMEOUT >= ANTIGRAVITY_CLI_TIMEOUT);
+        assert!(HTTP_FALLBACK_TIMEOUT > CLI_PATH_TIMEOUT);
+        assert!(HTTP_FALLBACK_TIMEOUT > DEFAULT_TIMEOUT);
     }
 }
