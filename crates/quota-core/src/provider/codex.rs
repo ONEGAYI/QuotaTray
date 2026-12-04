@@ -68,7 +68,7 @@ impl NativeProvider for Codex {
 }
 
 fn read_codex_token() -> Result<CodexToken, String> {
-    let Some(home) = dirs::home_dir() else {
+    let Some(home) = super::cli_home_dir() else {
         return Err("无法定位用户主目录".into());
     };
     let path = home.join(".codex").join("auth.json");

@@ -65,7 +65,7 @@ pub use pricing_catalog::{
     CatalogSuite, MAX_REVISION, ModelStatus, bundled_catalog, catalog_diff, find_suite,
     parse_catalog, validate_catalog, validate_no_removal,
 };
-pub use query::{DEFAULT_TIMEOUT, QueryEngine};
+pub use query::{CLI_PATH_TIMEOUT, DEFAULT_TIMEOUT, HTTP_FALLBACK_TIMEOUT, QueryEngine};
 pub use runtime::{
     PORTABLE_DATA_DIR, PORTABLE_KEY, PORTABLE_MARKER, RuntimeMode, has_portable_marker,
     portable_data_root, portable_key_path, resolve_mode,

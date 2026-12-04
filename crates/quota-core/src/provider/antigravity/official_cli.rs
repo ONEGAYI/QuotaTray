@@ -130,6 +130,39 @@ fn with_cli_path(mut rows: Vec<UsageData>, path: &std::path::Path) -> Vec<UsageD
     rows
 }
 
+/// 传给官方 CLI 的环境变量。`AGY_CLI_DISABLE_AUTO_UPDATE` 只有 `true` 才被 agy 识别为禁用
+/// 自更新（官方文档 troubleshooting 的写法）；旧取值 `1` 会被忽略，自更新器照常按 15 分钟
+/// TTL 运行，并在窗口外派生一个后台更新子进程。
+#[cfg(any(not(target_os = "android"), test))]
+fn cli_env() -> [(&'static str, &'static str); 1] {
+    [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")]
+}
+
+/// `agy --print /usage` 的参数表。`--print-timeout` 与外层 CLI 预算
+/// （`super::OFFICIAL_CLI_BUDGET`）对齐。实测它不约束启动与认证阶段、会截断
+/// agent 轮次；是否约束 `/usage` 本身未实测——若约束，取值短于外层预算会在
+/// 外层预算耗尽前自行中止慢查询，使放宽失效。外层仍以 30 秒硬截止
+/// （kill_on_drop）兜底。
+#[cfg(any(not(target_os = "android"), test))]
+fn query_args() -> [&'static str; 10] {
+    [
+        "--settings",
+        r#"{"disableSlashCommands":false}"#,
+        "--print",
+        "/usage",
+        "--output-format",
+        "json",
+        "--print-timeout",
+        "30s",
+        "--log-file",
+        if cfg!(target_os = "windows") {
+            "NUL"
+        } else {
+            "/dev/null"
+        },
+    ]
+}
+
 #[cfg(not(target_os = "android"))]
 pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
     use std::process::Stdio;
@@ -146,26 +179,10 @@ pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
     }
     .ok_or_else(|| QueryError::deterministic(NO_INSTALL))?;
     let mut cmd = tokio::process::Command::new(&binary);
-    let args = [
-        "--settings",
-        r#"{"disableSlashCommands":false}"#,
-        "--print",
-        "/usage",
-        "--output-format",
-        "json",
-        "--print-timeout",
-        "5s",
-        "--log-file",
-        if cfg!(target_os = "windows") {
-            "NUL"
-        } else {
-            "/dev/null"
-        },
-    ];
     // 仅执行官方默认位置的二进制，不经过 PATH 上的同名脚本或 shell。
-    cmd.args(args)
+    cmd.args(query_args())
         .current_dir(std::env::temp_dir())
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        .envs(cli_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -208,6 +225,52 @@ mod tests {
     use super::*;
     use crate::provider::antigravity::CLI_SOURCE_LABEL;
     use serde_json::json;
+
+    #[test]
+    fn official_cli_env_disables_auto_update_with_the_documented_value() {
+        // agy 只把 `true` 识别为禁用自更新；`1` 会被忽略，更新器照常运行并派生后台更新进程。
+        let mut cmd = tokio::process::Command::new("agy");
+        cmd.envs(cli_env());
+        let set: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            set,
+            vec![(
+                "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
+                Some("true".to_string())
+            )]
+        );
+    }
+
+    /// 契约：`--print-timeout` 的取值与外层 CLI 预算一致（30 秒）。两处失配
+    /// 时，要么 CLI 在外层预算之前自行中止慢查询、使放宽失效，要么该参数
+    /// 形同虚设。
+    #[test]
+    fn print_timeout_argument_matches_the_outer_cli_budget() {
+        use std::time::Duration;
+
+        let args = query_args();
+        let index = args
+            .iter()
+            .position(|arg| *arg == "--print-timeout")
+            .expect("须传 --print-timeout");
+        let value = args[index + 1];
+        let Some(secs) = value.strip_suffix('s') else {
+            panic!("--print-timeout 须以整秒给出：{value}")
+        };
+        assert_eq!(
+            Duration::from_secs(secs.parse().expect("--print-timeout 须是整数秒")),
+            crate::provider::antigravity::OFFICIAL_CLI_BUDGET
+        );
+    }
 
     #[test]
     fn exposes_the_actual_executable_path_without_losing_quota_metadata() {

@@ -93,7 +93,7 @@ impl Ctx {
             .map_err(|e| format!("{}{e}", t(self.lang, T::VaultOpenFailCtx)))
     }
 
-    /// 构造生产查询引擎（reqwest + 15 秒超时）。每进程调用一次即可。
+    /// 构造生产查询引擎（reqwest，超时按查询路径分档）。每进程调用一次即可。
     pub fn new_engine(&self) -> Result<QueryEngine, String> {
         build_engine_from_settings(&self.config_path, self.lang)
     }
@@ -133,23 +133,8 @@ pub fn build_engine_from_settings(
 ) -> Result<QueryEngine, String> {
     let prefs = crate::settings_io::load_prefs(config_path);
     let proxy_url = quota_core::update::proxy_url_of(prefs.update_proxy_port);
-    let direct = quota_core::http::ReqwestHttpClient::new(quota_core::DEFAULT_TIMEOUT)
-        .map_err(|e| format!("{}{e}", t(lang, T::EngineInitFail)))?;
-    let proxied = match proxy_url.as_deref() {
-        Some(url) => Some(
-            quota_core::http::ReqwestHttpClient::new_with_proxy(
-                quota_core::DEFAULT_TIMEOUT,
-                Some(url),
-            )
-            .map_err(|e| format!("代理配置无效：{e}"))?,
-        ),
-        None => None,
-    };
-    Ok(QueryEngine::with_proxied(
-        std::sync::Arc::new(direct),
-        proxied.map(|c| std::sync::Arc::new(c) as std::sync::Arc<dyn quota_core::http::HttpClient>),
-        quota_core::DEFAULT_TIMEOUT,
-    ))
+    QueryEngine::with_query_channels(proxy_url.as_deref())
+        .map_err(|e| format!("{}{e}", t(lang, T::EngineInitFail)))
 }
 
 #[cfg(test)]

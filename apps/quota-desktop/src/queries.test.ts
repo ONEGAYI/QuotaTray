@@ -12,11 +12,13 @@ import {
   invalidateDisplaySettingsCache,
   invalidateHoverPanelCaches,
   invalidateProviderCaches,
+  useProviderQuery,
   useProviders,
 } from "./queries";
+import type { QueryOutcome } from "./types";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
-vi.mock("./api", () => ({ api: { listProviders: vi.fn() } }));
+vi.mock("./api", () => ({ api: { listProviders: vi.fn(), queryProvider: vi.fn() } }));
 
 describe("Provider 跨窗口变更事件", () => {
   it("使用稳定事件名", () => {
@@ -157,4 +159,90 @@ describe("历史查询滚动时间窗", () => {
     expect(historyFromNow(7_000, 20_000)).toBe(13_000);
     expect(historyFromNow(7_000, 5_000)).toBe(0);
   });
+});
+
+describe("单条目轮询的计时语义", () => {
+  const MINUTE = 60_000;
+  const okOutcome: QueryOutcome = {
+    ok: true,
+    data: [{ plan_name: "余额", remaining: 42, unit: "CNY" }],
+    error: null,
+    at: 1,
+  };
+  const businessFailure: QueryOutcome = {
+    ok: false,
+    data: null,
+    error: { kind: "transient", message: "查询超时（15 秒）" },
+    at: null,
+  };
+  /** 结束在途的首查；测试在指定时刻调用，模拟查询成功/失败/超时走完。 */
+  let finishFirstQuery: () => void = () => {};
+
+  type Ending = "成功" | "业务失败" | "IPC 拒绝（超时）";
+  const firstQueryEndingWith = (ending: Ending) => () =>
+    new Promise<QueryOutcome>((resolve, reject) => {
+      finishFirstQuery = () => {
+        if (ending === "IPC 拒绝（超时）") reject(new Error("查询超时"));
+        else resolve(ending === "成功" ? okOutcome : businessFailure);
+      };
+    });
+
+  /** 按 `useProviderQuery` 的真实配置挂载；`calledAt` 记录每次 IPC 相对挂载时刻的虚拟毫秒。
+   *  首查在挂载时同步发起，故首查的响应须在挂载前给定。 */
+  function mountProviderQuery(
+    intervalMinutes: number,
+    firstResponse: () => Promise<QueryOutcome> = async () => okOutcome,
+  ) {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const mountedAt = Date.now();
+    const calledAt: number[] = [];
+    const nextResponses: Array<() => Promise<QueryOutcome>> = [firstResponse];
+    vi.mocked(api.queryProvider).mockReset();
+    vi.mocked(api.queryProvider).mockImplementation(() => {
+      calledAt.push(Date.now() - mountedAt);
+      return (nextResponses.shift() ?? (async () => okOutcome))();
+    });
+    const view = renderHook(() => useProviderQuery("p1", true, intervalMinutes), {
+      wrapper: ({ children }: PropsWithChildren) =>
+        createElement(QueryClientProvider, { client: qc }, children),
+    });
+    return { qc, calledAt, nextResponses, ...view };
+  }
+
+  const advance = async (ms: number) => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  };
+
+  it.each(["成功", "业务失败", "IPC 拒绝（超时）"] as const)(
+    "上一次查询以「%s」结束后才重新计时；在途期间到点的轮询并入在途查询",
+    async (ending) => {
+      vi.useFakeTimers();
+      const mounted = mountProviderQuery(1, firstQueryEndingWith(ending));
+      try {
+        await advance(0);
+        expect(mounted.calledAt).toEqual([0]);
+
+        // 在途 2.5 分钟：跨过第 1、2 分钟两个轮询点，不发起第二次请求
+        await advance(2.5 * MINUTE);
+        expect(mounted.calledAt).toEqual([0]);
+
+        // 在途那次在第 2.5 分钟走完——不在固定节拍点上
+        await act(async () => {
+          finishFirstQuery();
+        });
+
+        // 固定节拍会在第 3 分钟到点；「结束后重新计时」要到第 3.5 分钟
+        await advance(0.5 * MINUTE);
+        expect(mounted.calledAt).toEqual([0]);
+        await advance(0.5 * MINUTE);
+        expect(mounted.calledAt).toEqual([0, 3.5 * MINUTE]);
+      } finally {
+        mounted.unmount();
+        mounted.qc.clear();
+        vi.useRealTimers();
+      }
+    },
+  );
 });

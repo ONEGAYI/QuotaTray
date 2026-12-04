@@ -134,6 +134,45 @@ pub trait HttpClient: Send + Sync {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    //! HTTP 层共用的测试支撑：挂起的回环服务器，量出客户端整请求超时用。
+
+    use std::time::Duration;
+
+    use super::{HttpClient, HttpError, HttpRequest};
+
+    /// 起一个「接受连接、读掉请求、永不响应」的回环服务器，返回端口。请求方
+    /// 看到的是挂起的连接，可在暂停时钟下量出客户端的整请求超时。
+    pub(crate) async fn spawn_hanging_server() -> u16 {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        port
+    }
+
+    /// 用 `client` 请求挂起的服务器，返回从发起到以超时收场的时长。
+    pub(crate) async fn hanging_elapsed(client: &dyn HttpClient, url: &str) -> Duration {
+        let started = tokio::time::Instant::now();
+        let err = client
+            .execute(HttpRequest::get(url))
+            .await
+            .expect_err("挂起的连接必须以超时收场");
+        assert!(matches!(err, HttpError::Timeout), "实际：{err:?}");
+        started.elapsed()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
