@@ -130,6 +130,14 @@ fn with_cli_path(mut rows: Vec<UsageData>, path: &std::path::Path) -> Vec<UsageD
     rows
 }
 
+/// 传给官方 CLI 的环境变量。`AGY_CLI_DISABLE_AUTO_UPDATE` 只有 `true` 才被 agy 识别为禁用
+/// 自更新（官方文档 troubleshooting 的写法）；旧取值 `1` 会被忽略，自更新器照常按 15 分钟
+/// TTL 运行，并在窗口外派生一个后台更新子进程。
+#[cfg(any(not(target_os = "android"), test))]
+fn cli_env() -> [(&'static str, &'static str); 1] {
+    [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")]
+}
+
 #[cfg(not(target_os = "android"))]
 pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
     use std::process::Stdio;
@@ -169,7 +177,7 @@ pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
     // 仅执行官方默认位置的二进制，不经过 PATH 上的同名脚本或 shell。
     cmd.args(args)
         .current_dir(std::env::temp_dir())
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+        .envs(cli_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -212,6 +220,30 @@ mod tests {
     use super::*;
     use crate::provider::antigravity::CLI_SOURCE_LABEL;
     use serde_json::json;
+
+    #[test]
+    fn official_cli_env_disables_auto_update_with_the_documented_value() {
+        // agy 只把 `true` 识别为禁用自更新；`1` 会被忽略，更新器照常运行并派生后台更新进程。
+        let mut cmd = tokio::process::Command::new("agy");
+        cmd.envs(cli_env());
+        let set: Vec<(String, Option<String>)> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            set,
+            vec![(
+                "AGY_CLI_DISABLE_AUTO_UPDATE".to_string(),
+                Some("true".to_string())
+            )]
+        );
+    }
 
     #[test]
     fn exposes_the_actual_executable_path_without_losing_quota_metadata() {
