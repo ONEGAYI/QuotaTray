@@ -6,8 +6,8 @@
 //!
 //! 通道拆分：release 元数据是 JSON 文本，复用 [`HttpClient`]（自定义
 //! header 与 302 跟随均支持）；安装包是二进制字节流，走独立的
-//! [`AssetDownloader`]——HttpClient 的 body 是 String 且生产实现带 15s
-//! 总超时，载不动安装包，也不为此扩展 M2 冻结的 trait API 面。
+//! [`AssetDownloader`]——HttpClient 的 body 是 String 且整请求带秒级总超时，
+//! 载不动安装包，也不为此扩展 M2 冻结的 trait API 面。
 //! 检测通道策略：端侧配了代理时走双通道（直连优先、失败经代理重试，
 //! [`check_update_with_fallback`]）；安装包下载不做直连回退（配了代理
 //! 即经代理）。
@@ -494,7 +494,7 @@ pub trait DownloadProgressReporter: Send + Sync {
     fn report(&self, progress: DownloadProgress);
 }
 
-/// 安装包下载通道：独立于 HttpClient（String body 与 15s 超时载不动字节流）。
+/// 安装包下载通道：独立于 HttpClient（String body 与秒级超时载不动字节流）。
 #[async_trait]
 pub trait AssetDownloader: Send + Sync {
     async fn download(&self, url: &str) -> Result<Vec<u8>, HttpError>;
@@ -538,7 +538,7 @@ pub fn proxy_url_of_host(host: Option<&str>, port: Option<u16>) -> Option<String
 /// 要点：10 分钟总超时 + 15 秒连接超时（不可达快速失败）；默认 302 跟随
 /// （browser_download_url 会跳转到 objects.githubusercontent.com）；
 /// 256MB 上限（Content-Length 预检 + 实际字节数复检）。不依赖
-/// [`crate::http::ReqwestHttpClient`] 的客户端——那是查询用的 15s 短超时配置。
+/// [`crate::http::ReqwestHttpClient`] 的客户端——那是查询用的秒级短超时配置。
 pub struct ReqwestAssetDownloader {
     client: reqwest::Client,
 }

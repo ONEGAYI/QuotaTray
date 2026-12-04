@@ -928,7 +928,7 @@ pub(crate) fn build_engine(
     proxy_port: Option<u16>,
 ) -> Result<QueryEngine, quota_core::http::HttpError> {
     let proxy = quota_core::update::proxy_url_of_host(proxy_host, proxy_port);
-    QueryEngine::with_query_channels(proxy.as_deref(), quota_core::DEFAULT_TIMEOUT)
+    QueryEngine::with_query_channels(proxy.as_deref())
 }
 
 impl AppState {

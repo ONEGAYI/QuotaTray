@@ -144,20 +144,17 @@ impl QueryEngine {
     /// 生产默认构造：直连查询通道 + [`DEFAULT_TIMEOUT`] 业务超时。需要代理
     /// 通道的装配方用 [`Self::with_query_channels`]。
     pub fn with_default_client() -> Result<Self, crate::http::HttpError> {
-        Self::with_query_channels(None, DEFAULT_TIMEOUT)
+        Self::with_query_channels(None)
     }
 
     /// 双通道生产装配：直连通道恒在；给了全局代理 URL 时再装配代理通道
     /// （条目 `use_proxy` 决定路由）。两条通道的客户端都走
     /// [`ReqwestHttpClient::new_query_channel`]，HTTP 栈兜底由此固化——桌面、
-    /// CLI 的装配方只传代理 URL，不自行选择构造函数。`timeout` 是业务超时，
-    /// 引擎按查询路径分档、各档以它为下限。
+    /// CLI 的装配方只传代理 URL，不自行选择构造函数。业务超时取
+    /// [`DEFAULT_TIMEOUT`]，引擎按查询路径分档、各档以它为下限。
     ///
     /// 引擎应全局复用单个实例——reqwest Client 内部持有连接池与 DNS 缓存。
-    pub fn with_query_channels(
-        proxy: Option<&str>,
-        timeout: Duration,
-    ) -> Result<Self, crate::http::HttpError> {
+    pub fn with_query_channels(proxy: Option<&str>) -> Result<Self, crate::http::HttpError> {
         let direct = Arc::new(ReqwestHttpClient::new_query_channel(None)?);
         let proxied =
             match proxy {
@@ -165,7 +162,7 @@ impl QueryEngine {
                     as Arc<dyn HttpClient>),
                 None => None,
             };
-        Ok(Self::with_proxied(direct, proxied, timeout))
+        Ok(Self::with_proxied(direct, proxied, DEFAULT_TIMEOUT))
     }
 
     /// 按条目的代理开关选择通道：本机回环客户端平台始终直连且不受
@@ -910,8 +907,8 @@ mod tests {
             let proxy_url = format!("http://127.0.0.1:{port}");
             let direct_url = format!("http://127.0.0.1:{port}/hang");
             let default = QueryEngine::with_default_client().unwrap();
-            let direct = QueryEngine::with_query_channels(None, DEFAULT_TIMEOUT).unwrap();
-            let dual = QueryEngine::with_query_channels(Some(&proxy_url), DEFAULT_TIMEOUT).unwrap();
+            let direct = QueryEngine::with_query_channels(None).unwrap();
+            let dual = QueryEngine::with_query_channels(Some(&proxy_url)).unwrap();
 
             let channels: [(&dyn HttpClient, &str); 4] = [
                 (default.http.as_ref(), &direct_url),

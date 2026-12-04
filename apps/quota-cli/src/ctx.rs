@@ -133,7 +133,7 @@ pub fn build_engine_from_settings(
 ) -> Result<QueryEngine, String> {
     let prefs = crate::settings_io::load_prefs(config_path);
     let proxy_url = quota_core::update::proxy_url_of(prefs.update_proxy_port);
-    QueryEngine::with_query_channels(proxy_url.as_deref(), quota_core::DEFAULT_TIMEOUT)
+    QueryEngine::with_query_channels(proxy_url.as_deref())
         .map_err(|e| format!("{}{e}", t(lang, T::EngineInitFail)))
 }
 

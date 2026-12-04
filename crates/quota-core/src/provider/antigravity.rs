@@ -1445,7 +1445,7 @@ async fn query_via_cdp(
     let mut saw_not_ready: Option<String> = None;
     let mut saw_region_unavailable = false;
 
-    // 两地址族独立核验并为 IPv6 保留固定预算份额，避免 IPv4 多次超时先耗尽 QueryEngine 15s 预算（#4）
+    // 两地址族独立核验并为 IPv6 保留固定预算份额，避免 IPv4 多次超时先耗尽 provider 的 12 秒总预算（#4）
     for (idx, probe_host) in ["127.0.0.1", "[::1]"].into_iter().enumerate() {
         let now = tokio::time::Instant::now();
         if now >= cand_deadline {
@@ -10852,7 +10852,7 @@ mod tests {
             }))]),
             ..FakeEnv::empty()
         };
-        // 即使 IPv4 永久挂起，也必须在 QueryEngine 15 秒总预算内切断 IPv4 并于 [::1] 成功
+        // 即使 IPv4 永久挂起，也必须在 15 秒内（provider 12 秒总预算加余量）切断 IPv4 并于 [::1] 成功
         let rows = tokio::time::timeout(
             crate::query::DEFAULT_TIMEOUT,
             query_with_env(&env, &V4StallV6OkHttp),
@@ -11371,7 +11371,7 @@ mod tests {
     }
 
     /// 第 5 轮审查（暂停时钟）：
-    /// 1) #4 慢发现(2.5s) + 慢 LS(3s) + IPv4 CDP 永久挂起下，依然在 QueryEngine 15s 总预算内于 `[::1]` 成功；
+    /// 1) #4 慢发现(2.5s) + 慢 LS(3s) + IPv4 CDP 永久挂起下，依然在 15 秒内于 `[::1]` 成功；
     /// 2) #8 已确认全停用哨兵后回退 `GetUserStatus` 超出 `ls_deadline`，仍必须返回已确认停用哨兵。
     #[cfg(not(target_os = "android"))]
     #[tokio::test(start_paused = true)]
@@ -12341,7 +12341,7 @@ mod tests {
         }
         assert_eq!(completed_at - entered_at, Duration::from_secs(12));
         let res_b = res_b
-            .expect("B 排队等待后必须在 QueryEngine 15s 预算内受控收口")
+            .expect("B 排队等待后必须在 12 秒总预算内受控收口")
             .expect("B 回退超时必须保留已确认停用哨兵而非报错丢失");
         assert_eq!(res_b[0].is_valid, Some(false));
         assert_eq!(
