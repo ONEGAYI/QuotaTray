@@ -37,11 +37,13 @@ pub struct HttpRequest {
     pub(crate) declared_secrets: Vec<String>,
 }
 
-// 手写 Debug：敏感头与 URL query 打码，防止请求日志泄漏凭据
+// 手写 Debug：敏感头、URL query 与 body 打码，防止请求日志泄漏凭据
 //（M2 模板支持自定义 URL 后，用户可能把 key 写进 query string；
-// declared_secrets 与 body 中的模板替换结果同理不打码清单，均不输出）。
+// OAuth Device Flow 等 POST body 可能含 device_code 等敏感字段；
+// declared_secrets 仅用于清洗 body，不直接输出清单）。
 impl std::fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let masked_body = self.body.as_deref().map(|b| redact::redact_body(b, self));
         f.debug_struct("HttpRequest")
             .field("method", &self.method)
             .field("url", &mask_url_query(&self.url))
@@ -62,7 +64,7 @@ impl std::fmt::Debug for HttpRequest {
                     })
                     .collect::<Vec<_>>(),
             )
-            .field("body", &self.body)
+            .field("body", &masked_body)
             .finish()
     }
 }
@@ -86,12 +88,31 @@ impl HttpRequest {
         }
     }
 
+    pub fn post(url: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            method: Method::Post,
+            url: url.into(),
+            headers: Vec::new(),
+            body: Some(body.into()),
+            declared_secrets: Vec::new(),
+        }
+    }
+
     pub fn bearer(self, token: &str) -> Self {
         self.header("Authorization", &format!("Bearer {token}"))
     }
 
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    /// 显式登记本次请求携带的明文凭据，确保 Debug 与错误详情清洗一律打码。
+    pub fn with_declared_secret(mut self, secret: impl Into<String>) -> Self {
+        let secret = secret.into();
+        if !secret.is_empty() {
+            self.declared_secrets.push(secret);
+        }
         self
     }
 }
@@ -115,6 +136,23 @@ impl HttpResponse {
     }
 }
 
+/// 带响应头的 HTTP 响应（兼容扩展：不改动 [`HttpResponse`] 既有字段与字面量构造）。
+#[derive(Debug, Clone)]
+pub struct HttpResponseWithHeaders {
+    pub response: HttpResponse,
+    pub headers: Vec<(String, String)>,
+}
+
+impl HttpResponseWithHeaders {
+    /// 大小写不敏感查找首个匹配的响应头值。
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
     /// 网络层失败（DNS、连接中断、TLS 等）——瞬时。
@@ -131,6 +169,19 @@ pub enum HttpError {
 #[async_trait]
 pub trait HttpClient: Send + Sync {
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpError>;
+
+    /// 执行请求并附带响应头。默认实现委托给 [`Self::execute`] 并返回空头列表，
+    /// 保证既有 mock 与实现无需改动即可保持兼容。
+    async fn execute_with_headers(
+        &self,
+        req: HttpRequest,
+    ) -> Result<HttpResponseWithHeaders, HttpError> {
+        let response = self.execute(req).await?;
+        Ok(HttpResponseWithHeaders {
+            response,
+            headers: Vec::new(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -207,16 +258,68 @@ mod tests {
         assert!(!dbg.contains("sig-value-999"), "签名头漏打码：{dbg}");
     }
 
-    /// 安全契约：declared_secrets 不参与 Debug 输出。
+    /// 安全契约：declared_secrets 不参与 Debug 输出，且 POST body 中的
+    /// device_code / declared_secrets 均被打码。
     #[test]
     fn debug_never_outputs_declared_secrets() {
-        let mut req = HttpRequest::get("https://example.com/api");
-        req.declared_secrets
-            .push("declared-plaintext-key-000".into());
+        let req = HttpRequest::post(
+            "https://github.com/login/oauth/access_token",
+            "client_id=cid&device_code=secret-device-code-12345&grant_type=urn:ietf",
+        )
+        .with_declared_secret("declared-plaintext-key-000")
+        .with_declared_secret("secret-device-code-12345");
         let dbg = format!("{req:?}");
         assert!(
             !dbg.contains("declared-plaintext-key-000"),
             "登记密钥泄漏：{dbg}"
         );
+        assert!(
+            !dbg.contains("secret-device-code-12345"),
+            "POST body device_code 泄漏：{dbg}"
+        );
+        assert!(dbg.contains("client_id=cid"), "非敏感参数应保留：{dbg}");
+    }
+
+    #[test]
+    fn response_with_headers_lookup_is_case_insensitive() {
+        let resp = HttpResponseWithHeaders {
+            response: HttpResponse {
+                status: 200,
+                body: "{}".into(),
+                raw: b"{}".to_vec(),
+            },
+            headers: vec![
+                ("ETag".into(), "W/\"abc\"".into()),
+                ("X-RateLimit-Remaining".into(), "4999".into()),
+            ],
+        };
+        assert_eq!(resp.header("etag"), Some("W/\"abc\""));
+        assert_eq!(resp.header("ETAG"), Some("W/\"abc\""));
+        assert_eq!(resp.header("x-ratelimit-remaining"), Some("4999"));
+        assert_eq!(resp.header("x-missing"), None);
+    }
+
+    #[tokio::test]
+    async fn default_execute_with_headers_delegates_to_execute() {
+        struct LegacyClient;
+
+        #[async_trait]
+        impl HttpClient for LegacyClient {
+            async fn execute(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: "ok".into(),
+                    raw: b"ok".to_vec(),
+                })
+            }
+        }
+
+        let resp = LegacyClient
+            .execute_with_headers(HttpRequest::get("https://example.com"))
+            .await
+            .unwrap();
+        assert_eq!(resp.response.status, 200);
+        assert_eq!(resp.response.body, "ok");
+        assert!(resp.headers.is_empty());
     }
 }

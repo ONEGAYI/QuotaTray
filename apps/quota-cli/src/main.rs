@@ -107,7 +107,7 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// 清空全部用户数据（条目/凭据/定价/历史；应用偏好与主密钥保留）
+    /// 清空全部用户数据（条目/凭据/GitHub 登录/定价/历史；应用偏好与主密钥保留）
     Clear {
         /// 跳过确认提示（非交互会话必须）
         #[arg(long)]
@@ -144,7 +144,8 @@ enum Command {
     /// 完整配置跨机器迁移
     #[command(subcommand)]
     Config(ConfigCmd),
-    /// 检测 GitHub release 新版本，可选下载安装包
+    /// 检测 GitHub release 新版本，可选下载安装包（含 GitHub 登录子命令）
+    #[command(args_conflicts_with_subcommands = true)]
     Update {
         /// 只检测不下载
         #[arg(long)]
@@ -155,6 +156,8 @@ enum Command {
         /// 安装包保存目录（默认当前目录）
         #[arg(long, value_name = "DIR")]
         output: Option<PathBuf>,
+        #[command(subcommand)]
+        action: Option<UpdateCmd>,
     },
     /// 真机冒烟（仅 debug 构建，读 .DevApiKey.json 走完整链路）
     #[cfg(debug_assertions)]
@@ -166,6 +169,22 @@ enum Command {
         /// 平台访问被墙站点时的代理通道）
         #[arg(long)]
         proxy: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum UpdateCmd {
+    /// 登录 GitHub 账号以提升更新检测 API 配额（Device Flow，公开只读权限）
+    Login {
+        /// 输出 JSON（仅含 authenticated 与 login，绝不含 token）
+        #[arg(long)]
+        json: bool,
+    },
+    /// 退出已保存的 GitHub 更新账号登录态
+    Logout {
+        /// 输出 JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -587,6 +606,10 @@ async fn run(cli: Cli) -> i32 {
             | Command::Assist(_)
             | Command::Pricing(PricingCmd::Show { json: true, .. })
             | Command::Pricing(PricingCmd::Model(ModelCmd::List { json: true, .. }))
+            | Command::Update {
+                action: Some(UpdateCmd::Login { json: true } | UpdateCmd::Logout { json: true }),
+                ..
+            }
     );
     let is_update_cmd = matches!(
         &cli.command,
@@ -678,17 +701,26 @@ async fn run(cli: Cli) -> i32 {
             strategy,
             yes,
         }) => cmd::config::run_import(&ctx, input, yes, strategy.into()),
-        Command::Update { check, yes, output } => {
-            cmd::update::run(
-                &ctx,
-                cmd::update::UpdateArgs {
-                    check_only: check,
-                    yes,
-                    output,
-                },
-            )
-            .await
-        }
+        Command::Update {
+            check,
+            yes,
+            output,
+            action,
+        } => match action {
+            None => {
+                cmd::update::run(
+                    &ctx,
+                    cmd::update::UpdateArgs {
+                        check_only: check,
+                        yes,
+                        output,
+                    },
+                )
+                .await
+            }
+            Some(UpdateCmd::Login { json }) => cmd::update::run_login(&ctx, json).await,
+            Some(UpdateCmd::Logout { json }) => cmd::update::run_logout(&ctx, json),
+        },
         #[cfg(debug_assertions)]
         Command::DevSmoke { key_file, proxy } => {
             cmd::devsmoke::run(key_file, proxy, ctx.lang).await
@@ -705,7 +737,7 @@ async fn run(cli: Cli) -> i32 {
 /// 维持 24h 间隔），5s 超时静默失败，仅 stderr 一行。检测过（含失败）即
 /// 写回 `update_last_check`——否则断网期间每条命令都要白等 5 秒。
 async fn auto_update_hint(ctx: &Ctx) {
-    use quota_core::update::{self, VERSION};
+    use quota_core::update;
 
     let prefs = settings_io::load_prefs(&ctx.config_path);
     let now = settings_io::now_ms();
@@ -727,14 +759,19 @@ async fn auto_update_hint(ctx: &Ctx) {
         return;
     };
     let (direct, proxied) = clients.as_dyn();
-    let result = tokio::time::timeout(
+    let checked = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        update::check_update_with_fallback(direct, proxied, VERSION, ctx.update_selector()),
+        cmd::update::check_update_with_state(direct, proxied, ctx),
     )
     .await;
     let _ = settings_io::write_last_check(&ctx.config_path, now);
-    if let Ok(Ok((update::UpdateStatus::Available { version, .. }, _))) = result {
-        eprintln!("{}", texts::update_hint_available(ctx.lang, &version));
+    if let Ok(checked) = checked {
+        if checked.auth_invalidated {
+            eprintln!("{}", t(ctx.lang, T::UpdateAuthInvalidated));
+        }
+        if let Ok(update::UpdateStatus::Available { version, .. }) = checked.result {
+            eprintln!("{}", texts::update_hint_available(ctx.lang, &version));
+        }
     }
 }
 
@@ -916,6 +953,15 @@ mod tests {
                 "overwrite",
                 "--yes",
             ],
+            vec!["quota", "update"],
+            vec!["quota", "update", "--check"],
+            vec!["quota", "update", "--yes", "--output", "./out"],
+            vec!["quota", "update", "login"],
+            vec!["quota", "update", "login", "--json"],
+            vec!["quota", "update", "logout"],
+            vec!["quota", "update", "logout", "--json"],
+            vec!["quota", "--lang", "en", "update", "login"],
+            vec!["quota", "update", "login", "--lang", "en"],
             vec!["quota", "--config", "c.json", "list"],
             // --lang 三值（全局参数，可置于子命令前后）
             vec!["quota", "--lang", "zh", "list"],
@@ -1025,6 +1071,10 @@ mod tests {
         let e = Cli::try_parse_from(["quota", "query", "--interval", "3"]).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::MissingRequiredArgument);
         assert!(Cli::try_parse_from(["quota", "query", "--watch", "--interval", "3"]).is_ok());
+
+        // update 的检测参数与 login/logout 子命令互斥
+        let e = Cli::try_parse_from(["quota", "update", "--check", "login"]).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ArgumentConflict);
     }
 
     /// 契约：--lang 非法值被 clap 拒绝（值解析错误）。

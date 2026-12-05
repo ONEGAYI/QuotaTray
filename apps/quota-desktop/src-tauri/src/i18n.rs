@@ -671,6 +671,69 @@ please download again"
             Self::En => format!("Failed to launch the installer: {e}"),
         }
     }
+
+    pub fn err_github_oauth_start(&self, detail: &str) -> String {
+        match self {
+            Self::Zh => format!("发起 GitHub 授权失败：{detail}"),
+            Self::En => format!("Failed to start GitHub sign-in: {detail}"),
+        }
+    }
+
+    pub fn err_github_oauth_expired(&self) -> String {
+        match self {
+            Self::Zh => "GitHub 授权码已过期，请重新登录".into(),
+            Self::En => "GitHub authorization code expired; please sign in again".into(),
+        }
+    }
+
+    pub fn err_github_oauth_network_timeout(&self, detail: &str) -> String {
+        match self {
+            Self::Zh => format!("GitHub 授权轮询因网络异常超时：{detail}"),
+            Self::En => format!("GitHub sign-in timed out due to a network error: {detail}"),
+        }
+    }
+
+    pub fn err_github_oauth_denied(&self) -> String {
+        match self {
+            Self::Zh => "已拒绝 GitHub 授权请求".into(),
+            Self::En => "GitHub authorization was denied".into(),
+        }
+    }
+
+    pub fn err_github_oauth_failed(&self, reason: &str) -> String {
+        match self {
+            Self::Zh => format!("GitHub 授权失败：{reason}"),
+            Self::En => format!("GitHub authorization failed: {reason}"),
+        }
+    }
+
+    pub fn err_github_oauth_poll(&self, detail: &str) -> String {
+        match self {
+            Self::Zh => format!("GitHub 授权轮询异常：{detail}"),
+            Self::En => format!("GitHub sign-in polling error: {detail}"),
+        }
+    }
+
+    pub fn err_github_oauth_save(&self, detail: &str) -> String {
+        match self {
+            Self::Zh => format!("保存 GitHub 授权凭据失败：{detail}"),
+            Self::En => format!("Failed to save GitHub credentials: {detail}"),
+        }
+    }
+
+    pub fn err_github_oauth_logout(&self, detail: &str) -> String {
+        match self {
+            Self::Zh => format!("清除 GitHub 授权失败：{detail}"),
+            Self::En => format!("Failed to sign out of GitHub: {detail}"),
+        }
+    }
+
+    pub fn err_github_oauth_open_url(&self, e: &dyn std::fmt::Display) -> String {
+        match self {
+            Self::Zh => format!("打开 GitHub 验证页面失败：{e}"),
+            Self::En => format!("Failed to open the GitHub verification page: {e}"),
+        }
+    }
 }
 
 #[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
@@ -854,6 +917,54 @@ mod tests {
             assert!(!z.is_empty(), "{name} zh 不应为空");
             assert!(!e.is_empty(), "{name} en 不应为空");
             assert_ne!(z, e, "{name} 双语不应相同");
+        }
+    }
+
+    /// 契约：GitHub OAuth 双语错误文案均非空且英文版不含中文字符。
+    #[test]
+    fn github_oauth_error_messages_are_bilingual() {
+        let pairs = [
+            (
+                Lang::Zh.err_github_oauth_start("timeout"),
+                Lang::En.err_github_oauth_start("timeout"),
+            ),
+            (
+                Lang::Zh.err_github_oauth_expired(),
+                Lang::En.err_github_oauth_expired(),
+            ),
+            (
+                Lang::Zh.err_github_oauth_network_timeout("reset"),
+                Lang::En.err_github_oauth_network_timeout("reset"),
+            ),
+            (
+                Lang::Zh.err_github_oauth_denied(),
+                Lang::En.err_github_oauth_denied(),
+            ),
+            (
+                Lang::Zh.err_github_oauth_failed("bad_verification_code"),
+                Lang::En.err_github_oauth_failed("bad_verification_code"),
+            ),
+            (
+                Lang::Zh.err_github_oauth_poll("HTTP 400"),
+                Lang::En.err_github_oauth_poll("HTTP 400"),
+            ),
+            (
+                Lang::Zh.err_github_oauth_save("disk full"),
+                Lang::En.err_github_oauth_save("disk full"),
+            ),
+            (
+                Lang::Zh.err_github_oauth_logout("permission denied"),
+                Lang::En.err_github_oauth_logout("permission denied"),
+            ),
+            (
+                Lang::Zh.err_github_oauth_open_url(&"no browser"),
+                Lang::En.err_github_oauth_open_url(&"no browser"),
+            ),
+        ];
+        for (zh, en) in pairs {
+            assert!(!zh.is_empty() && !en.is_empty());
+            assert_ne!(zh, en);
+            assert!(en.is_ascii(), "英文错误文案不应透出中文字符：{en}");
         }
     }
 }

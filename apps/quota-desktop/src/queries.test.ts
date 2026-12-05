@@ -6,19 +6,23 @@ import { createElement, type PropsWithChildren } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { api } from "./api";
 import {
+  GITHUB_AUTH_CHANGED_EVENT,
   PROVIDERS_CHANGED_EVENT,
   PROVIDERS_METADATA_CHANGED_EVENT,
   historyFromNow,
   invalidateDisplaySettingsCache,
   invalidateHoverPanelCaches,
   invalidateProviderCaches,
+  useGithubAuthStatus,
   useProviderQuery,
   useProviders,
 } from "./queries";
-import type { QueryOutcome } from "./types";
+import type { GithubAuthStatus, QueryOutcome } from "./types";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
-vi.mock("./api", () => ({ api: { listProviders: vi.fn(), queryProvider: vi.fn() } }));
+vi.mock("./api", () => ({
+  api: { listProviders: vi.fn(), queryProvider: vi.fn(), getGithubAuthStatus: vi.fn() },
+}));
 
 describe("Provider 跨窗口变更事件", () => {
   it("使用稳定事件名", () => {
@@ -245,4 +249,72 @@ describe("单条目轮询的计时语义", () => {
       }
     },
   );
+});
+
+describe("GitHub 更新认证状态 hook（useGithubAuthStatus）", () => {
+  it("监听 github-auth-changed：写入缓存，且仅在 signed_in / invalid 时失效 update-state", async () => {
+    expect(GITHUB_AUTH_CHANGED_EVENT).toBe("github-auth-changed");
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    let emitAuthChanged: (payload: GithubAuthStatus) => void = () => {};
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      if (event === GITHUB_AUTH_CHANGED_EVENT) {
+        emitAuthChanged = (payload) => handler({ event, id: 1, payload });
+      }
+      return () => {};
+    });
+    vi.mocked(api.getGithubAuthStatus).mockResolvedValue({ state: "signed_out" });
+
+    const { result, unmount } = renderHook(() => useGithubAuthStatus(), {
+      wrapper: ({ children }: PropsWithChildren) =>
+        createElement(QueryClientProvider, { client: qc }, children),
+    });
+
+    try {
+      await waitFor(() => expect(result.current.data).toEqual({ state: "signed_out" }));
+
+      act(() => {
+        emitAuthChanged({
+          state: "authorizing",
+          user_code: "ABCD-1234",
+          verification_uri: "https://github.com/login/device",
+          expires_at_ms: Date.now() + 600_000,
+        });
+      });
+      expect(qc.getQueryData(["github-auth-status"])).toMatchObject({
+        state: "authorizing",
+        user_code: "ABCD-1234",
+      });
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      act(() => {
+        emitAuthChanged({ state: "signed_in", login: "octocat" });
+      });
+      expect(qc.getQueryData(["github-auth-status"])).toEqual({
+        state: "signed_in",
+        login: "octocat",
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["update-state"] });
+
+      invalidateSpy.mockClear();
+      act(() => {
+        emitAuthChanged({ state: "invalid", login: "octocat" });
+      });
+      expect(qc.getQueryData(["github-auth-status"])).toEqual({
+        state: "invalid",
+        login: "octocat",
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["update-state"] });
+
+      invalidateSpy.mockClear();
+      act(() => {
+        emitAuthChanged({ state: "signed_out" });
+      });
+      expect(qc.getQueryData(["github-auth-status"])).toEqual({ state: "signed_out" });
+      expect(invalidateSpy).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+      qc.clear();
+    }
+  });
 });

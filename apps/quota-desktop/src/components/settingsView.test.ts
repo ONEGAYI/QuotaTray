@@ -5,7 +5,9 @@ import {
   catalogDescription,
   downloadPercent,
   formatBytes,
+  formatDeviceCountdown,
   formatDownloadProgress,
+  formatGithubAccountLabel,
   proxyHostFromInput,
   proxyPortFromInput,
   resolveNotificationPermissionAction,
@@ -20,6 +22,7 @@ import {
   resolveUpdateStatus,
   runtimeLabel,
   savedApkIsCurrent,
+  shouldShowRateLimitLoginCta,
   type SettingsTab,
   thresholdCombinationValid,
 } from "./settingsView";
@@ -545,5 +548,94 @@ describe("低余额阈值与消息文案（剩余语义，T-22）", () => {
     // 旧键不得残留（防止引用悬空或口径回退）
     expect("hover.usedQuota" in zh).toBe(false);
     expect("hover.usedQuota" in en).toBe(false);
+  });
+});
+
+describe("GitHub 更新设备流辅助函数与文案", () => {
+  it("formatDeviceCountdown：按 MM:SS 格式化剩余时间，过期与异常值归 00:00", () => {
+    const now = 1_000_000;
+    expect(formatDeviceCountdown(now + 15 * 60_000, now)).toBe("15:00");
+    expect(formatDeviceCountdown(now + 65_000, now)).toBe("01:05");
+    // 不满整秒向上取整，剩余 100ms 仍报 00:01 而非 00:00
+    expect(formatDeviceCountdown(now + 100, now)).toBe("00:01");
+    expect(formatDeviceCountdown(now, now)).toBe("00:00");
+    expect(formatDeviceCountdown(now - 5_000, now)).toBe("00:00");
+    expect(formatDeviceCountdown(Number.NaN, now)).toBe("00:00");
+  });
+
+  it("formatGithubAccountLabel：有 login 加 @ 前缀，缺失回退兜底文案", () => {
+    expect(formatGithubAccountLabel("octocat", "当前 GitHub 账号")).toBe("@octocat");
+    expect(formatGithubAccountLabel("@octocat", "当前 GitHub 账号")).toBe("@octocat");
+    expect(formatGithubAccountLabel("  octocat  ", "当前 GitHub 账号")).toBe("@octocat");
+    expect(formatGithubAccountLabel(null, "当前 GitHub 账号")).toBe("当前 GitHub 账号");
+    expect(formatGithubAccountLabel("   ", "Current GitHub account")).toBe("Current GitHub account");
+  });
+
+  it("shouldShowRateLimitLoginCta：仅在错误展示 + 403 限流标记 + 未登录（signed_out/invalid）时为真", () => {
+    expect(
+      shouldShowRateLimitLoginCta({
+        operationError: "网络错误：HTTP 403",
+        lastErrorRateLimited: true,
+        authStatus: { state: "signed_out" },
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowRateLimitLoginCta({
+        operationError: "网络错误：HTTP 403",
+        lastErrorRateLimited: true,
+        authStatus: { state: "invalid", login: "octocat" },
+      }),
+    ).toBe(true);
+    expect(
+      shouldShowRateLimitLoginCta({
+        operationError: "网络错误：HTTP 403",
+        lastErrorRateLimited: true,
+        authStatus: { state: "signed_in", login: "octocat" },
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowRateLimitLoginCta({
+        operationError: "网络错误：HTTP 403",
+        lastErrorRateLimited: true,
+        authStatus: {
+          state: "authorizing",
+          user_code: "ABCD-1234",
+          verification_uri: "https://github.com/login/device",
+          expires_at_ms: 999_999,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowRateLimitLoginCta({
+        operationError: "网络错误：HTTP 403",
+        lastErrorRateLimited: true,
+        authStatus: undefined,
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowRateLimitLoginCta({
+        operationError: "网络错误：HTTP 500",
+        lastErrorRateLimited: false,
+        authStatus: { state: "signed_out" },
+      }),
+    ).toBe(false);
+    expect(
+      shouldShowRateLimitLoginCta({
+        operationError: null,
+        lastErrorRateLimited: true,
+        authStatus: { state: "signed_out" },
+      }),
+    ).toBe(false);
+  });
+
+  it("清空与迁移文案明确提及本机 GitHub 更新登录授权口径（中英双语）", () => {
+    expect(zh["settings.clearHint"]).toContain("GitHub 更新登录授权");
+    expect(zh["settings.clearConfirmWarning"]).toContain("GitHub 更新登录授权");
+    expect(zh["settings.transferDescription"]).toContain("不含本机 GitHub 更新登录授权");
+    expect(zh["settings.exportHint"]).toContain("不含本机 GitHub 更新登录授权");
+    expect(en["settings.clearHint"]).toContain("GitHub update sign-in");
+    expect(en["settings.clearConfirmWarning"]).toContain("GitHub update sign-in");
+    expect(en["settings.transferDescription"]).toContain("excludes local GitHub update sign-in");
+    expect(en["settings.exportHint"]).toContain("excludes local GitHub update sign-in");
   });
 });

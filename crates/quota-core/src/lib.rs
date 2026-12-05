@@ -14,6 +14,7 @@
 
 pub mod avatar;
 pub mod config;
+pub mod github_auth;
 pub mod history;
 pub mod http;
 pub mod logging;
@@ -40,6 +41,14 @@ pub use config::{
     import_config_from_path_with_options, import_config_to_path,
     import_config_to_path_with_options, inspect_transfer_container, merge_usage_comparison_series,
     precheck_transfer_file_size, sanitize_usage_comparison_series,
+};
+pub use github_auth::{
+    DEFAULT_GITHUB_OAUTH_CLIENT_ID, DeviceCodeResponse, DevicePollOutcome, GITHUB_AUTH_AAD,
+    GITHUB_AUTH_FILE, GITHUB_DEVICE_VERIFICATION_URI, GITHUB_OAUTH_CLIENT_ID_ENV, GithubAuthError,
+    GithubAuthRecord, clear_github_auth, decrypt_github_token, fetch_github_login,
+    github_auth_path, load_github_auth, mark_github_auth_invalid,
+    mark_github_auth_invalid_if_matches, poll_device_token, resolve_client_id, save_github_auth,
+    start_device_flow,
 };
 pub use history::{
     DEFAULT_RETENTION_DAYS, HistoryError, HistoryExportRow, HistoryPoint, HistoryStore, WindowKind,
@@ -73,9 +82,12 @@ pub use runtime::{
 pub use script::{ScriptConfig, ScriptError};
 pub use template::{TemplateConfig, TemplateError};
 pub use update::{
-    AssetDownloader, AssetSelector, DownloadProgress, DownloadProgressReporter, DualHttpClients,
-    Flavor, ReqwestAssetDownloader, UpdateChannel, UpdateError, UpdateStatus, VERSION, arch_label,
-    build_dual_http_clients, check_update_with_fallback, expected_asset_name, is_stale_installer,
-    parse_asset_filename,
+    AssetDownloader, AssetSelector, CheckUpdateOptions, CheckUpdateOutcome, CheckUpdateReport,
+    ConditionalUpdateStatus, DownloadProgress, DownloadProgressReporter, DualHttpClients, Flavor,
+    ManagedCheckReport, ReqwestAssetDownloader, UPDATE_CACHE_FILE, UpdateChannel, UpdateError,
+    UpdateEtagCache, UpdateStatus, VERSION, arch_label, build_dual_http_clients,
+    check_update_managed, check_update_with_fallback, check_update_with_options,
+    clear_update_etag_cache, expected_asset_name, is_stale_installer, load_update_etag_cache,
+    parse_asset_filename, save_update_etag_cache, update_cache_path,
 };
 pub use vault::{FileStore, InMemoryStore, KeyringStore, SecretStore, Vault};

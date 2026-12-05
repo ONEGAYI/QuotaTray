@@ -163,6 +163,7 @@ QuotaTray/
 │       │   │   ├── mod.rs      # AppConfig 原子读写
 │       │   │   ├── provider.rs # 凭据与条目类型
 │       │   │   └── transfer.rs # 配置迁移容器
+│       │   ├── github_auth.rs   # GitHub OAuth 与加密存储
 │       │   ├── history/         # 历史数据存储（M5）
 │       │   │   └── mod.rs # HistoryStore（SQLite）
 │       │   ├── http/            # HTTP 抽象

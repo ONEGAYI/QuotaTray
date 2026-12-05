@@ -12,14 +12,16 @@
 //! [`check_update_with_fallback`]）；安装包下载不做直连回退（配了代理
 //! 即经代理）。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use crate::http::{HttpClient, HttpError, HttpRequest, ReqwestHttpClient};
+use crate::http::{HttpClient, HttpError, HttpRequest, ReqwestHttpClient, redact};
+use crate::vault::Vault;
 
 /// 当前程序版本（workspace 单源继承，与 CLI `--version` / GUI app 版本一致）。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -194,6 +196,9 @@ pub fn is_stale_installer(name: &str, current_version: &str) -> bool {
 /// release 所在仓库（owner/repo）。
 pub const GITHUB_REPO: &str = "ONEGAYI/QuotaTray";
 
+/// 数据根下的 ETag 持久化缓存文件名（纯公开 Release 元数据，不含任何凭据）。
+pub const UPDATE_CACHE_FILE: &str = "update_cache.json";
+
 /// CLI 启动节流的最小间隔（一次性进程，24h 至多自动提示一次）。
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -232,7 +237,7 @@ pub enum UpdateStatus {
 }
 
 /// release 附带的可下载资产。
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReleaseAsset {
     pub name: String,
     pub browser_download_url: String,
@@ -283,6 +288,25 @@ impl UpdateError {
         )
     }
 
+    /// 是否为 GitHub API 限流错误（HTTP 429，或 HTTP 403 且详情含 `rate limit`）。
+    pub fn is_rate_limited(&self) -> bool {
+        match self {
+            UpdateError::HttpStatus {
+                status_text,
+                detail,
+            } => {
+                if status_text == "HTTP 429" {
+                    return true;
+                }
+                status_text == "HTTP 403"
+                    && detail
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains("rate limit"))
+            }
+            _ => false,
+        }
+    }
+
     /// 完整错误文案：HttpStatus 有详情时以括号追加响应体 message，
     /// 其余变体同 Display。无悬停交互的端（CLI）应展示此文案。
     pub fn full_message(&self) -> String {
@@ -318,6 +342,171 @@ pub fn is_newer(remote: &str, current: &str) -> Option<bool> {
     Some(parse_version(remote)? > parse_version(current)?)
 }
 
+// ---- ETag 持久化缓存与条件检测类型 ----------------------------------------
+
+/// 持久化 ETag 缓存（`update_cache.json`，纯公开 Release 元数据）。
+///
+/// 命中 `304 Not Modified` 时按当前运行版本与目标架构经 [`Self::to_status`] 重新判定，
+/// 确保应用重启升级或跨 CLI/GUI 共享缓存后绝不误判更新状态。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpdateEtagCache {
+    pub etag: String,
+    pub tag_name: String,
+    #[serde(default)]
+    pub html_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+impl UpdateEtagCache {
+    /// 基于缓存的公开 Release 元数据，按当前版本与目标架构计算 [`UpdateStatus`]。
+    pub fn to_status(&self, current: &str, selector: AssetSelector) -> UpdateStatus {
+        evaluate_release_status(
+            &self.tag_name,
+            &self.html_url,
+            self.notes.as_deref(),
+            &self.assets,
+            current,
+            selector,
+        )
+    }
+}
+
+/// 数据根下的 ETag 缓存文件路径。
+pub fn update_cache_path(data_root: &Path) -> PathBuf {
+    data_root.join(UPDATE_CACHE_FILE)
+}
+
+/// 读取持久化 ETag 缓存；文件不存在、损坏或关键字段缺失时降级返回 `None`。
+pub fn load_update_etag_cache(data_root: &Path) -> Option<UpdateEtagCache> {
+    let path = update_cache_path(data_root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            log::warn!(target: crate::EVENT_TARGET, "读取更新缓存失败：{e}");
+            return None;
+        }
+    };
+    let cache: UpdateEtagCache = match serde_json::from_str(&text) {
+        Ok(cache) => cache,
+        Err(e) => {
+            log::warn!(target: crate::EVENT_TARGET, "解析更新缓存失败，将忽略旧缓存：{e}");
+            return None;
+        }
+    };
+    if cache.etag.trim().is_empty() || cache.tag_name.trim().is_empty() {
+        return None;
+    }
+    Some(cache)
+}
+
+/// 原子保存 ETag 缓存至 `<data_root>/update_cache.json`。
+pub fn save_update_etag_cache(data_root: &Path, cache: &UpdateEtagCache) -> std::io::Result<()> {
+    std::fs::create_dir_all(data_root)?;
+    let bytes = serde_json::to_vec_pretty(cache)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_atomic_bytes(&update_cache_path(data_root), &bytes)
+}
+
+/// 清理 ETag 缓存文件（文件不存在时幂等成功）。
+pub fn clear_update_etag_cache(data_root: &Path) -> std::io::Result<()> {
+    let path = update_cache_path(data_root);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// 条件更新检测入参（可选 GitHub Bearer Token 与 `If-None-Match` ETag）。
+#[derive(Clone, Copy, Default)]
+pub struct CheckUpdateOptions<'a> {
+    pub auth_token: Option<&'a str>,
+    pub if_none_match: Option<&'a str>,
+}
+
+impl std::fmt::Debug for CheckUpdateOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckUpdateOptions")
+            .field("auth_token", &self.auth_token.map(|_| "<redacted>"))
+            .field("if_none_match", &self.if_none_match)
+            .finish()
+    }
+}
+
+/// 条件更新检测状态。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConditionalUpdateStatus {
+    /// 命中 `304 Not Modified`，沿用本地持久化缓存。
+    NotModified,
+    /// 获取到最新响应（200 或 404）。
+    Fresh(UpdateStatus),
+}
+
+/// 条件更新检测成功结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckUpdateOutcome {
+    pub status: ConditionalUpdateStatus,
+    pub channel: UpdateChannel,
+    pub etag: Option<String>,
+    pub release_cache: Option<UpdateEtagCache>,
+    pub auth_invalidated: bool,
+}
+
+/// 条件更新检测完整报告。
+///
+/// `auth_invalidated` 独立于 `result` 的成败：当携带的 GitHub token 收到 401
+/// 后会自动去掉凭据回退匿名双通道；即使匿名回退遇 403/网络错误，调用方
+/// 仍可通过本字段感知 token 已失效并立即持久化失效标记。
+#[derive(Debug)]
+pub struct CheckUpdateReport {
+    pub result: Result<CheckUpdateOutcome, UpdateError>,
+    pub auth_invalidated: bool,
+}
+
+/// 托管更新检测结果（桌面端与 CLI 共用编排的输出）。
+#[derive(Debug)]
+pub struct ManagedCheckReport {
+    pub result: Result<UpdateStatus, UpdateError>,
+    /// 实际应答通道（失败时为 `None`）。
+    pub channel: Option<UpdateChannel>,
+    /// 本次检查是否命中 `304 Not Modified` 并由本地 ETag 缓存还原状态。
+    pub not_modified: bool,
+    /// 本次检查期间是否实际将磁盘持久化 GitHub 授权标记为失效
+    /// （401 或密文解密失败，经 CAS 校验磁盘记录未被并发重新登录替换）。
+    pub auth_invalidated: bool,
+    /// 本次检查结束时是否仍以有效已登录态完成（匿名或本次已判定失效均为 `false`）。
+    pub used_valid_auth: bool,
+}
+
+fn evaluate_release_status(
+    tag_name: &str,
+    html_url: &str,
+    notes: Option<&str>,
+    assets: &[ReleaseAsset],
+    current: &str,
+    selector: AssetSelector,
+) -> UpdateStatus {
+    match is_newer(tag_name, current) {
+        Some(true) => {
+            let version = tag_name.trim().trim_start_matches(['v', 'V']).to_string();
+            // 精确完整匹配（与 release 资产顺序无关），绝不跨架构/形态回退
+            let expected = expected_asset_name(&version, selector.arch, selector.flavor);
+            UpdateStatus::Available {
+                version,
+                html_url: html_url.to_string(),
+                notes: notes.filter(|s| !s.trim().is_empty()).map(str::to_string),
+                asset: pick_asset(assets, &expected),
+            }
+        }
+        // 解析失败（tag 不规范）也归入 UpToDate：不误报
+        _ => UpdateStatus::UpToDate,
+    }
+}
+
 // ---- 检测 -----------------------------------------------------------------
 
 /// 查询 GitHub 最新 release 并与 `current` 比较。
@@ -350,47 +539,26 @@ pub async fn check_update(
     }
     let release: GithubRelease =
         serde_json::from_str(&resp.body).map_err(|e| UpdateError::Parse(e.to_string()))?;
-    match is_newer(&release.tag_name, current) {
-        Some(true) => {
-            let version = release
-                .tag_name
-                .trim()
-                .trim_start_matches(['v', 'V'])
-                .to_string();
-            // 精确完整匹配（与 release 资产顺序无关），绝不跨架构/形态回退
-            let expected = expected_asset_name(&version, selector.arch, selector.flavor);
-            Ok(UpdateStatus::Available {
-                version,
-                html_url: release.html_url,
-                notes: release.body.filter(|s| !s.trim().is_empty()),
-                asset: pick_asset(&release.assets, &expected),
-            })
-        }
-        // 解析失败（tag 不规范）也归入 UpToDate：不误报
-        _ => Ok(UpdateStatus::UpToDate),
-    }
+    Ok(evaluate_release_status(
+        &release.tag_name,
+        &release.html_url,
+        release.body.as_deref(),
+        &release.assets,
+        current,
+        selector,
+    ))
+}
+
+/// 提取 GitHub 错误响应体的 `message` 字段并按本次请求凭据脱敏后截断。
+fn extract_error_message_redacted(body: &str, req: &HttpRequest) -> Option<String> {
+    redact::extract_json_error_message(body, &["message"], Some(req))
 }
 
 /// 提取 GitHub 错误响应体的 `message` 字段（如限流 403 的
 /// "API rate limit exceeded for IP..."）；非 JSON / 无 message / 空白 → None。
 /// 按字符截断到 200 并加省略号，防异常响应塞超长文案刷屏。
 fn extract_error_message(body: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct ErrorBody {
-        #[serde(default)]
-        message: String,
-    }
-    let message = serde_json::from_str::<ErrorBody>(body).ok()?.message;
-    let message = message.trim();
-    if message.is_empty() {
-        return None;
-    }
-    let truncated: String = message.chars().take(200).collect();
-    Some(if truncated.len() < message.len() {
-        format!("{truncated}…")
-    } else {
-        truncated
-    })
+    redact::extract_json_error_message(body, &["message"], None)
 }
 
 /// 挑选资产：按期望文件名**完整相等**匹配（与资产顺序无关，无任何
@@ -434,6 +602,354 @@ pub async fn check_update_with_fallback(
                 .map(|status| (status, UpdateChannel::Proxied)),
             None => Err(direct_err),
         },
+    }
+}
+
+struct SingleConditionalOutcome {
+    status: ConditionalUpdateStatus,
+    etag: Option<String>,
+    release_cache: Option<UpdateEtagCache>,
+}
+
+enum SingleAttempt {
+    Ok(Box<SingleConditionalOutcome>),
+    Unauthorized,
+    Err(UpdateError),
+}
+
+enum DualAttempt {
+    Ok(Box<CheckUpdateOutcome>),
+    Unauthorized,
+    Err(UpdateError),
+}
+
+async fn check_update_single_conditional(
+    http: &dyn HttpClient,
+    current: &str,
+    selector: AssetSelector,
+    auth_token: Option<&str>,
+    if_none_match: Option<&str>,
+) -> SingleAttempt {
+    let mut req = HttpRequest::get(format!(
+        "https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+    ))
+    .header("User-Agent", &format!("QuotaTray/{VERSION}"))
+    .header("Accept", "application/vnd.github+json");
+    if let Some(token) = auth_token {
+        req = req.bearer(token).with_declared_secret(token);
+    }
+    if let Some(etag) = if_none_match {
+        req = req.header("If-None-Match", etag);
+    }
+
+    let resp_with_headers = match http.execute_with_headers(req.clone()).await {
+        Ok(resp) => resp,
+        Err(err) => return SingleAttempt::Err(UpdateError::Http(err)),
+    };
+    let resp_etag = resp_with_headers
+        .header("etag")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let resp = resp_with_headers.response;
+
+    match resp.status {
+        200 => {
+            let release: GithubRelease = match serde_json::from_str(&resp.body) {
+                Ok(release) => release,
+                Err(e) => {
+                    return SingleAttempt::Err(UpdateError::Parse(redact::redact_with_request(
+                        &e.to_string(),
+                        &req,
+                    )));
+                }
+            };
+            let status = evaluate_release_status(
+                &release.tag_name,
+                &release.html_url,
+                release.body.as_deref(),
+                &release.assets,
+                current,
+                selector,
+            );
+            let release_cache = resp_etag.as_ref().map(|etag| UpdateEtagCache {
+                etag: etag.clone(),
+                tag_name: release.tag_name,
+                html_url: release.html_url,
+                notes: release.body.filter(|s| !s.trim().is_empty()),
+                assets: release.assets,
+            });
+            SingleAttempt::Ok(Box::new(SingleConditionalOutcome {
+                status: ConditionalUpdateStatus::Fresh(status),
+                etag: resp_etag,
+                release_cache,
+            }))
+        }
+        304 => SingleAttempt::Ok(Box::new(SingleConditionalOutcome {
+            status: ConditionalUpdateStatus::NotModified,
+            etag: resp_etag.or_else(|| if_none_match.map(str::to_string)),
+            release_cache: None,
+        })),
+        404 => SingleAttempt::Ok(Box::new(SingleConditionalOutcome {
+            status: ConditionalUpdateStatus::Fresh(UpdateStatus::NoRelease),
+            etag: resp_etag,
+            release_cache: None,
+        })),
+        401 if auth_token.is_some() => SingleAttempt::Unauthorized,
+        status => SingleAttempt::Err(UpdateError::HttpStatus {
+            status_text: format!("HTTP {status}"),
+            detail: extract_error_message_redacted(&resp.body, &req),
+        }),
+    }
+}
+
+async fn run_dual_conditional(
+    direct: &dyn HttpClient,
+    proxied: Option<&dyn HttpClient>,
+    current: &str,
+    selector: AssetSelector,
+    auth_token: Option<&str>,
+    if_none_match: Option<&str>,
+) -> DualAttempt {
+    match check_update_single_conditional(direct, current, selector, auth_token, if_none_match)
+        .await
+    {
+        SingleAttempt::Ok(single) => DualAttempt::Ok(Box::new(CheckUpdateOutcome {
+            status: single.status,
+            channel: UpdateChannel::Direct,
+            etag: single.etag,
+            release_cache: single.release_cache,
+            auth_invalidated: false,
+        })),
+        SingleAttempt::Unauthorized => DualAttempt::Unauthorized,
+        SingleAttempt::Err(direct_err) => match proxied {
+            Some(proxy) => match check_update_single_conditional(
+                proxy,
+                current,
+                selector,
+                auth_token,
+                if_none_match,
+            )
+            .await
+            {
+                SingleAttempt::Ok(single) => DualAttempt::Ok(Box::new(CheckUpdateOutcome {
+                    status: single.status,
+                    channel: UpdateChannel::Proxied,
+                    etag: single.etag,
+                    release_cache: single.release_cache,
+                    auth_invalidated: false,
+                })),
+                SingleAttempt::Unauthorized => DualAttempt::Unauthorized,
+                SingleAttempt::Err(proxy_err) => DualAttempt::Err(proxy_err),
+            },
+            None => DualAttempt::Err(direct_err),
+        },
+    }
+}
+
+/// 支持可选 GitHub Bearer Token、ETag 条件请求（`If-None-Match` / 304）与
+/// 401 自动回退匿名的双通道更新检测。
+///
+/// - 携带 `auth_token` 收到 401 时立即去掉 `Authorization` 头，保留 `If-None-Match`，
+///   以匿名方式重走一次双通道；无论匿名回退成功还是失败，返回报告中的
+///   `auth_invalidated` 均为 `true`（成功时 `outcome.auth_invalidated` 同样为 `true`）。
+/// - 命中 `304 Not Modified` 时返回 [`ConditionalUpdateStatus::NotModified`]，调用方可结合
+///   本地 [`UpdateEtagCache::to_status`] 按当前版本与架构准确重算状态。
+pub async fn check_update_with_options(
+    direct: &dyn HttpClient,
+    proxied: Option<&dyn HttpClient>,
+    current: &str,
+    selector: AssetSelector,
+    opts: CheckUpdateOptions<'_>,
+) -> CheckUpdateReport {
+    let auth_token = opts.auth_token.map(str::trim).filter(|s| !s.is_empty());
+    let if_none_match = opts.if_none_match.map(str::trim).filter(|s| !s.is_empty());
+    match run_dual_conditional(
+        direct,
+        proxied,
+        current,
+        selector,
+        auth_token,
+        if_none_match,
+    )
+    .await
+    {
+        DualAttempt::Ok(outcome) => CheckUpdateReport {
+            result: Ok(*outcome),
+            auth_invalidated: false,
+        },
+        DualAttempt::Err(err) => CheckUpdateReport {
+            result: Err(err),
+            auth_invalidated: false,
+        },
+        DualAttempt::Unauthorized => {
+            match run_dual_conditional(direct, proxied, current, selector, None, if_none_match)
+                .await
+            {
+                DualAttempt::Ok(mut outcome) => {
+                    outcome.auth_invalidated = true;
+                    CheckUpdateReport {
+                        result: Ok(*outcome),
+                        auth_invalidated: true,
+                    }
+                }
+                DualAttempt::Err(err) => CheckUpdateReport {
+                    result: Err(err),
+                    auth_invalidated: true,
+                },
+                DualAttempt::Unauthorized => {
+                    unreachable!("匿名通道不携带 auth_token，不会返回 Unauthorized 变体")
+                }
+            }
+        }
+    }
+}
+
+/// 桌面端与 CLI 共用的托管更新检查编排：
+///
+/// 1. 读取 `<data_root>/github_auth.json`：仅当存在且 `!invalid` 且调用方提供了 `vault`
+///    时解密令牌；解密失败则经 CAS（`mark_github_auth_invalid_if_matches`）标记失效并回退匿名；
+/// 2. 读取 `<data_root>/update_cache.json` 获取 ETag；
+/// 3. 调 [`check_update_with_options`] 执行双通道条件请求与 401 自动匿名回退；
+/// 4. 401 失效时同样经 CAS 写回 `invalid = true`（并发重新登录换入新令牌时绝不误标失效）；
+/// 5. 统一同步 ETag 缓存：`304` 带新 ETag 时刷新落盘并按当前版本与架构重算状态，
+///    `200` 带 ETag 时写入缓存，`404 NoRelease` 或 `200` 缺少 ETag 时清理旧缓存。
+pub async fn check_update_managed(
+    data_root: &Path,
+    vault: Option<&Vault>,
+    direct: &dyn HttpClient,
+    proxied: Option<&dyn HttpClient>,
+    current: &str,
+    selector: AssetSelector,
+) -> ManagedCheckReport {
+    let mut decrypt_invalidated = false;
+    let mut used_token_enc: Option<String> = None;
+    let mut decrypted_token: Option<Zeroizing<String>> = None;
+
+    match crate::github_auth::load_github_auth(data_root) {
+        Ok(Some(record)) if !record.invalid => {
+            if let Some(vault) = vault {
+                match crate::github_auth::decrypt_github_token(&record, vault) {
+                    Ok(token) => {
+                        used_token_enc = Some(record.token_enc);
+                        decrypted_token = Some(token);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            target: crate::EVENT_TARGET,
+                            "解密 GitHub 授权令牌失败，将标记失效并回退匿名检查：{e}"
+                        );
+                        match crate::github_auth::mark_github_auth_invalid_if_matches(
+                            data_root,
+                            &record.token_enc,
+                        ) {
+                            Ok(changed) => decrypt_invalidated = changed,
+                            Err(mark_err) => {
+                                log::warn!(
+                                    target: crate::EVENT_TARGET,
+                                    "标记 GitHub 授权失效落盘失败：{mark_err}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            log::warn!(
+                target: crate::EVENT_TARGET,
+                "读取 GitHub 授权记录失败，本次走匿名检查：{e}"
+            );
+        }
+    }
+
+    let cached = load_update_etag_cache(data_root);
+    let sent_auth = decrypted_token.is_some();
+    let report = {
+        let opts = CheckUpdateOptions {
+            auth_token: decrypted_token.as_deref().map(String::as_str),
+            if_none_match: cached.as_ref().map(|c| c.etag.as_str()),
+        };
+        check_update_with_options(direct, proxied, current, selector, opts).await
+    };
+    drop(decrypted_token);
+
+    let mut http_invalidated = false;
+    if report.auth_invalidated
+        && let Some(ref expected_enc) = used_token_enc
+    {
+        match crate::github_auth::mark_github_auth_invalid_if_matches(data_root, expected_enc) {
+            Ok(changed) => http_invalidated = changed,
+            Err(e) => {
+                log::warn!(
+                    target: crate::EVENT_TARGET,
+                    "标记 GitHub 授权失效落盘失败：{e}"
+                );
+            }
+        }
+    }
+
+    let mut channel = None;
+    let mut not_modified = false;
+    let result = match report.result {
+        Ok(outcome) => {
+            channel = Some(outcome.channel);
+            match outcome.status {
+                ConditionalUpdateStatus::NotModified => {
+                    not_modified = true;
+                    match cached {
+                        Some(mut cache) => {
+                            if let Some(ref new_etag) = outcome.etag
+                                && new_etag != &cache.etag
+                            {
+                                cache.etag = new_etag.clone();
+                                if let Err(e) = save_update_etag_cache(data_root, &cache) {
+                                    log::warn!(
+                                        target: crate::EVENT_TARGET,
+                                        "刷新更新 ETag 缓存失败：{e}"
+                                    );
+                                }
+                            }
+                            Ok(cache.to_status(current, selector))
+                        }
+                        None => Ok(UpdateStatus::UpToDate),
+                    }
+                }
+                ConditionalUpdateStatus::Fresh(status) => {
+                    if matches!(status, UpdateStatus::NoRelease) {
+                        if let Err(e) = clear_update_etag_cache(data_root) {
+                            log::warn!(
+                                target: crate::EVENT_TARGET,
+                                "清理更新 ETag 缓存失败：{e}"
+                            );
+                        }
+                    } else if let Some(new_cache) = outcome.release_cache.as_ref() {
+                        if let Err(e) = save_update_etag_cache(data_root, new_cache) {
+                            log::warn!(
+                                target: crate::EVENT_TARGET,
+                                "写入更新 ETag 缓存失败：{e}"
+                            );
+                        }
+                    } else if let Err(e) = clear_update_etag_cache(data_root) {
+                        log::warn!(
+                            target: crate::EVENT_TARGET,
+                            "200 响应缺少 ETag，清理旧更新缓存失败：{e}"
+                        );
+                    }
+                    Ok(status)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    };
+
+    ManagedCheckReport {
+        result,
+        channel,
+        not_modified,
+        auth_invalidated: decrypt_invalidated || http_invalidated,
+        used_valid_auth: sent_auth && !report.auth_invalidated,
     }
 }
 
@@ -1600,5 +2116,750 @@ mod tests {
     #[test]
     fn downloader_is_object_safe() {
         let _d: Arc<dyn AssetDownloader> = Arc::new(ReqwestAssetDownloader::new());
+    }
+
+    // ---- ETag 持久化缓存、条件检测与 401 自动回退匿名 ----
+
+    enum HeaderMockResp {
+        Ok {
+            status: u16,
+            body: String,
+            headers: Vec<(String, String)>,
+        },
+        NetworkFail,
+    }
+
+    struct HeaderMockHttp {
+        queue: Mutex<Vec<HeaderMockResp>>,
+        captured: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl HeaderMockHttp {
+        fn new(responses: Vec<HeaderMockResp>) -> Self {
+            Self {
+                queue: Mutex::new(responses),
+                captured: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn captured_requests(&self) -> Vec<HttpRequest> {
+            self.captured.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl HttpClient for HeaderMockHttp {
+        async fn execute(&self, req: HttpRequest) -> Result<crate::http::HttpResponse, HttpError> {
+            self.execute_with_headers(req).await.map(|r| r.response)
+        }
+
+        async fn execute_with_headers(
+            &self,
+            req: HttpRequest,
+        ) -> Result<crate::http::HttpResponseWithHeaders, HttpError> {
+            self.captured.lock().unwrap().push(req);
+            let mut q = self.queue.lock().unwrap();
+            let item = if q.is_empty() {
+                HeaderMockResp::NetworkFail
+            } else {
+                q.remove(0)
+            };
+            match item {
+                HeaderMockResp::NetworkFail => Err(HttpError::Network("mock fail".into())),
+                HeaderMockResp::Ok {
+                    status,
+                    body,
+                    headers,
+                } => Ok(crate::http::HttpResponseWithHeaders {
+                    response: crate::http::HttpResponse {
+                        status,
+                        raw: body.as_bytes().to_vec(),
+                        body,
+                    },
+                    headers,
+                }),
+            }
+        }
+    }
+
+    #[test]
+    fn etag_cache_persists_roundtrips_and_recomputes_across_versions_and_arches() {
+        let dir = crate::provider::testing::TempHome::with_files(&[]);
+        assert_eq!(load_update_etag_cache(dir.path()), None);
+        clear_update_etag_cache(dir.path()).unwrap();
+
+        let cache = UpdateEtagCache {
+            etag: "W/\"rel-0.2.0\"".into(),
+            tag_name: "v0.2.0".into(),
+            html_url: "https://github.com/ONEGAYI/QuotaTray/releases/v0.2.0".into(),
+            notes: Some("更新说明".into()),
+            assets: vec![
+                ReleaseAsset {
+                    name: "QuotaTray_0.2.0_x64-setup.exe".into(),
+                    browser_download_url: "https://x/setup".into(),
+                    size: 10,
+                },
+                ReleaseAsset {
+                    name: "QuotaTray_0.2.0_arm64-preview-portable.zip".into(),
+                    browser_download_url: "https://x/arm-portable".into(),
+                    size: 20,
+                },
+            ],
+        };
+        save_update_etag_cache(dir.path(), &cache).unwrap();
+        let loaded = load_update_etag_cache(dir.path()).expect("应加载持久化缓存");
+        assert_eq!(loaded, cache);
+
+        // 旧版本计算为 Available 并选中对应架构资产
+        match loaded.to_status("0.1.0", X64_SETUP) {
+            UpdateStatus::Available { version, asset, .. } => {
+                assert_eq!(version, "0.2.0");
+                assert_eq!(asset.unwrap().name, "QuotaTray_0.2.0_x64-setup.exe");
+            }
+            other => panic!("旧版应为 Available：{other:?}"),
+        }
+        // 换架构选择器（跨端共享同一缓存）按目标架构重选
+        match loaded.to_status("0.1.0", ARM64_PORTABLE) {
+            UpdateStatus::Available { asset, .. } => {
+                assert_eq!(
+                    asset.unwrap().name,
+                    "QuotaTray_0.2.0_arm64-preview-portable.zip"
+                );
+            }
+            other => panic!("ARM64 便携版应为 Available：{other:?}"),
+        }
+        // 应用升级到 0.2.0 后，同一份缓存命中 304 必须算作 UpToDate（绝不误报）
+        assert_eq!(loaded.to_status("0.2.0", X64_SETUP), UpdateStatus::UpToDate);
+
+        // 损坏 JSON 自动降级 None
+        std::fs::write(update_cache_path(dir.path()), "{broken json").unwrap();
+        assert_eq!(load_update_etag_cache(dir.path()), None);
+
+        clear_update_etag_cache(dir.path()).unwrap();
+        clear_update_etag_cache(dir.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_update_with_options_uses_etag_and_reuses_persisted_cache_on_304() {
+        let dir = crate::provider::testing::TempHome::with_files(&[]);
+        let direct = HeaderMockHttp::new(vec![
+            HeaderMockResp::Ok {
+                status: 200,
+                body: RELEASE_JSON.into(),
+                headers: vec![("ETag".into(), "\"etag-v020\"".into())],
+            },
+            HeaderMockResp::Ok {
+                status: 304,
+                body: String::new(),
+                headers: vec![], // 304 响应不回传 ETag 时沿用入参 if_none_match
+            },
+        ]);
+
+        // 第一次请求：200 返回 Fresh + ETag + release_cache
+        let token = "gho_validTokenForUpdateCheck1234";
+        let report1 = check_update_with_options(
+            &direct,
+            None,
+            "0.1.0",
+            X64_SETUP,
+            CheckUpdateOptions {
+                auth_token: Some(token),
+                if_none_match: None,
+            },
+        )
+        .await;
+        assert!(!report1.auth_invalidated);
+        let outcome1 = report1.result.unwrap();
+        assert!(!outcome1.auth_invalidated);
+        assert_eq!(outcome1.channel, UpdateChannel::Direct);
+        assert_eq!(outcome1.etag.as_deref(), Some("\"etag-v020\""));
+        assert!(matches!(
+            outcome1.status,
+            ConditionalUpdateStatus::Fresh(UpdateStatus::Available { ref version, .. }) if version == "0.2.0"
+        ));
+        let cache = outcome1.release_cache.expect("200 带 ETag 应产出缓存");
+        save_update_etag_cache(dir.path(), &cache).unwrap();
+
+        // 模拟重启后从磁盘加载缓存并带 If-None-Match 发起第二次检测
+        let reloaded = load_update_etag_cache(dir.path()).unwrap();
+        let report2 = check_update_with_options(
+            &direct,
+            None,
+            "0.2.0",
+            X64_SETUP,
+            CheckUpdateOptions {
+                auth_token: Some(token),
+                if_none_match: Some(&reloaded.etag),
+            },
+        )
+        .await;
+        assert!(!report2.auth_invalidated);
+        let outcome2 = report2.result.unwrap();
+        assert_eq!(outcome2.status, ConditionalUpdateStatus::NotModified);
+        assert_eq!(outcome2.etag.as_deref(), Some("\"etag-v020\""));
+        assert_eq!(outcome2.release_cache, None);
+        // 用重启后加载的缓存按新版本 0.2.0 重算 → UpToDate
+        assert_eq!(
+            reloaded.to_status("0.2.0", X64_SETUP),
+            UpdateStatus::UpToDate
+        );
+
+        let reqs = direct.captured_requests();
+        assert_eq!(reqs.len(), 2);
+        fn find_hdr<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+            req.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+        assert_eq!(
+            find_hdr(&reqs[0], "Authorization"),
+            Some(format!("Bearer {token}").as_str())
+        );
+        assert_eq!(find_hdr(&reqs[0], "If-None-Match"), None);
+        assert_eq!(find_hdr(&reqs[1], "If-None-Match"), Some("\"etag-v020\""));
+        assert!(
+            !format!(
+                "{:?}",
+                CheckUpdateOptions {
+                    auth_token: Some(token),
+                    if_none_match: Some("\"etag-v020\"")
+                }
+            )
+            .contains(token),
+            "CheckUpdateOptions Debug 不得泄露 token"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_update_with_options_401_falls_back_to_anonymous_and_marks_invalidated_on_success()
+     {
+        let token = "gho_revokedToken9999999999";
+        let direct = HeaderMockHttp::new(vec![
+            HeaderMockResp::Ok {
+                status: 401,
+                body: r#"{"message":"Bad credentials"}"#.into(),
+                headers: vec![],
+            },
+            HeaderMockResp::Ok {
+                status: 304,
+                body: String::new(),
+                headers: vec![("ETag".into(), "\"etag-v020\"".into())],
+            },
+        ]);
+        let proxied = HeaderMockHttp::new(vec![]);
+
+        let report = check_update_with_options(
+            &direct,
+            Some(&proxied),
+            "0.1.0",
+            X64_SETUP,
+            CheckUpdateOptions {
+                auth_token: Some(token),
+                if_none_match: Some("\"etag-v020\""),
+            },
+        )
+        .await;
+        assert!(
+            report.auth_invalidated,
+            "401 回退匿名必须标记 auth_invalidated"
+        );
+        let outcome = report.result.unwrap();
+        assert!(outcome.auth_invalidated);
+        assert_eq!(outcome.status, ConditionalUpdateStatus::NotModified);
+        assert_eq!(outcome.channel, UpdateChannel::Direct);
+        assert!(
+            proxied.captured_requests().is_empty(),
+            "匿名直连已成功，不得消耗代理通道"
+        );
+
+        let reqs = direct.captured_requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+        );
+        assert!(
+            !reqs[1]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization")),
+            "匿名回退请求不得携带 Authorization 头"
+        );
+        assert!(
+            reqs[1]
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("If-None-Match") && v == "\"etag-v020\""),
+            "匿名回退应保留 If-None-Match"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_update_with_options_401_preserves_auth_invalidated_even_when_anonymous_fails_403()
+     {
+        let token = "gho_revokedTokenAndRateLimited1234";
+        let direct = HeaderMockHttp::new(vec![
+            HeaderMockResp::Ok {
+                status: 401,
+                body: r#"{"message":"Bad credentials"}"#.into(),
+                headers: vec![],
+            },
+            HeaderMockResp::Ok {
+                status: 403,
+                body: r#"{"message":"API rate limit exceeded for 1.2.3.4."}"#.into(),
+                headers: vec![],
+            },
+        ]);
+
+        let report = check_update_with_options(
+            &direct,
+            None,
+            "0.1.0",
+            X64_SETUP,
+            CheckUpdateOptions {
+                auth_token: Some(token),
+                if_none_match: None,
+            },
+        )
+        .await;
+        assert!(
+            report.auth_invalidated,
+            "即使匿名回退撞上 403 限流，调用方仍必须感知 auth_invalidated"
+        );
+        let err = report.result.unwrap_err();
+        assert!(
+            err.is_rate_limited(),
+            "匿名回退的 403 限流应被识别：{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_update_with_options_proxy_401_also_falls_back_to_anonymous() {
+        let token = "gho_proxyRevokedToken123456";
+        let direct = HeaderMockHttp::new(vec![
+            HeaderMockResp::NetworkFail,
+            HeaderMockResp::NetworkFail,
+        ]);
+        let proxied = HeaderMockHttp::new(vec![
+            HeaderMockResp::Ok {
+                status: 401,
+                body: r#"{"message":"Bad credentials"}"#.into(),
+                headers: vec![],
+            },
+            HeaderMockResp::Ok {
+                status: 200,
+                body: RELEASE_JSON.into(),
+                headers: vec![("ETag".into(), "\"etag-proxy\"".into())],
+            },
+        ]);
+
+        let report = check_update_with_options(
+            &direct,
+            Some(&proxied),
+            "0.1.0",
+            X64_SETUP,
+            CheckUpdateOptions {
+                auth_token: Some(token),
+                if_none_match: None,
+            },
+        )
+        .await;
+        assert!(report.auth_invalidated);
+        let outcome = report.result.unwrap();
+        assert!(outcome.auth_invalidated);
+        assert_eq!(outcome.channel, UpdateChannel::Proxied);
+        assert_eq!(outcome.etag.as_deref(), Some("\"etag-proxy\""));
+
+        let proxy_reqs = proxied.captured_requests();
+        assert_eq!(proxy_reqs.len(), 2);
+        assert!(
+            proxy_reqs[0]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+        );
+        assert!(
+            !proxy_reqs[1]
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+        );
+    }
+
+    #[tokio::test]
+    async fn check_update_with_options_redacts_echoed_token_in_error_detail() {
+        let token = "gho_echoedSecretToken987654321";
+        let direct = HeaderMockHttp::new(vec![HeaderMockResp::Ok {
+            status: 502,
+            body: format!(r#"{{"message":"gateway error while using {token}"}}"#),
+            headers: vec![],
+        }]);
+        let report = check_update_with_options(
+            &direct,
+            None,
+            "0.1.0",
+            X64_SETUP,
+            CheckUpdateOptions {
+                auth_token: Some(token),
+                if_none_match: None,
+            },
+        )
+        .await;
+        let err = report.result.unwrap_err();
+        assert!(
+            !err.full_message().contains(token),
+            "错误详情不得泄露 Bearer token：{}",
+            err.full_message()
+        );
+    }
+
+    #[test]
+    fn update_error_is_rate_limited_detection() {
+        let rl_403 = UpdateError::HttpStatus {
+            status_text: "HTTP 403".into(),
+            detail: Some("API rate limit exceeded for 1.2.3.4".into()),
+        };
+        assert!(rl_403.is_rate_limited());
+
+        let secondary_403 = UpdateError::HttpStatus {
+            status_text: "HTTP 403".into(),
+            detail: Some("You have exceeded a secondary Rate Limit".into()),
+        };
+        assert!(secondary_403.is_rate_limited());
+
+        let forbidden_other = UpdateError::HttpStatus {
+            status_text: "HTTP 403".into(),
+            detail: Some("Resource not accessible by integration".into()),
+        };
+        assert!(!forbidden_other.is_rate_limited());
+
+        let forbidden_no_detail = UpdateError::HttpStatus {
+            status_text: "HTTP 403".into(),
+            detail: None,
+        };
+        assert!(!forbidden_no_detail.is_rate_limited());
+
+        let too_many = UpdateError::HttpStatus {
+            status_text: "HTTP 429".into(),
+            detail: None,
+        };
+        assert!(too_many.is_rate_limited());
+
+        let server_err = UpdateError::HttpStatus {
+            status_text: "HTTP 500".into(),
+            detail: Some("rate limit".into()),
+        };
+        assert!(!server_err.is_rate_limited());
+
+        assert!(!UpdateError::Parse("rate limit".into()).is_rate_limited());
+        assert!(!UpdateError::Http(HttpError::Timeout).is_rate_limited());
+    }
+
+    /// 安全契约：ReqwestAssetDownloader 下载二进制资产时绝不携带任何 Authorization 头。
+    #[tokio::test]
+    async fn reqwest_downloader_sends_no_authorization_header() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = Arc::clone(&captured);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let n = stream.read(&mut request).unwrap_or(0);
+            *captured_srv.lock().unwrap() = String::from_utf8_lossy(&request[..n]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBIN")
+                .unwrap();
+        });
+
+        let bytes = ReqwestAssetDownloader::new()
+            .download(&format!("http://{addr}/asset.exe"))
+            .await
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(bytes, b"BIN");
+        let raw_req = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            !raw_req.contains("authorization:"),
+            "下载器绝不应携带 Authorization 头：{raw_req}"
+        );
+    }
+
+    // ---- check_update_managed（托管编排：CAS 401 防竞态 + 缓存一致性） ----
+
+    #[tokio::test]
+    async fn check_update_managed_refreshes_etag_on_304_and_clears_cache_when_200_lacks_etag() {
+        let dir = crate::provider::testing::TempHome::with_files(&[]);
+        let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+        crate::github_auth::save_github_auth(
+            dir.path(),
+            &vault,
+            "gho_managedValidToken12345",
+            Some("octocat".into()),
+        )
+        .unwrap();
+
+        let direct = HeaderMockHttp::new(vec![
+            // 第 1 次：200 带 ETag → 落盘缓存
+            HeaderMockResp::Ok {
+                status: 200,
+                body: RELEASE_JSON.into(),
+                headers: vec![("ETag".into(), "\"etag-v1\"".into())],
+            },
+            // 第 2 次：304 带更新后的 ETag → 刷新缓存里的 etag 字段
+            HeaderMockResp::Ok {
+                status: 304,
+                body: String::new(),
+                headers: vec![("ETag".into(), "\"etag-v1-revalidated\"".into())],
+            },
+            // 第 3 次：200 但响应缺 ETag → 清理旧缓存，防陈旧缓存残留
+            HeaderMockResp::Ok {
+                status: 200,
+                body: RELEASE_JSON.into(),
+                headers: vec![],
+            },
+        ]);
+
+        let r1 =
+            check_update_managed(dir.path(), Some(&vault), &direct, None, "0.1.0", X64_SETUP).await;
+        assert!(!r1.not_modified);
+        assert!(!r1.auth_invalidated);
+        assert!(r1.used_valid_auth);
+        assert_eq!(r1.channel, Some(UpdateChannel::Direct));
+        assert!(matches!(
+            r1.result.unwrap(),
+            UpdateStatus::Available { ref version, .. } if version == "0.2.0"
+        ));
+        assert_eq!(
+            load_update_etag_cache(dir.path()).unwrap().etag,
+            "\"etag-v1\""
+        );
+
+        let r2 =
+            check_update_managed(dir.path(), Some(&vault), &direct, None, "0.1.0", X64_SETUP).await;
+        assert!(r2.not_modified);
+        assert!(!r2.auth_invalidated);
+        assert!(r2.used_valid_auth);
+        assert!(matches!(
+            r2.result.unwrap(),
+            UpdateStatus::Available { ref version, .. } if version == "0.2.0"
+        ));
+        assert_eq!(
+            load_update_etag_cache(dir.path()).unwrap().etag,
+            "\"etag-v1-revalidated\"",
+            "304 带新 ETag 时必须回写刷新缓存"
+        );
+
+        let r3 =
+            check_update_managed(dir.path(), Some(&vault), &direct, None, "0.1.0", X64_SETUP).await;
+        assert!(!r3.not_modified);
+        assert!(r3.result.is_ok());
+        assert_eq!(
+            load_update_etag_cache(dir.path()),
+            None,
+            "200 响应缺少 ETag 时必须清理旧缓存"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_update_managed_401_marks_invalid_when_record_unchanged_and_skips_when_relogged_in()
+     {
+        let dir = crate::provider::testing::TempHome::with_files(&[]);
+        let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+
+        // 场景 A：无并发修改，旧 token 收到 401 → 匿名回退成功，CAS 标失效并报告 auth_invalidated=true
+        crate::github_auth::save_github_auth(
+            dir.path(),
+            &vault,
+            "gho_staleTokenCaseA12345",
+            Some("alice".into()),
+        )
+        .unwrap();
+        let direct = HeaderMockHttp::new(vec![
+            HeaderMockResp::Ok {
+                status: 401,
+                body: r#"{"message":"Bad credentials"}"#.into(),
+                headers: vec![],
+            },
+            HeaderMockResp::Ok {
+                status: 200,
+                body: RELEASE_JSON.into(),
+                headers: vec![("ETag".into(), "\"etag-anon\"".into())],
+            },
+        ]);
+        let r_a =
+            check_update_managed(dir.path(), Some(&vault), &direct, None, "0.1.0", X64_SETUP).await;
+        assert!(r_a.auth_invalidated);
+        assert!(!r_a.used_valid_auth);
+        assert!(r_a.result.is_ok());
+        assert!(
+            crate::github_auth::load_github_auth(dir.path())
+                .unwrap()
+                .unwrap()
+                .invalid
+        );
+
+        // 场景 B：请求在途时发生并发重新登录，写入了新 token；旧 token 迟到返回 401 →
+        // CAS 拒绝覆盖新 token，磁盘保持 valid，且报告 auth_invalidated=false
+        crate::github_auth::save_github_auth(
+            dir.path(),
+            &vault,
+            "gho_oldInFlightToken1111",
+            Some("alice".into()),
+        )
+        .unwrap();
+
+        struct ConcurrentReloginHttp {
+            data_root: PathBuf,
+            vault: Arc<Vault>,
+            calls: Mutex<usize>,
+        }
+
+        #[async_trait]
+        impl HttpClient for ConcurrentReloginHttp {
+            async fn execute(
+                &self,
+                req: HttpRequest,
+            ) -> Result<crate::http::HttpResponse, HttpError> {
+                self.execute_with_headers(req).await.map(|r| r.response)
+            }
+
+            async fn execute_with_headers(
+                &self,
+                _req: HttpRequest,
+            ) -> Result<crate::http::HttpResponseWithHeaders, HttpError> {
+                let idx = {
+                    let mut c = self.calls.lock().unwrap();
+                    let cur = *c;
+                    *c += 1;
+                    cur
+                };
+                if idx == 0 {
+                    // 模拟在途期间用户完成了重新登录并落盘新 token
+                    crate::github_auth::save_github_auth(
+                        &self.data_root,
+                        &self.vault,
+                        "gho_freshReloginToken2222",
+                        Some("bob".into()),
+                    )
+                    .unwrap();
+                    Ok(crate::http::HttpResponseWithHeaders {
+                        response: crate::http::HttpResponse {
+                            status: 401,
+                            body: r#"{"message":"Bad credentials"}"#.into(),
+                            raw: b"{\"message\":\"Bad credentials\"}".to_vec(),
+                        },
+                        headers: vec![],
+                    })
+                } else {
+                    Ok(crate::http::HttpResponseWithHeaders {
+                        response: crate::http::HttpResponse {
+                            status: 200,
+                            body: RELEASE_JSON.into(),
+                            raw: RELEASE_JSON.as_bytes().to_vec(),
+                        },
+                        headers: vec![],
+                    })
+                }
+            }
+        }
+
+        let shared_vault = Arc::new(vault);
+        let race_http = ConcurrentReloginHttp {
+            data_root: dir.path().to_path_buf(),
+            vault: Arc::clone(&shared_vault),
+            calls: Mutex::new(0),
+        };
+        let r_b = check_update_managed(
+            dir.path(),
+            Some(shared_vault.as_ref()),
+            &race_http,
+            None,
+            "0.1.0",
+            X64_SETUP,
+        )
+        .await;
+        assert!(
+            !r_b.auth_invalidated,
+            "并发重登后旧 401 被 CAS 拦截，不应向调用方报告失效"
+        );
+        assert!(!r_b.used_valid_auth);
+        assert!(r_b.result.is_ok());
+        let on_disk = crate::github_auth::load_github_auth(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(!on_disk.invalid, "新登录态绝不可被误标失效");
+        assert_eq!(on_disk.login.as_deref(), Some("bob"));
+        assert_eq!(
+            crate::github_auth::decrypt_github_token(&on_disk, shared_vault.as_ref())
+                .unwrap()
+                .as_str(),
+            "gho_freshReloginToken2222"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_update_managed_handles_decrypt_failure_and_missing_vault() {
+        let dir = crate::provider::testing::TempHome::with_files(&[]);
+        let vault_a = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+        let vault_b = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+        crate::github_auth::save_github_auth(
+            dir.path(),
+            &vault_a,
+            "gho_encryptedByVaultA123",
+            Some("octocat".into()),
+        )
+        .unwrap();
+
+        // 无 vault（例如 CLI 无 keyring 环境）→ 不误标失效，平滑走匿名
+        let direct_no_vault = HeaderMockHttp::new(vec![HeaderMockResp::Ok {
+            status: 200,
+            body: RELEASE_JSON.into(),
+            headers: vec![],
+        }]);
+        let r_none =
+            check_update_managed(dir.path(), None, &direct_no_vault, None, "0.1.0", X64_SETUP)
+                .await;
+        assert!(!r_none.auth_invalidated);
+        assert!(!r_none.used_valid_auth);
+        assert!(r_none.result.is_ok());
+        assert!(
+            !crate::github_auth::load_github_auth(dir.path())
+                .unwrap()
+                .unwrap()
+                .invalid,
+            "未传 vault 不应误标磁盘记录失效"
+        );
+
+        // 传入不匹配主密钥的 vault_b → 解密失败，CAS 标失效并回退匿名完成检测
+        let direct_wrong_vault = HeaderMockHttp::new(vec![HeaderMockResp::Ok {
+            status: 200,
+            body: RELEASE_JSON.into(),
+            headers: vec![],
+        }]);
+        let r_bad = check_update_managed(
+            dir.path(),
+            Some(&vault_b),
+            &direct_wrong_vault,
+            None,
+            "0.1.0",
+            X64_SETUP,
+        )
+        .await;
+        assert!(r_bad.auth_invalidated);
+        assert!(!r_bad.used_valid_auth);
+        assert!(r_bad.result.is_ok());
+        assert!(
+            crate::github_auth::load_github_auth(dir.path())
+                .unwrap()
+                .unwrap()
+                .invalid
+        );
     }
 }

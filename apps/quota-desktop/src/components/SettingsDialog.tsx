@@ -18,12 +18,12 @@ import {
   SlidersHorizontal,
   Trash2,
 } from "lucide-react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { api } from "../api";
 import { relativeTime } from "../display";
 import { useLang } from "../i18n";
 import type { TextKey } from "../i18n";
-import { useCatalogStatus, useSettings, useUpdateState } from "../queries";
+import { useCatalogStatus, useGithubAuthStatus, useSettings, useUpdateState } from "../queries";
 import type {
   CatalogStatus,
   DownloadProgress,
@@ -51,6 +51,7 @@ import {
   proxyPortFromInput,
   runtimeLabel,
   savedApkIsCurrent,
+  shouldShowRateLimitLoginCta,
   type SettingsTab,
   thresholdCombinationValid,
 } from "./settingsView";
@@ -60,6 +61,7 @@ import {
   transferErrorMessage,
 } from "./configTransferView";
 import { ClearConfigDialog } from "./ClearConfigDialog";
+import { GithubAuthSection } from "./GithubAuthSection";
 import { TransferExportDialog } from "./TransferExportDialog";
 import { TransferImportDialog } from "./TransferImportDialog";
 import { Button, DialogShell, SettingRow, Switch } from "./ui";
@@ -211,12 +213,86 @@ export function CatalogSettingsSection({
   );
 }
 
+/** 更新错误提示条：承载后端错误文案、桌面悬停/移动点击详情，以及匿名 403 限流直达登录引导。
+ *  纯 props 导出供渲染与交互契约测试。 */
+export function UpdateErrorBanner({
+  operationError,
+  operationErrorDetail,
+  mobile,
+  errorDetailOpen,
+  errorDetailBodyId,
+  onToggleErrorDetail,
+  showRateLimitLoginCta,
+  rateLimitLoginPending = false,
+  onRateLimitSignIn,
+}: {
+  operationError: string;
+  operationErrorDetail: string | null;
+  mobile: boolean;
+  errorDetailOpen: boolean;
+  errorDetailBodyId: string;
+  onToggleErrorDetail: () => void;
+  showRateLimitLoginCta: boolean;
+  rateLimitLoginPending?: boolean;
+  onRateLimitSignIn: () => void;
+}) {
+  const { t } = useLang();
+  return (
+    <p className="qt-inline-error">
+      {operationError}
+      {operationErrorDetail && !mobile && (
+        <span
+          className="qt-error-detail-icon is-multiline"
+          data-tooltip={operationErrorDetail}
+          aria-label={operationErrorDetail}
+        >
+          <AlertCircle size={13} aria-hidden="true" />
+        </span>
+      )}
+      {operationErrorDetail && mobile && (
+        <>
+          <button
+            type="button"
+            className="qt-error-detail-toggle"
+            aria-expanded={errorDetailOpen}
+            aria-controls={errorDetailBodyId}
+            aria-label={t("settings.errorDetail")}
+            onClick={onToggleErrorDetail}
+          >
+            <AlertCircle size={13} aria-hidden="true" />
+          </button>
+          {errorDetailOpen && (
+            <span id={errorDetailBodyId} className="qt-error-detail-body">
+              {operationErrorDetail}
+            </span>
+          )}
+        </>
+      )}
+      {showRateLimitLoginCta && (
+        <span className="qt-rate-limit-cta">
+          {" "}
+          <button
+            type="button"
+            className="qt-inline-link"
+            disabled={rateLimitLoginPending}
+            onClick={onRateLimitSignIn}
+          >
+            {t("settings.githubAuthRateLimitCta")}
+          </button>
+        </span>
+      )}
+    </p>
+  );
+}
+
 export function SettingsDialog({ open, onClose, mobile = false, initialTab = "general" }: Props) {
   const qc = useQueryClient();
   const { t, lang } = useLang();
   const settings = useSettings();
   const updateState = useUpdateState();
+  const githubAuth = useGithubAuthStatus();
   const catalog = useCatalogStatus();
+  const githubAuthRef = useRef<HTMLDivElement>(null);
   const [tab, setTab] = useState<SettingsTab>("general");
   useEffect(() => {
     setTab((current) => resolveTabOnOpen(open, initialTab, current));
@@ -271,7 +347,10 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   }, [open, settings.data, portableRun]);
 
   useEffect(() => {
-    if (open) void qc.invalidateQueries({ queryKey: ["update-state"] });
+    if (open) {
+      void qc.invalidateQueries({ queryKey: ["update-state"] });
+      void qc.invalidateQueries({ queryKey: ["github-auth-status"] });
+    }
   }, [open, qc]);
 
   useEffect(() => {
@@ -330,6 +409,51 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
     // 文件丢失等失败场景后端已清记录：刷新状态让按钮回到「下载安装包」
     onError: () => void qc.invalidateQueries({ queryKey: ["update-state"] }),
   });
+
+  const startGithubOauth = useMutation({
+    mutationFn: api.startGithubOauth,
+    onSuccess: (next) => {
+      qc.setQueryData(["github-auth-status"], next);
+    },
+  });
+
+  const cancelGithubOauth = useMutation({
+    mutationFn: api.cancelGithubOauth,
+    onSuccess: (next) => {
+      qc.setQueryData(["github-auth-status"], next);
+    },
+  });
+
+  const logoutGithubOauth = useMutation({
+    mutationFn: api.logoutGithubOauth,
+    onSuccess: (next) => {
+      qc.setQueryData(["github-auth-status"], next);
+      void qc.invalidateQueries({ queryKey: ["update-state"] });
+    },
+  });
+
+  const handleStartGithubOauth = () => {
+    cancelGithubOauth.reset();
+    logoutGithubOauth.reset();
+    startGithubOauth.mutate();
+  };
+
+  const handleCancelGithubOauth = () => {
+    startGithubOauth.reset();
+    logoutGithubOauth.reset();
+    cancelGithubOauth.mutate();
+  };
+
+  const handleLogoutGithubOauth = () => {
+    startGithubOauth.reset();
+    cancelGithubOauth.reset();
+    logoutGithubOauth.mutate();
+  };
+
+  const handleRateLimitSignIn = () => {
+    handleStartGithubOauth();
+    githubAuthRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  };
 
   /** Android 通知权限状态（消息中心二阶）：仅在移动端设置页打开时查询。
    * 不设 staleTime——用户可能经「去系统设置」手动改权限，返回应用后
@@ -491,6 +615,20 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
     backendErrorDetail: update?.last_error_detail,
   });
   const errorDetailOpen = resolveErrorDetailExpanded(errorDetailClicked, operationErrorDetail);
+  const showRateLimitLoginCta = shouldShowRateLimitLoginCta({
+    operationError,
+    lastErrorRateLimited: update?.last_error_rate_limited,
+    authStatus: githubAuth.data,
+  });
+  const githubAuthError = startGithubOauth.isError
+    ? String(startGithubOauth.error)
+    : cancelGithubOauth.isError
+      ? String(cancelGithubOauth.error)
+      : logoutGithubOauth.isError
+        ? String(logoutGithubOauth.error)
+        : null;
+  const githubAuthBusy =
+    startGithubOauth.isPending || cancelGithubOauth.isPending || logoutGithubOauth.isPending;
   const updateStatus = resolveUpdateStatus({
     checking: checkNow.isPending,
     hasAvailable: Boolean(available),
@@ -505,6 +643,10 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
     manualUpdate: manualUpdateRun,
     mobileSaved: mobile && savedApkUri != null,
   });
+  const hasPrimaryUpdateAction =
+    updateAction === "install" ||
+    updateAction === "install-mobile" ||
+    updateAction === "download";
   const percent = downloadProgress ? downloadPercent(downloadProgress) : null;
 
   return (
@@ -851,7 +993,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                   </p>
                 </div>
                 <Button
-                  variant={updateAction === "install" || updateAction === "install-mobile" || updateAction === "download" ? "primary" : undefined}
+                  variant={hasPrimaryUpdateAction ? "primary" : undefined}
                   disabled={checkNow.isPending || downloading || install.isPending || openApk.isPending}
                   onClick={() => {
                     if (updateAction === "install-mobile") {
@@ -959,6 +1101,20 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                   />
                 </SettingRow>
               )}
+              {/* GitHub 账号更新认证（桌面与 Android 均渲染，T-018）：提升共享 IP
+                  60/hr 限额至 5,000/hr 并启用 ETag 缓存 */}
+              <GithubAuthSection
+                status={githubAuth.data}
+                busy={githubAuthBusy}
+                starting={startGithubOauth.isPending}
+                error={githubAuthError}
+                hasPrimaryUpdateAction={hasPrimaryUpdateAction}
+                sectionRef={githubAuthRef}
+                onStart={handleStartGithubOauth}
+                onCancel={handleCancelGithubOauth}
+                onLogout={handleLogoutGithubOauth}
+                onOpenDeviceUrl={api.openGithubDeviceUrl}
+              />
               {/* 模型与价格目录（#134 抽区块子组件）：自动更新开关 + 状态行
                   （revision · 来源 · 上次检查）+ 跟随开关状态的周期口径小字；
                   「立即更新」触摸可达不依赖 hover，Android 同一数据与状态 */}
@@ -1041,37 +1197,17 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                 </p>
               )}
               {operationError && (
-                <p className="qt-inline-error">
-                  {operationError}
-                  {operationErrorDetail && !mobile && (
-                    <span
-                      className="qt-error-detail-icon is-multiline"
-                      data-tooltip={operationErrorDetail}
-                      aria-label={operationErrorDetail}
-                    >
-                      <AlertCircle size={13} aria-hidden="true" />
-                    </span>
-                  )}
-                  {operationErrorDetail && mobile && (
-                    <>
-                      <button
-                        type="button"
-                        className="qt-error-detail-toggle"
-                        aria-expanded={errorDetailOpen}
-                        aria-controls={errorDetailBodyId}
-                        aria-label={t("settings.errorDetail")}
-                        onClick={() => setErrorDetailClicked((v) => !v)}
-                      >
-                        <AlertCircle size={13} aria-hidden="true" />
-                      </button>
-                      {errorDetailOpen && (
-                        <span id={errorDetailBodyId} className="qt-error-detail-body">
-                          {operationErrorDetail}
-                        </span>
-                      )}
-                    </>
-                  )}
-                </p>
+                <UpdateErrorBanner
+                  operationError={operationError}
+                  operationErrorDetail={operationErrorDetail}
+                  mobile={mobile}
+                  errorDetailOpen={errorDetailOpen}
+                  errorDetailBodyId={errorDetailBodyId}
+                  onToggleErrorDetail={() => setErrorDetailClicked((v) => !v)}
+                  showRateLimitLoginCta={showRateLimitLoginCta}
+                  rateLimitLoginPending={startGithubOauth.isPending}
+                  onRateLimitSignIn={handleRateLimitSignIn}
+                />
               )}
             </>
           ) : tab === "network" ? (
@@ -1212,8 +1348,11 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
         onClose={() => setClearOpen(false)}
         onConfirm={async () => {
           await api.clearAllData();
-          // 额度查询由 configuration-imported 事件处理；这里只刷新其余数据面。
-          await qc.invalidateQueries({ predicate: (query) => query.queryKey[0] !== "provider" });
+          // 额度查询由 configuration-imported 事件处理；这里刷新其余数据面（含本机 GitHub 授权状态）。
+          await Promise.all([
+            qc.invalidateQueries({ predicate: (query) => query.queryKey[0] !== "provider" }),
+            qc.invalidateQueries({ queryKey: ["github-auth-status"] }),
+          ]);
         }}
       />
     </DialogShell>

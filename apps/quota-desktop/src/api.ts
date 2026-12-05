@@ -4,6 +4,7 @@ import type {
   BootStateDto,
   ExportOptions,
   ExportOutcome,
+  GithubAuthStatus,
   HistoryPoint,
   ImportOptions,
   ImportOutcome,
@@ -136,6 +137,16 @@ export const api = {
   getSnapshots: (): Promise<Record<string, SnapshotEntry>> => invoke("get_snapshots"),
   getUpdateState: (): Promise<UpdateStateDto> => invoke("get_update_state"),
   checkUpdateNow: (): Promise<UpdateStateDto> => invoke("check_update_now"),
+  /** 获取 GitHub 更新认证状态（设备流 OAuth，仅公开只读权限）。 */
+  getGithubAuthStatus: (): Promise<GithubAuthStatus> => invoke("get_github_auth_status"),
+  /** 启动 GitHub 设备流授权并返回验证码与过期时间。 */
+  startGithubOauth: (): Promise<GithubAuthStatus> => invoke("start_github_oauth"),
+  /** 取消进行中的 GitHub 设备流授权轮询。 */
+  cancelGithubOauth: (): Promise<GithubAuthStatus> => invoke("cancel_github_oauth"),
+  /** 退出并清除本机保存的 GitHub 更新登录授权。 */
+  logoutGithubOauth: (): Promise<GithubAuthStatus> => invoke("logout_github_oauth"),
+  /** 在系统浏览器中打开 GitHub 设备授权验证页面。 */
+  openGithubDeviceUrl: (): Promise<void> => invoke("open_github_device_url"),
   /** 下载安装包到 %TEMP%/QuotaTray/Downloads，返回完整路径。 */
   downloadUpdate: (): Promise<string> => invoke("download_update"),
   /** Android：下载 APK 写入系统文档选择器（SAF）返回的 content:// 位置。 */

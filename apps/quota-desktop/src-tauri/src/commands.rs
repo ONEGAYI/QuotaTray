@@ -1115,24 +1115,37 @@ pub(crate) fn clear_all_data_with_barrier(state: &AppState) -> Result<(), String
         .err()
         .map(|e| format!("查询历史清空失败：{e}"));
     let _ = state.history.lock().unwrap().clear(None);
+    // 同步中止任何在途 GitHub 授权并清空持久化凭据与 ETag 缓存
+    state.github_auth.cancel_active();
+    let github_auth_err = quota_core::github_auth::clear_github_auth(state.paths.root())
+        .err()
+        .map(|e| format!("GitHub 授权清空失败：{e}"));
+    if let Err(e) = quota_core::update::clear_update_etag_cache(state.paths.root()) {
+        eprintln!("清空更新 ETag 缓存失败：{e}");
+    }
     state.commit_guard.tracker.bump_all();
     clear_all_balance_alerts_scoped(&state.paths.alert_state(), &scoped_ids);
     state.results.write().unwrap().clear();
     state.last_peak.write().unwrap().clear();
-    match history_err {
+    match history_err.or(github_auth_err) {
         Some(e) => Err(e),
         None => Ok(()),
     }
 }
 
 /// 清空全部用户数据：供应商条目（含凭据密文）、峰谷定价、自定义模型
-/// 库与查询历史。GUI 已在二级确认弹窗（5 秒倒数）取得显式确认；
-/// settings 设备偏好与主密钥保留；统计比较组合随 Provider 一并清空。
+/// 库、查询历史与本机 GitHub 更新授权。GUI 已在二级确认弹窗（5 秒倒数）
+/// 取得显式确认；settings 设备偏好与主密钥保留；统计比较组合随 Provider 一并清空。
 #[tauri::command]
 pub fn clear_all_data(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let res = clear_all_data_with_barrier(&state);
     // 快照过滤后为空、托盘以无数据状态重建
     after_state_change(&app, &state);
+    // 同步广播真实 GitHub 授权状态（若删除失败则如实反映磁盘态，不伪造 SignedOut）
+    crate::github_auth_ctl::emit_auth_changed(
+        &app,
+        &state.github_auth.current_status(state.paths.root()),
+    );
     // 广播配置级变更（与导入同语义）：主窗与悬停面板各自全量失效
     if let Err(e) = app.emit("configuration-imported", 0) {
         eprintln!("清空事件发送失败：{e}");
@@ -3267,7 +3280,13 @@ pub async fn check_update_now(
     )
     .map_err(|e| lang.err_update_client(&e))?;
     let (direct, proxied) = clients.as_dyn();
-    let inner = crate::update_ctl::run_check(&state, direct, proxied).await;
+    let outcome = crate::update_ctl::run_check(&state, direct, proxied).await;
+    if outcome.auth_invalidated {
+        crate::github_auth_ctl::emit_auth_changed(
+            &app,
+            &state.github_auth.current_status(state.paths.root()),
+        );
+    }
     tray::rebuild(&app, &state);
     // 检测后联动：探测恢复广播 + 自动下载（后台执行，不阻塞本命令返回）；
     // 两者均为桌面语义（托盘消息、NSIS 自动安装链），移动端不编译
@@ -3278,7 +3297,56 @@ pub async fn check_update_now(
     // iOS 无通知链（notify_available_once 为 android-only）
     #[cfg(target_os = "android")]
     crate::update_ctl::notify_available_once(&app, &state);
-    Ok(crate::update_ctl::dto_of(&inner, state.mode.is_portable()))
+    Ok(crate::update_ctl::dto_of(
+        &outcome.state,
+        state.mode.is_portable(),
+    ))
+}
+
+// ---- GitHub OAuth 更新认证（桌面与 Android 通用） --------------------------
+
+/// 查询当前 GitHub 更新认证状态（若存在在途授权会话优先返回 Authorizing）。
+#[tauri::command]
+pub fn get_github_auth_status(
+    state: State<'_, AppState>,
+) -> Result<crate::github_auth_ctl::GithubAuthStatusDto, String> {
+    Ok(state.github_auth.current_status(state.paths.root()))
+}
+
+/// 发起 GitHub OAuth Device Flow 授权并在后台轮询。
+#[tauri::command]
+pub async fn start_github_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::github_auth_ctl::GithubAuthStatusDto, String> {
+    let lang = lang_of(&state);
+    crate::github_auth_ctl::start_oauth(&app, &state, lang).await
+}
+
+/// 取消在途 GitHub OAuth 轮询并恢复磁盘态。
+#[tauri::command]
+pub fn cancel_github_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::github_auth_ctl::GithubAuthStatusDto, String> {
+    Ok(crate::github_auth_ctl::cancel_oauth(&app, &state))
+}
+
+/// 退出 GitHub 更新认证：中止在途轮询并删除加密凭据记录。
+#[tauri::command]
+pub fn logout_github_oauth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<crate::github_auth_ctl::GithubAuthStatusDto, String> {
+    let lang = lang_of(&state);
+    crate::github_auth_ctl::logout_oauth(&app, &state, lang)
+}
+
+/// 在系统浏览器打开固定白名单 GitHub Device Flow 验证地址。
+#[tauri::command]
+pub fn open_github_device_url(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let lang = lang_of(&state);
+    crate::github_auth_ctl::open_device_url(&app, lang)
 }
 
 /// 下载安装包到 %TEMP%/QuotaTray/Downloads 并记录进状态表，返回完整路径。
@@ -6277,6 +6345,7 @@ mod tests {
             commit_guard,
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
+            github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: std::sync::RwLock::new(std::collections::HashMap::new()),
             catalog: std::sync::RwLock::new(catalog),
             catalog_updating: std::sync::atomic::AtomicBool::new(false),
@@ -6448,6 +6517,7 @@ mod tests {
             commit_guard,
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
+            github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: std::sync::RwLock::new(std::collections::HashMap::new()),
             catalog: std::sync::RwLock::new(catalog),
             catalog_updating: std::sync::atomic::AtomicBool::new(false),
@@ -7210,6 +7280,100 @@ mod tests {
 
         clear_balance_alerts_for_entries(&state_a.paths.alert_state(), &[pid_a]);
         clear_balance_alerts_for_entries(&state_b.paths.alert_state(), &[pid_old, pid_imported]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 契约：清空全部用户数据同步中止在途 GitHub OAuth 会话，并清除磁盘上的
+    /// `github_auth.json` 与 `update_cache.json`。
+    #[test]
+    fn clear_all_data_cancels_github_oauth_and_removes_auth_and_etag_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "qt-clear-gh-auth-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = make_sandbox_state(&dir);
+
+        // 1) 落盘加密 GitHub 授权 + ETag 缓存
+        quota_core::github_auth::save_github_auth(
+            state.paths.root(),
+            &state.vault,
+            "gho_token_cleared_on_wipe",
+            Some("octocat".into()),
+        )
+        .unwrap();
+        quota_core::update::save_update_etag_cache(
+            state.paths.root(),
+            &quota_core::update::UpdateEtagCache {
+                etag: r#"W/"etag-1""#.into(),
+                tag_name: "v9.9.9".into(),
+                html_url: "https://example.com".into(),
+                notes: None,
+                assets: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        // 2) 同时挂起一个在途授权会话
+        let (sid, _) = state.github_auth.reserve_session();
+        let cancel = state
+            .github_auth
+            .activate_session(
+                sid,
+                "WIPE-1234".into(),
+                quota_core::github_auth::GITHUB_DEVICE_VERIFICATION_URI.into(),
+                9_999_999,
+            )
+            .unwrap();
+        let aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let aborted_clone = std::sync::Arc::clone(&aborted);
+        state.github_auth.attach_abort(
+            sid,
+            Box::new(move || aborted_clone.store(true, std::sync::atomic::Ordering::SeqCst)),
+        );
+
+        clear_all_data_with_barrier(&state).unwrap();
+
+        assert!(cancel.is_cancelled(), "清空配置必须取消在途 GitHub 授权");
+        assert!(
+            aborted.load(std::sync::atomic::Ordering::SeqCst),
+            "清空配置必须触发在途轮询的 abort 句柄"
+        );
+        assert_eq!(
+            state.github_auth.current_status(state.paths.root()),
+            crate::github_auth_ctl::GithubAuthStatusDto::SignedOut { last_error: None },
+            "清空后状态必须回归 SignedOut 且无残留错误"
+        );
+        assert!(
+            !quota_core::github_auth::github_auth_path(state.paths.root()).exists(),
+            "github_auth.json 必须删除"
+        );
+        assert!(
+            !quota_core::update::update_cache_path(state.paths.root()).exists(),
+            "update_cache.json 必须删除"
+        );
+
+        // 3) 若 github_auth.json 无法删除（模拟路径被占用/目录阻塞），clear 返回 Err 且
+        //    current_status 如实反映非 SignedOut 磁盘态（广播不再伪造 SignedOut）
+        let blocker = quota_core::github_auth::github_auth_path(state.paths.root());
+        std::fs::create_dir_all(&blocker).unwrap();
+        std::fs::write(blocker.join("lock"), b"x").unwrap();
+        assert!(
+            clear_all_data_with_barrier(&state).is_err(),
+            "github_auth 删除失败应报错"
+        );
+        assert!(
+            matches!(
+                state.github_auth.current_status(state.paths.root()),
+                crate::github_auth_ctl::GithubAuthStatusDto::Invalid {
+                    login: None,
+                    last_error: None,
+                }
+            ),
+            "删除失败时 current_status 不得伪造 SignedOut"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

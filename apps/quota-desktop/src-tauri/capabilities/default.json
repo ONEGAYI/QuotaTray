@@ -17,7 +17,10 @@
     "dialog:allow-message",
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://github.com/ONEGAYI/QuotaTray" }]
+      "allow": [
+        { "url": "https://github.com/ONEGAYI/QuotaTray" },
+        { "url": "https://github.com/login/device" }
+      ]
     }
   ]
 }

@@ -25,10 +25,13 @@ use super::HttpRequest;
 /// 头名判断、URL query 参数名、body 字段名共用这一份 source；
 /// `key` 作为过短泛化名只参与 body 字段/query 形态匹配（有定界防误伤），
 /// 不参与头名子串判断。
-const SENSITIVE_NAME_SOURCE: &str = "authorization|proxy-authorization|cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|token|secret|credential|signature|x-amz-signature";
+const SENSITIVE_NAME_SOURCE: &str = "authorization|proxy-authorization|cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|id[-_]?token|device[-_]?code|token|secret|credential|signature|x-amz-signature";
 
 /// 错误详情中响应体的最大保留长度（按字符计，中文安全）。
 const DETAIL_BODY_LIMIT: usize = 2048;
+
+/// 短错误详情摘要的最大保留字符数（用于 `UpdateError` / `GithubAuthError`）。
+pub(crate) const ERROR_MESSAGE_CHAR_LIMIT: usize = 200;
 
 /// 密钥稳定前缀的最小密钥长度与前缀长度：服务端只回显 key 前段
 /// （如前 20 字符）时，前缀字面量兜底打码。前缀足够长（12+），
@@ -120,6 +123,44 @@ pub(crate) fn redact_with_request(text: &str, req: &HttpRequest) -> String {
         out = out.replace(&secret, REDACTED);
     }
     out
+}
+
+/// 将单条错误说明文本（可选按本次请求凭据脱敏）裁剪空白后按字符边界截断到
+/// [`ERROR_MESSAGE_CHAR_LIMIT`]，超长追加省略号 `…`；纯空白返回 `None`。
+pub(crate) fn redact_and_limit_message(raw: &str, req: Option<&HttpRequest>) -> Option<String> {
+    let cleaned = match req {
+        Some(req) => redact_body(raw, req),
+        None => raw.to_string(),
+    };
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let truncated: String = trimmed.chars().take(ERROR_MESSAGE_CHAR_LIMIT).collect();
+    Some(if truncated.len() < trimmed.len() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    })
+}
+
+/// 从 JSON 错误响应体按优先级提取首个非空字符串字段，经可选请求凭据脱敏后
+/// 按字符边界截断到 [`ERROR_MESSAGE_CHAR_LIMIT`]。
+pub(crate) fn extract_json_error_message(
+    body: &str,
+    fields: &[&str],
+    req: Option<&HttpRequest>,
+) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let obj = parsed.as_object()?;
+    for field in fields {
+        if let Some(val) = obj.get(*field).and_then(serde_json::Value::as_str)
+            && let Some(msg) = redact_and_limit_message(val, req)
+        {
+            return Some(msg);
+        }
+    }
+    None
 }
 
 /// 从本次请求收集真实密钥值（含 Bearer 剥壳、URL-encoded 与稳定前缀形态）。

@@ -62,6 +62,8 @@ pub struct UpdateCtlState {
     /// `last_error` 的详情（如限流 403 的 GitHub message）——主文案保持
     /// 简短，详情由前端悬停展示；非状态类错误无详情（None）。
     pub last_error_detail: Option<String>,
+    /// 最近一次检测错误是否命中 GitHub 403 限流（前端据此展示登录引导）。
+    pub last_error_rate_limited: bool,
     pub downloaded: Option<DownloadedInstaller>,
     /// 「更新就绪」已广播过的资产名（None = 未广播）。会话内防重复：
     /// 自动下载完成与探测恢复各广播一次，换版本资产时随之失效。
@@ -89,6 +91,8 @@ pub struct UpdateStateDto {
     pub last_error: Option<String>,
     /// `last_error` 的详情（悬停展示；None = 无详情）。
     pub last_error_detail: Option<String>,
+    /// 最近一次检测错误是否为 HTTP 403 限流。
+    pub last_error_rate_limited: bool,
     /// 后端自记录的已下载安装包路径；能否安装以其与当前 available
     /// 资产匹配为准（检测到不同版本时由失效逻辑清空）。
     pub downloaded_path: Option<String>,
@@ -105,6 +109,7 @@ pub fn dto_of(inner: &UpdateCtlState, portable: bool) -> UpdateStateDto {
         available: inner.info.clone(),
         last_error: inner.last_error.clone(),
         last_error_detail: inner.last_error_detail.clone(),
+        last_error_rate_limited: inner.last_error_rate_limited,
         downloaded_path: inner.downloaded.as_ref().map(|d| d.path.clone()),
     }
 }
@@ -135,8 +140,7 @@ pub const DOWNLOAD_PROGRESS_EVENT: &str = "update-download-progress";
 /// 消息中心系统通知渠道 id（Android，`setup_surfaces` 创建、发射点引用）。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) const MESSAGES_CHANNEL_ID: &str = "quotatray-messages";
-/// 自动调度完成检测后推送完整状态，已打开的设置页可立即刷新。
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// 自动调度或 GitHub 授权后完成检测时推送完整状态，已打开的设置页可立即刷新（桌面与移动端共用）。
 pub const UPDATE_STATE_EVENT: &str = "update-state-changed";
 /// 「更新就绪」事件：安装包落盘（自动下载完成或重启后探测恢复）且本
 /// 会话未广播过时推送，前端消息中心红点与消息卡片据此生成。
@@ -290,34 +294,26 @@ impl DownloadProgressReporter for TauriProgressReporter<'_> {
     }
 }
 
-/// 执行一次检测（双通道客户端注入便于测试：直连优先、失败经代理重试，
-/// 通道策略见 core `check_update_with_fallback`）：更新状态表 + settings
-/// 节流时间戳落盘。托盘重建留给调用方（手动检测与调度任务都重建，
-/// 时机各自掌控）。检测失败（网络/解析）记入 `last_error` 而非中断——
-/// 自动场景静默可查。
-pub async fn run_check(
-    state: &AppState,
-    direct: &dyn HttpClient,
-    proxied: Option<&dyn HttpClient>,
-) -> UpdateCtlState {
-    let now = now_ms();
-    let prev = state.update_ctl.read().unwrap().clone();
-    let prev_downloaded = prev.downloaded.clone();
-    let prev_ready_notified = prev.ready_notified.clone();
-    let prev_available_notified = prev.available_notified.clone();
-    // 资产选择按架构 × 运行形态分流，绝不跨形态回退。
-    let selector =
-        update::AssetSelector::for_runtime(update::arch_label(), state.mode.is_portable());
-    let mut inner = match update::check_update_with_fallback(direct, proxied, VERSION, selector)
-        .await
-        .map(|(status, _channel)| status)
-    {
-        Ok(UpdateStatus::Available {
+/// [`run_check`] 的返回结果：包含更新后的展示状态与本次是否新触发了 GitHub 授权失效。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunCheckOutcome {
+    pub state: UpdateCtlState,
+    /// 本次检测过程中发现本机 GitHub 授权失效（解密失败或上游 401）并经 CAS 落盘标记；
+    /// 调用方据此向前端广播 `github-auth-changed`。
+    pub auth_invalidated: bool,
+    /// 本次是否命中 ETag `304 Not Modified`（仅内部观测/单测断言，不进 IPC DTO）。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub not_modified: bool,
+}
+
+fn map_update_status_to_state(now: u64, status: UpdateStatus) -> UpdateCtlState {
+    match status {
+        UpdateStatus::Available {
             version,
             html_url,
             notes,
             asset,
-        }) => UpdateCtlState {
+        } => UpdateCtlState {
             last_check: Some(now),
             info: Some(AvailableInfo {
                 version,
@@ -330,20 +326,56 @@ pub async fn run_check(
             }),
             last_error: None,
             last_error_detail: None,
+            last_error_rate_limited: false,
             downloaded: None,
             ready_notified: None,
             available_notified: None,
         },
         // 无 release / 已最新：清掉旧的新版本信息（跨版本状态不残留）
-        Ok(_) => UpdateCtlState {
+        UpdateStatus::UpToDate | UpdateStatus::NoRelease => UpdateCtlState {
             last_check: Some(now),
             info: None,
             last_error: None,
             last_error_detail: None,
+            last_error_rate_limited: false,
             downloaded: None,
             ready_notified: None,
             available_notified: None,
         },
+    }
+}
+
+/// 执行一次检测（双通道客户端注入便于测试：直连优先、失败经代理重试，
+/// 凭据解密 / ETag 条件请求 / 401 CAS 标失效与缓存同步全部委托 core
+/// [`update::check_update_managed`]）：更新状态表 + settings 节流时间戳落盘。
+/// 托盘重建与事件广播留给调用方（手动检测、调度任务与授权后触发各自掌控）。
+/// 检测失败（网络/解析）记入 `last_error` 而非中断——自动场景静默可查。
+pub async fn run_check(
+    state: &AppState,
+    direct: &dyn HttpClient,
+    proxied: Option<&dyn HttpClient>,
+) -> RunCheckOutcome {
+    let now = now_ms();
+    let prev = state.update_ctl.read().unwrap().clone();
+    let prev_downloaded = prev.downloaded.clone();
+    let prev_ready_notified = prev.ready_notified.clone();
+    let prev_available_notified = prev.available_notified.clone();
+    // 资产选择按架构 × 运行形态分流，绝不跨形态回退。
+    let selector =
+        update::AssetSelector::for_runtime(update::arch_label(), state.mode.is_portable());
+
+    let report = update::check_update_managed(
+        state.paths.root(),
+        Some(&state.vault),
+        direct,
+        proxied,
+        VERSION,
+        selector,
+    )
+    .await;
+
+    let mut inner = match report.result {
+        Ok(status) => map_update_status_to_state(now, status),
         // 检测失败保留已下载记录：网络故障不应丢状态（成功路径在下方
         // 统一按资产名重判）。主文案用 Display（简短），限流等原因
         // detail 单独携带——前端主文字不变，悬停展示完整信息。
@@ -352,6 +384,7 @@ pub async fn run_check(
             info: None,
             last_error: Some(e.to_string()),
             last_error_detail: error_detail(&e),
+            last_error_rate_limited: e.is_rate_limited(),
             downloaded: prev_downloaded.clone(),
             // 检测失败沿用旧广播状态（已提醒过的不重复提醒）
             ready_notified: prev_ready_notified.clone(),
@@ -401,7 +434,11 @@ pub async fn run_check(
         }
     }
     *state.update_ctl.write().unwrap() = inner.clone();
-    inner
+    RunCheckOutcome {
+        state: inner,
+        auth_invalidated: report.auth_invalidated,
+        not_modified: report.not_modified,
+    }
 }
 
 /// 下载安装包（进度推送给前端）并落盘记录，返回完整路径。
@@ -674,8 +711,17 @@ pub fn spawn_scheduler(app: AppHandle) {
                     proxy_url(&state).as_deref(),
                 ) {
                     let (direct, proxied) = clients.as_dyn();
-                    let inner = run_check(&state, direct, proxied).await;
-                    let _ = app.emit(UPDATE_STATE_EVENT, dto_of(&inner, state.mode.is_portable()));
+                    let outcome = run_check(&state, direct, proxied).await;
+                    if outcome.auth_invalidated {
+                        crate::github_auth_ctl::emit_auth_changed(
+                            &app,
+                            &state.github_auth.current_status(state.paths.root()),
+                        );
+                    }
+                    let _ = app.emit(
+                        UPDATE_STATE_EVENT,
+                        dto_of(&outcome.state, state.mode.is_portable()),
+                    );
                     tray::rebuild(&app, &state);
                     // 检测后联动：探测恢复广播 + 自动下载（内部自 spawn）
                     post_check(&app, &state);
@@ -720,6 +766,7 @@ mod tests {
             commit_guard,
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(UpdateCtlState::default()),
+            github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: std::sync::RwLock::new(HashMap::new()),
             catalog: std::sync::RwLock::new(catalog),
             catalog_updating: std::sync::atomic::AtomicBool::new(false),
@@ -768,6 +815,7 @@ mod tests {
                 }),
                 last_error: None,
                 last_error_detail: None,
+                last_error_rate_limited: false,
                 downloaded: None,
                 ready_notified: None,
                 available_notified: None,
@@ -777,6 +825,7 @@ mod tests {
                 info: None,
                 last_error: None,
                 last_error_detail: None,
+                last_error_rate_limited: false,
                 downloaded: None,
                 ready_notified: None,
                 available_notified: None,
@@ -833,7 +882,7 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 200, body)],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(
             inner.info.as_ref().and_then(|i| i.asset_name.as_deref()),
             Some(zip.as_str()),
@@ -860,7 +909,7 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 404, "".into())],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert!(inner.last_check.is_some(), "检测过即记录时间戳");
         assert!(inner.info.is_none());
         assert!(inner.last_error.is_none());
@@ -885,7 +934,7 @@ mod tests {
         };
         state.update_ctl.write().unwrap().downloaded = Some(downloaded.clone());
         let http = RouteHttp { routes: vec![] };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert!(
             inner.last_error.is_some(),
             "网络失败进 last_error 而非 panic"
@@ -896,7 +945,7 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 404, "".into())],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert!(inner.last_error.is_none());
         assert_eq!(inner.downloaded, None, "已最新时旧安装包记录失效");
 
@@ -918,7 +967,7 @@ mod tests {
                 r#"{"message":"API rate limit exceeded for 1.2.3.4."}"#.into(),
             )],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(
             inner.last_error.as_deref(),
             Some("网络错误：HTTP 403"),
@@ -935,7 +984,7 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 404, "".into())],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(inner.last_error, None);
         assert_eq!(inner.last_error_detail, None);
         std::fs::remove_dir_all(&dir).ok();
@@ -963,7 +1012,7 @@ mod tests {
             )],
         };
         let direct = RouteHttp { routes: Vec::new() }; // 无路由 → 网络错
-        let inner = run_check(&state, &direct, Some(&proxied)).await;
+        let inner = run_check(&state, &direct, Some(&proxied)).await.state;
         assert!(
             inner.info.as_ref().is_some_and(|i| i.version == "9.9.9"),
             "直连失败应采用代理通道结果"
@@ -1248,7 +1297,7 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 200, body)],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         let d = inner.downloaded.expect("磁盘同名资产文件应恢复已下载记录");
         assert_eq!(d.asset_name, name);
         assert_eq!(PathBuf::from(&d.path), file, "恢复路径即下载目录内同名文件");
@@ -1269,7 +1318,7 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 404, "".into())],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(inner.downloaded, None, "无新版本不恢复");
         cleanup();
     }
@@ -1425,7 +1474,7 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 200, body)],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(
             inner.ready_notified.as_deref(),
             Some(name.as_str()),
@@ -1436,13 +1485,13 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 404, "".into())],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(inner.ready_notified, None, "记录失效清广播位");
 
         // 检测失败：沿用旧广播状态
         state.update_ctl.write().unwrap().ready_notified = Some("setup.exe".into());
         let http = RouteHttp { routes: vec![] };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(
             inner.ready_notified.as_deref(),
             Some("setup.exe"),
@@ -1471,7 +1520,7 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 200, body.clone())],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(inner.available_notified, None, "换版本清空旧登记");
 
         // 同版本：登记与 available 一致 → 保留（不重复打扰）
@@ -1479,7 +1528,7 @@ mod tests {
         let http = RouteHttp {
             routes: vec![("releases/latest", 200, body)],
         };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(
             inner.available_notified.as_deref(),
             Some("9.9.9"),
@@ -1488,12 +1537,415 @@ mod tests {
 
         // 检测失败：沿用旧登记
         let http = RouteHttp { routes: vec![] };
-        let inner = run_check(&state, &http, None).await;
+        let inner = run_check(&state, &http, None).await.state;
         assert_eq!(
             inner.available_notified.as_deref(),
             Some("9.9.9"),
             "检测失败沿用旧登记"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    type HeaderMockHandler = Box<
+        dyn Fn(&HttpRequest) -> Result<quota_core::http::HttpResponseWithHeaders, HttpError>
+            + Send
+            + Sync,
+    >;
+
+    /// 可编程响应头与请求记录的 mock HTTP（测试 ETag 304 / Bearer / 401 回退）。
+    struct HeaderMockHttp {
+        handler: HeaderMockHandler,
+        captured: std::sync::Mutex<Vec<HttpRequest>>,
+    }
+
+    impl HeaderMockHttp {
+        fn new(
+            f: impl Fn(&HttpRequest) -> Result<quota_core::http::HttpResponseWithHeaders, HttpError>
+            + Send
+            + Sync
+            + 'static,
+        ) -> Self {
+            Self {
+                handler: Box::new(f),
+                captured: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn captured(&self) -> Vec<HttpRequest> {
+            self.captured.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl HttpClient for HeaderMockHttp {
+        async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.execute_with_headers(req).await.map(|r| r.response)
+        }
+
+        async fn execute_with_headers(
+            &self,
+            req: HttpRequest,
+        ) -> Result<quota_core::http::HttpResponseWithHeaders, HttpError> {
+            self.captured.lock().unwrap().push(req.clone());
+            (self.handler)(&req)
+        }
+    }
+
+    fn req_header<'a>(req: &'a HttpRequest, name: &str) -> Option<&'a str> {
+        req.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// 契约：200 响应携带 ETag 时写入 `update_cache.json`；应用重启后（全新 AppState）
+    /// 携带 `If-None-Match` 收到 `304 Not Modified`，从持久化缓存还原新版本状态且
+    /// `last_check_not_modified = true`；收到 404 NoRelease 时清理缓存文件。
+    #[tokio::test]
+    async fn run_check_persists_etag_and_restores_status_on_304_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "qt-updctl-etag-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = sandbox_state(&dir);
+        let setup =
+            update::expected_asset_name("9.9.9", update::arch_label(), update::Flavor::SetupExe);
+        let body = format!(
+            r#"{{"tag_name":"v9.9.9","html_url":"https://example.com/v9.9.9","body":"notes","assets":[
+                {{"name":"{setup}","browser_download_url":"https://x/setup","size":42}}
+            ]}}"#
+        );
+
+        // 1) 首次 200 带 ETag
+        let http_200 = HeaderMockHttp::new(move |_| {
+            Ok(quota_core::http::HttpResponseWithHeaders {
+                response: HttpResponse {
+                    status: 200,
+                    body: body.clone(),
+                    raw: Vec::new(),
+                },
+                headers: vec![("ETag".into(), r#"W/"etag-v999""#.into())],
+            })
+        });
+        let out1 = run_check(&state, &http_200, None).await;
+        assert!(!out1.auth_invalidated);
+        assert!(!out1.not_modified);
+        assert_eq!(
+            out1.state.info.as_ref().map(|i| i.version.as_str()),
+            Some("9.9.9")
+        );
+        assert!(
+            update::load_update_etag_cache(state.paths.root()).is_some(),
+            "200 带 ETag 应落盘 update_cache.json"
+        );
+
+        // 2) 模拟重启：全新 AppState，内存 update_ctl 为空；服务端校验 If-None-Match 后返回 304 与新 ETag
+        let restarted = sandbox_state(&dir);
+        assert!(restarted.update_ctl.read().unwrap().info.is_none());
+        let http_304 = HeaderMockHttp::new(|req| {
+            assert_eq!(
+                req_header(req, "If-None-Match"),
+                Some(r#"W/"etag-v999""#),
+                "重启后应携带持久化 ETag"
+            );
+            Ok(quota_core::http::HttpResponseWithHeaders {
+                response: HttpResponse {
+                    status: 304,
+                    body: String::new(),
+                    raw: Vec::new(),
+                },
+                headers: vec![("ETag".into(), r#"W/"etag-v999-r2""#.into())],
+            })
+        });
+        let out2 = run_check(&restarted, &http_304, None).await;
+        assert!(!out2.auth_invalidated);
+        assert!(out2.not_modified, "304 应置 not_modified = true");
+        assert!(out2.state.last_error.is_none());
+        assert!(!out2.state.last_error_rate_limited);
+        let restored = out2
+            .state
+            .info
+            .as_ref()
+            .expect("304 应从本地缓存还原新版本状态");
+        assert_eq!(restored.version, "9.9.9");
+        assert_eq!(restored.asset_name.as_deref(), Some(setup.as_str()));
+        // 304 带新 ETag 回写磁盘缓存，且 IPC DTO 不含未消费的 last_check_not_modified
+        assert_eq!(
+            update::load_update_etag_cache(restarted.paths.root())
+                .map(|c| c.etag)
+                .as_deref(),
+            Some(r#"W/"etag-v999-r2""#)
+        );
+        let dto_json = serde_json::to_value(dto_of(&out2.state, false)).unwrap();
+        assert!(
+            dto_json.get("last_check_not_modified").is_none(),
+            "未消费字段不得进入 IPC DTO"
+        );
+
+        // 3) 200 缺少 ETag 响应头时清理本地旧 ETag 缓存，防后续 304 误用陈旧元数据
+        let body_no_etag = format!(
+            r#"{{"tag_name":"v9.9.9","html_url":"https://example.com/v9.9.9","assets":[
+                {{"name":"{setup}","browser_download_url":"https://x/setup","size":42}}
+            ]}}"#
+        );
+        let http_200_no_etag = HeaderMockHttp::new(move |_| {
+            Ok(quota_core::http::HttpResponseWithHeaders {
+                response: HttpResponse {
+                    status: 200,
+                    body: body_no_etag.clone(),
+                    raw: Vec::new(),
+                },
+                headers: Vec::new(),
+            })
+        });
+        let out_no_etag = run_check(&restarted, &http_200_no_etag, None).await;
+        assert!(!out_no_etag.not_modified);
+        assert!(
+            update::load_update_etag_cache(restarted.paths.root()).is_none(),
+            "200 缺 ETag 应清理旧 ETag 缓存"
+        );
+
+        // 4) 404 NoRelease 同样清理本地 ETag 缓存
+        update::save_update_etag_cache(
+            restarted.paths.root(),
+            &update::UpdateEtagCache {
+                etag: r#"W/"etag-tmp""#.into(),
+                tag_name: "v9.9.9".into(),
+                html_url: "https://example.com".into(),
+                notes: None,
+                assets: Vec::new(),
+            },
+        )
+        .unwrap();
+        let http_404 = HeaderMockHttp::new(|_| {
+            Ok(quota_core::http::HttpResponseWithHeaders {
+                response: HttpResponse {
+                    status: 404,
+                    body: String::new(),
+                    raw: Vec::new(),
+                },
+                headers: Vec::new(),
+            })
+        });
+        let out3 = run_check(&restarted, &http_404, None).await;
+        assert!(!out3.not_modified);
+        assert!(
+            update::load_update_etag_cache(restarted.paths.root()).is_none(),
+            "NoRelease 应清理旧 ETag 缓存"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 契约：携带 GitHub token 收到 401 时自动回退匿名，且落盘标记 `invalid = true`
+    /// 并返回 `auth_invalidated = true`；即使匿名回退遇 403 限流也保留失效标记并置
+    /// `last_error_rate_limited = true`。
+    #[tokio::test]
+    async fn run_check_handles_401_invalidation_and_403_rate_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "qt-updctl-401-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = sandbox_state(&dir);
+
+        // 存入有效 GitHub 授权
+        quota_core::github_auth::save_github_auth(
+            state.paths.root(),
+            &state.vault,
+            "gho_expired_token_123456",
+            Some("octocat".into()),
+        )
+        .unwrap();
+
+        // 带 Authorization 返回 401，匿名回退返回 403 限流
+        let http = HeaderMockHttp::new(|req| {
+            if req_header(req, "Authorization").is_some() {
+                Ok(quota_core::http::HttpResponseWithHeaders {
+                    response: HttpResponse {
+                        status: 401,
+                        body: r#"{"message":"Bad credentials"}"#.into(),
+                        raw: Vec::new(),
+                    },
+                    headers: Vec::new(),
+                })
+            } else {
+                Ok(quota_core::http::HttpResponseWithHeaders {
+                    response: HttpResponse {
+                        status: 403,
+                        body: r#"{"message":"API rate limit exceeded for 1.2.3.4."}"#.into(),
+                        raw: Vec::new(),
+                    },
+                    headers: Vec::new(),
+                })
+            }
+        });
+
+        let outcome = run_check(&state, &http, None).await;
+        assert!(outcome.auth_invalidated, "401 必须上报 auth_invalidated");
+        assert!(
+            outcome.state.last_error_rate_limited,
+            "匿名回退遇 403 限流必须置 last_error_rate_limited"
+        );
+        assert!(!outcome.not_modified);
+        let dto = dto_of(&outcome.state, false);
+        assert!(dto.last_error_rate_limited);
+
+        // 磁盘记录已标记 invalid = true 且保留 login
+        let record = quota_core::github_auth::load_github_auth(state.paths.root())
+            .unwrap()
+            .unwrap();
+        assert!(record.invalid);
+        assert_eq!(record.login.as_deref(), Some("octocat"));
+
+        // 下次检测因记录已 invalid，不再携带 Authorization
+        let http2 = HeaderMockHttp::new(|req| {
+            assert!(
+                req_header(req, "Authorization").is_none(),
+                "已标记 invalid 的记录不得继续携带 Authorization"
+            );
+            Ok(quota_core::http::HttpResponseWithHeaders {
+                response: HttpResponse {
+                    status: 404,
+                    body: String::new(),
+                    raw: Vec::new(),
+                },
+                headers: Vec::new(),
+            })
+        });
+        let outcome2 = run_check(&state, &http2, None).await;
+        assert!(!outcome2.auth_invalidated);
+        assert!(!outcome2.state.last_error_rate_limited);
+        assert!(outcome2.state.last_error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 契约：磁盘 `github_auth.json` 解密失败（如主密钥轮换）时标记 invalid、
+    /// 上报 `auth_invalidated = true` 并以匿名方式完成本次更新检查。
+    #[tokio::test]
+    async fn run_check_marks_invalid_and_falls_back_anonymous_on_decrypt_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "qt-updctl-dec-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = sandbox_state(&dir);
+
+        // 用另一把 Vault 加密落盘，使当前 state.vault 解密失败
+        let other_vault = quota_core::Vault::open(&quota_core::InMemoryStore::new()).unwrap();
+        quota_core::github_auth::save_github_auth(
+            state.paths.root(),
+            &other_vault,
+            "gho_other_machine_token",
+            Some("alice".into()),
+        )
+        .unwrap();
+
+        let http = HeaderMockHttp::new(|req| {
+            assert!(
+                req_header(req, "Authorization").is_none(),
+                "解密失败后本次必须走匿名检查"
+            );
+            Ok(quota_core::http::HttpResponseWithHeaders {
+                response: HttpResponse {
+                    status: 404,
+                    body: String::new(),
+                    raw: Vec::new(),
+                },
+                headers: Vec::new(),
+            })
+        });
+
+        let outcome = run_check(&state, &http, None).await;
+        assert!(outcome.auth_invalidated, "解密失败应标记失效并通知前端");
+        assert!(outcome.state.last_error.is_none());
+        let record = quota_core::github_auth::load_github_auth(state.paths.root())
+            .unwrap()
+            .unwrap();
+        assert!(record.invalid);
+        assert_eq!(record.login.as_deref(), Some("alice"));
+        assert_eq!(http.captured().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 契约：旧请求的 401 在途期间若并发重新登录覆盖了新 token，CAS 比对 `token_enc`
+    /// 失配，不得误将新 token 标为失效，且 `auth_invalidated == false`（不向前端推黄条）。
+    #[tokio::test]
+    async fn run_check_401_does_not_invalidate_newer_concurrent_relogin_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "qt-updctl-cas-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = sandbox_state(&dir);
+
+        quota_core::github_auth::save_github_auth(
+            state.paths.root(),
+            &state.vault,
+            "gho_old_token_about_to_401",
+            Some("olduser".into()),
+        )
+        .unwrap();
+
+        let dir_for_hook = dir.clone();
+        let new_vault = quota_core::Vault::open(&quota_core::InMemoryStore::new()).unwrap();
+        let new_saved = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let new_saved_hook = std::sync::Arc::clone(&new_saved);
+
+        let http = HeaderMockHttp::new(move |req| {
+            if req_header(req, "Authorization").is_some() {
+                // 模拟 401 在途返回前，并发重新登录已经写下新凭据
+                let saved = quota_core::github_auth::save_github_auth(
+                    &dir_for_hook,
+                    &new_vault,
+                    "gho_fresh_relogin_token",
+                    Some("newuser".into()),
+                )
+                .unwrap();
+                *new_saved_hook.lock().unwrap() = Some(saved.token_enc);
+                Ok(quota_core::http::HttpResponseWithHeaders {
+                    response: HttpResponse {
+                        status: 401,
+                        body: r#"{"message":"Bad credentials"}"#.into(),
+                        raw: Vec::new(),
+                    },
+                    headers: Vec::new(),
+                })
+            } else {
+                Ok(quota_core::http::HttpResponseWithHeaders {
+                    response: HttpResponse {
+                        status: 404,
+                        body: String::new(),
+                        raw: Vec::new(),
+                    },
+                    headers: Vec::new(),
+                })
+            }
+        });
+
+        let outcome = run_check(&state, &http, None).await;
+        assert!(
+            !outcome.auth_invalidated,
+            "并发重登已替换凭据，旧 401 不得触发 auth_invalidated"
+        );
+        let record = quota_core::github_auth::load_github_auth(state.paths.root())
+            .unwrap()
+            .unwrap();
+        assert!(!record.invalid, "新凭据不得被旧 401 误标失效");
+        assert_eq!(record.login.as_deref(), Some("newuser"));
+        assert_eq!(
+            Some(record.token_enc),
+            new_saved.lock().unwrap().clone(),
+            "磁盘应保留新凭据"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
