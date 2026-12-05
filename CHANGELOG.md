@@ -2,6 +2,17 @@
 
 本项目所有显著变更记录于此文件。格式基于 [Keep a CHANGELOG](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.21.2] - 2026-12-06
+
+本版本修复 Windows 后台刷新 Antigravity 额度时，启用 MCP 服务或插件可能弹出终端窗口的问题。
+
+### Bug 修复
+
+**Antigravity 后台刷新不再弹出插件终端**（Windows 桌面端 / CLI，[a92023e](https://github.com/ONEGAYI/QuotaTray/commit/a92023ed377eedf23737aeca114fae754371b9d8)）
+
+- QuotaTray 发起的官方 CLI 查询不会启动 `uv.exe`、`node.exe` 等插件子进程；认证失败时仍不会打开 Google 登录页。用户在终端中主动运行 `agy` 不受影响
+- 查询按 `agy` 的退出状态收集结果，不会因其他进程持有输出管道而等待超时；CLI 不可用时仍回退到桌面客户端
+
 ## [0.21.1] - 2026-12-05
 
 在 Windows 上，QuotaTray 通过官方 CLI 刷新 Antigravity 额度时，即使网络不稳定或登录已失效，也不会自动打开 Google 登录页。
@@ -1055,6 +1066,7 @@
 - CLI 中 clap 内置的错误骨架文案（`error:` / `Usage:`）为库英文原文，无法翻译（生态限制）（#4）
 
 <!-- 变更链接 -->
+[0.21.2]: https://github.com/ONEGAYI/QuotaTray/compare/v0.21.1...v0.21.2
 [0.21.1]: https://github.com/ONEGAYI/QuotaTray/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.19.1...v0.20.0
