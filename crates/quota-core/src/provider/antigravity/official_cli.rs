@@ -65,6 +65,8 @@ fn usage_error(reported: Option<&str>) -> SourceError {
         "官方 Antigravity CLI 的资格检查未通过。请在官方 CLI 查看具体原因。"
     } else if message.contains("authentication required") {
         "官方 Antigravity CLI 需要登录。请在 CLI 中确认登录状态。"
+    } else if message.contains("authentication failed or timed out") {
+        "官方 Antigravity CLI 认证失败或超时。请检查网络和 CLI 登录状态。"
     } else {
         NO_USAGE
     };
@@ -164,8 +166,28 @@ fn query_args() -> [&'static str; 10] {
 }
 
 #[cfg(not(target_os = "android"))]
-pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
+fn spawn_cli(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
     use std::process::Stdio;
+
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        // agy 静默认证失败时，会把 NUL 当成可交互的字符设备；即使 stdin
+        // 是管道，CREATE_NO_WINDOW 也仍可打开 CONIN$，从而拉起网页登录。
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(DETACHED_PROCESS).stdin(Stdio::piped());
+        let mut child = cmd.spawn()?;
+        drop(child.stdin.take()); // 立即发送 EOF，不等到读完 stdout 才关闭。
+        Ok(child)
+    }
+    #[cfg(not(target_os = "windows"))]
+    cmd.stdin(Stdio::null()).spawn()
+}
+
+#[cfg(not(target_os = "android"))]
+pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
     use tokio::io::AsyncReadExt;
 
     const MAX_REPORT_BYTES: u64 = 256 * 1024;
@@ -182,14 +204,8 @@ pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
     // 仅执行官方默认位置的二进制，不经过 PATH 上的同名脚本或 shell。
     cmd.args(query_args())
         .current_dir(std::env::temp_dir())
-        .envs(cli_env())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = cmd.spawn().map_err(|err| {
+        .envs(cli_env());
+    let mut child = spawn_cli(&mut cmd).map_err(|err| {
         let message = if err.kind() == std::io::ErrorKind::NotFound {
             NO_INSTALL
         } else {
@@ -225,6 +241,43 @@ mod tests {
     use super::*;
     use crate::provider::antigravity::CLI_SOURCE_LABEL;
     use serde_json::json;
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn official_cli_cannot_prompt_for_browser_login() {
+        // 用当前测试程序代替 agy，在子进程内检查实际继承的输入与控制台。
+        const PROBE: &str = "QUOTATRAY_TEST_AGY_STDIN";
+        if std::env::var_os(PROBE).is_some() {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+
+            let stdin = std::io::stdin();
+            // SAFETY: stdin 在调用期间持有有效的标准输入句柄。
+            let pipe = unsafe { GetFileType(stdin.as_raw_handle()) } == FILE_TYPE_PIPE;
+            let console = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("CONIN$")
+                .is_ok();
+            println!("pipe={pipe}, console={console}");
+            return;
+        }
+
+        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "official_cli_cannot_prompt_for_browser_login",
+            "--nocapture",
+        ])
+        .env(PROBE, "1");
+        let child = spawn_cli(&mut cmd).unwrap();
+        assert!(child.stdin.is_none(), "启动后应立即关闭 stdin 写端");
+        let output = child.wait_with_output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("pipe=true, console=false"),
+            "{stdout}"
+        );
+    }
 
     #[test]
     fn official_cli_env_disables_auto_update_with_the_documented_value() {
@@ -413,6 +466,7 @@ mod tests {
             ),
             ("Eligibility check failed:", "资格检查未通过"),
             ("authentication required", "需要登录"),
+            ("authentication failed or timed out", "认证失败或超时"),
         ] {
             let reply = json!({
                 "status": "ERROR",
