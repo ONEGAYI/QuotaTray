@@ -2,6 +2,27 @@
 
 本项目所有显著变更记录于此文件。格式基于 [Keep a CHANGELOG](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.21.0] - 2026-12-05
+
+本版本为更新检测新增 GitHub OAuth 登录与 ETag 条件请求缓存：在 TUN 模式或共享代理节点下登录 GitHub 即可摆脱匿名 IP 每小时 60 次的限流困扰，同时未变更的版本检查不再消耗 API 配额。
+
+### 新功能
+
+**更新检查支持 GitHub OAuth 登录（桌面 / Android / CLI）（#168）**
+
+- 采用 GitHub OAuth App Device Flow（RFC 8628，空 scope 仅公开只读权限），无需自建服务或本地回调端口；登录成功后更新检查限额由共享 IP 60 次/小时提升至个人独立 5,000 次/小时
+- 桌面与 Android 在「设置 · 更新」页新增「GitHub 账号」区块，覆盖未登录、授权中（验证码、倒计时、一键复制并打开验证页）、已登录（显示 `@用户名` 与退出登录）及授权失效状态；登录与退出即时生效，独立于底部「保存设置」
+- 匿名检查触发 HTTP 403 限流时，错误提示条附带「登录 GitHub 解除限流」直达入口；登录、轮询与拉取用户名均沿用直连优先、失败经代理重试的双通道策略
+- 访问令牌经 Vault AES-256-GCM 加密独立落盘至 `github_auth.json`，不写入 `config.json` 或 `.qtray-export` 跨机迁移包，前端与日志全程不接触明文令牌；安装包下载继续不携带任何认证头
+- 令牌被撤销或失效收到 HTTP 401 时，自动去凭据回退匿名通道补查一次并标记登录态失效，引导重新登录或清除；并发重新登录不会误伤新令牌
+- CLI `quota update`（含启动自动更新提示）自动复用共享加密登录态，新增 `quota update login` 与 `quota update logout` 子命令（支持 `--json`）；桌面「清空数据」与 CLI `quota clear` 同步清除 GitHub 登录态与更新缓存
+
+**更新检测支持 ETag 条件请求缓存（桌面 / Android / CLI）（#168）**
+
+- 持久化缓存最新 Release 元数据与 `ETag` 至 `update_cache.json`，后续检查携带 `If-None-Match`；命中 `304 Not Modified` 不消耗 GitHub API 限额，且重启进程后仍可准确按当前版本与架构判定更新状态
+
+> **权限说明**：GitHub 登录仅申请公开只读权限，不会访问或修改你的私有仓库与个人资料；你随时可在应用内退出登录，或在 GitHub 的 Authorized OAuth Apps 页面撤销授权。
+
 ## [0.20.0] - 2026-12-05
 
 本版本修复 Antigravity 条目在桌面窗口关闭、官方 CLI 偏慢时持续报超时的问题，并消除这类查询引起的终端闪窗：走本机官方 CLI 的平台查询超时统一放宽到 30 秒，刷新不再叠加并发查询；预置定价新增 GLM-5.4。
@@ -1023,6 +1044,7 @@
 - CLI 中 clap 内置的错误骨架文案（`error:` / `Usage:`）为库英文原文，无法翻译（生态限制）（#4）
 
 <!-- 变更链接 -->
+[0.21.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/ONEGAYI/QuotaTray/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.18.0...v0.19.0
