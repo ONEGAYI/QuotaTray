@@ -21,6 +21,7 @@ mod alert_state;
 /// 自定义头像的上传规整（解码/缩放/重编码）；纯函数全平台参与单测。
 pub(crate) mod avatar_import;
 mod commands;
+mod github_auth_ctl;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod hover_panel;
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -408,6 +409,11 @@ pub fn run() {
             commands::download_update_to_uri,
             commands::open_downloaded_apk,
             commands::open_install_consent,
+            commands::get_github_auth_status,
+            commands::start_github_oauth,
+            commands::cancel_github_oauth,
+            commands::logout_github_oauth,
+            commands::open_github_device_url,
             commands::get_notification_permission,
             commands::request_notification_permission,
             commands::open_notification_settings,

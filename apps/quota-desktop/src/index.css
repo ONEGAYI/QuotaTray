@@ -1236,6 +1236,58 @@ ol.qt-guide-list { list-style: decimal; }
 .qt-inline-link { padding: 0; border: none; background: none; color: var(--qt-accent-strong); font-size: inherit; text-decoration: underline; cursor: pointer; }
 .qt-inline-link:active { opacity: 0.7; }
 
+/* ---- 设置 · 更新：GitHub 设备授权区块（T-018） ---- */
+.qt-setting-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.qt-github-auth { border-bottom: 1px solid var(--qt-border); }
+.qt-github-auth-row { grid-template-columns: minmax(0, 1fr) auto; border-bottom: 0; }
+.qt-github-auth.is-expanded { padding-bottom: 15px; }
+.qt-github-auth.is-expanded .qt-github-auth-row { padding-bottom: 12px; }
+.qt-github-auth-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.qt-github-auth-error { margin: 10px 0 0; font-size: 12px; }
+.qt-github-device-card {
+  display: grid;
+  gap: 12px;
+  padding: 13px;
+  border: 1px solid color-mix(in srgb, var(--qt-accent) 26%, var(--qt-border));
+  border-radius: var(--qt-radius-md);
+  background: color-mix(in srgb, var(--qt-accent) 5%, var(--qt-surface-soft));
+}
+.qt-github-device-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; color: var(--qt-text-soft); font-size: 12px; }
+.qt-github-device-countdown { color: var(--qt-accent-strong); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.qt-github-device-code-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.qt-github-device-code {
+  flex: 1 1 160px;
+  min-width: 0;
+  padding: 10px 14px;
+  border: 1px solid var(--qt-border-strong);
+  border-radius: var(--qt-radius-sm);
+  background: var(--qt-surface);
+  color: var(--qt-text);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.14em;
+  text-align: center;
+  user-select: all;
+}
+.qt-github-copy-btn { flex: none; min-height: 34px; padding: 6px 10px; font-size: 12px; }
+.qt-github-device-open-btn { width: 100%; justify-content: center; }
+.qt-github-device-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; color: var(--qt-text-faint); font-size: 11px; }
+.qt-github-polling-indicator { display: inline-flex; align-items: center; gap: 6px; color: var(--qt-text-soft); }
+.qt-github-polling-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--qt-accent);
+  animation: qt-github-pulse 1.4s ease-in-out infinite;
+}
+@keyframes qt-github-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.75); }
+}
+
 .qt-pricing-section { overflow: hidden; border: 1px solid var(--qt-border); border-radius: var(--qt-radius-lg); background: var(--qt-surface); }
 .qt-pricing-section-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 15px 14px; }
 .qt-pricing-section-header h3 { margin: 0; font-size: 14px; font-weight: 650; }
@@ -1373,6 +1425,7 @@ ol.qt-guide-list { list-style: decimal; }
   .qt-dialog-header, .qt-dialog-body, .qt-dialog-footer { padding-left: 14px; padding-right: 14px; }
   .qt-setting-row { grid-template-columns: 1fr; gap: 8px; }
   .qt-setting-control { justify-content: flex-start; }
+  .qt-github-auth-actions { justify-content: flex-start; }
   .qt-main-content { padding: 20px 14px 28px; }
   .qt-page-tabs { gap: 16px; }
   .qt-page-tab { font-size: 22px; }
@@ -1623,6 +1676,15 @@ body.qt-mobile-runtime .qt-usage-comparison-actions .qt-btn { min-height: 44px; 
 body.qt-mobile-runtime .qt-usage-reset { min-height: 44px; }
 body.qt-mobile-runtime .qt-usage-head-actions .qt-btn { min-height: 44px; }
 body.qt-mobile-runtime .qt-settings-content .qt-btn { min-height: 44px; }
+/* GitHub 设备授权区块与 403 限流引导移动端触控适配（T-010 / T-018）：
+   首行单列叠排防 Android 横屏挤压双钮；卡片按钮显式 44px；403 引导转独立行
+   并关闭伪元素外扩，避免与同行 qt-error-detail-toggle 命中区重叠 */
+body.qt-mobile-runtime .qt-github-auth-row { grid-template-columns: 1fr; gap: 8px; }
+body.qt-mobile-runtime .qt-github-auth-actions { justify-content: flex-start; }
+body.qt-mobile-runtime .qt-github-device-card .qt-btn { min-height: 44px; }
+body.qt-mobile-runtime .qt-rate-limit-cta { display: block; margin-top: 6px; }
+body.qt-mobile-runtime .qt-rate-limit-cta .qt-inline-link { display: inline-flex; align-items: center; min-height: 44px; }
+body.qt-mobile-runtime .qt-rate-limit-cta .qt-inline-link::before { content: none; }
 body.qt-mobile-runtime .qt-template-actions .qt-btn { min-height: 44px; }
 body.qt-mobile-runtime .qt-check-inline { min-height: 44px; }
 body.qt-mobile-runtime .qt-pricing-day-chip { min-height: 44px; }

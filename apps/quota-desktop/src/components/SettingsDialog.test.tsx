@@ -8,8 +8,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { interpolate, type TextKey } from "../i18n";
 import { zh } from "../i18n/zh";
-import type { CatalogStatus, ImportCounts, TransferDegraded } from "../types";
-import { CatalogSettingsSection, TransferFeedbackView, resolveImportFeedback } from "./SettingsDialog";
+import type { CatalogStatus, GithubAuthStatus, ImportCounts, TransferDegraded } from "../types";
+import { GithubAuthSection } from "./GithubAuthSection";
+import {
+  CatalogSettingsSection,
+  TransferFeedbackView,
+  UpdateErrorBanner,
+  resolveImportFeedback,
+} from "./SettingsDialog";
 
 vi.mock("../i18n", () => ({
   // 插值版 t（#130 测试需要 reason/计数插值断言）
@@ -216,5 +222,178 @@ describe("迁移反馈区渲染（#130）", () => {
     expect(html).toContain("qt-inline-error");
     expect(html).not.toContain("qt-settings-success");
     expect(html).not.toContain("qt-inline-warning");
+  });
+});
+
+function renderGithubAuth(
+  status: GithubAuthStatus | undefined,
+  overrides: {
+    nowMs?: number;
+    error?: string | null;
+    starting?: boolean;
+    hasPrimaryUpdateAction?: boolean;
+  } = {},
+): string {
+  return renderToStaticMarkup(
+    <GithubAuthSection
+      status={status}
+      nowMs={overrides.nowMs}
+      error={overrides.error}
+      starting={overrides.starting}
+      hasPrimaryUpdateAction={overrides.hasPrimaryUpdateAction}
+      onStart={() => {}}
+      onCancel={() => {}}
+      onLogout={() => {}}
+      onOpenDeviceUrl={() => {}}
+    />,
+  );
+}
+
+describe("GitHub 账号设备流授权区块渲染（T-018）", () => {
+  it("未登录态（signed_out）：标准设置行 + 限额说明 + 登录 GitHub 次按钮", () => {
+    const html = renderGithubAuth({ state: "signed_out" });
+    expect(html).toContain(zh["settings.githubAuthTitle"]);
+    expect(html).toContain(zh["settings.githubAuthSignedOutHint"]);
+    expect(html).toContain(zh["settings.githubAuthSignIn"]);
+    expect(html).toContain("qt-btn-secondary");
+    expect(html).not.toContain("qt-badge");
+    expect(html).not.toContain("qt-github-device-card");
+    expect(html).not.toContain("qt-inline-warning");
+  });
+
+  it("授权中态（authorizing）：accent 徽章 + 取消幽灵钮 + 验证码/倒计时/复制/打开卡片", () => {
+    const now = 1_700_000_000_000;
+    const html = renderGithubAuth(
+      {
+        state: "authorizing",
+        user_code: "WXYZ-5678",
+        verification_uri: "https://github.com/login/device",
+        expires_at_ms: now + 14 * 60_000 + 32_000,
+      },
+      { nowMs: now },
+    );
+    expect(html).toContain("qt-badge qt-badge-accent");
+    expect(html).toContain(zh["settings.githubAuthBadgeAuthorizing"]);
+    expect(html).toContain("qt-btn-ghost");
+    expect(html).toContain(zh["common.cancel"]);
+    expect(html).toContain("qt-github-device-card");
+    expect(html).toContain("WXYZ-5678");
+    expect(html).toContain("14:32");
+    expect(html).toContain(zh["settings.githubAuthCopyOnly"]);
+    expect(html).toContain(zh["settings.githubAuthCopyAndOpen"]);
+    expect(html).toContain("qt-github-polling-dot");
+    expect(html).toContain(zh["settings.githubAuthScopeHint"]);
+  });
+
+  it("授权中态在顶部更新卡已占主钮时自动让位降为 secondary（T-004）", () => {
+    const now = 1_700_000_000_000;
+    const status: GithubAuthStatus = {
+      state: "authorizing",
+      user_code: "WXYZ-5678",
+      verification_uri: "https://github.com/login/device",
+      expires_at_ms: now + 60_000,
+    };
+    const standaloneHtml = renderGithubAuth(status, { nowMs: now, hasPrimaryUpdateAction: false });
+    expect(standaloneHtml).toContain("qt-btn-primary qt-github-device-open-btn");
+
+    const yieldedHtml = renderGithubAuth(status, { nowMs: now, hasPrimaryUpdateAction: true });
+    expect(yieldedHtml).toContain("qt-btn-secondary qt-github-device-open-btn");
+    expect(yieldedHtml).not.toContain("qt-btn-primary");
+  });
+
+  it("已登录态（signed_in）：success 徽章 + @login 与 ETag 限额说明 + 退出登录次按钮", () => {
+    const html = renderGithubAuth({ state: "signed_in", login: "octocat" });
+    expect(html).toContain("qt-badge qt-badge-success");
+    expect(html).toContain(zh["settings.githubAuthBadgeSignedIn"]);
+    expect(html).toContain("@octocat");
+    expect(html).toContain("5,000");
+    expect(html).toContain("ETag");
+    expect(html).toContain(zh["settings.githubAuthSignOut"]);
+    expect(html).not.toContain("qt-github-device-card");
+  });
+
+  it("已登录态 login 为 null 时兜底显示「当前 GitHub 账号」", () => {
+    const html = renderGithubAuth({ state: "signed_in", login: null });
+    expect(html).toContain(zh["settings.githubAuthAccountFallback"]);
+    expect(html).not.toContain("@null");
+  });
+
+  it("授权失效态（invalid）：warning 徽章 + 重新登录次钮 + 清除幽灵钮 + 回退匿名警告块", () => {
+    const html = renderGithubAuth({ state: "invalid", login: "octocat" });
+    expect(html).toContain("qt-badge qt-badge-warning");
+    expect(html).toContain(zh["settings.githubAuthBadgeInvalid"]);
+    expect(html).toContain("qt-btn-secondary");
+    expect(html).not.toContain("qt-btn-primary");
+    expect(html).toContain(zh["settings.githubAuthReSignIn"]);
+    expect(html).toContain("qt-btn-ghost");
+    expect(html).toContain(zh["settings.githubAuthClear"]);
+    expect(html).toContain("qt-inline-warning");
+    expect(html).toContain(zh["settings.githubAuthInvalidWarning"]);
+  });
+
+  it("轮询异常终止回退 signed_out / invalid 时透出 status.last_error 且与本地错误去重", () => {
+    const signedOutErrHtml = renderGithubAuth({
+      state: "signed_out",
+      last_error: "授权验证码已过期，请重新登录",
+    });
+    expect(signedOutErrHtml).toContain("qt-github-auth is-expanded");
+    expect(signedOutErrHtml).toContain("qt-inline-error qt-github-auth-error");
+    expect(signedOutErrHtml).toContain("授权验证码已过期，请重新登录");
+
+    const invalidErrHtml = renderGithubAuth({
+      state: "invalid",
+      login: "octocat",
+      last_error: "已拒绝本次 GitHub 授权",
+    });
+    expect(invalidErrHtml).toContain("qt-inline-warning");
+    expect(invalidErrHtml).toContain("已拒绝本次 GitHub 授权");
+
+    // 同时存在本地 invoke error 与 status.last_error 时只渲染一行错误条，不叠两行
+    const dedupHtml = renderGithubAuth(
+      { state: "signed_out", last_error: "后端历史终止原因" },
+      { error: "发起授权失败：网络断开" },
+    );
+    expect(dedupHtml.match(/qt-github-auth-error/g)?.length).toBe(1);
+    expect(dedupHtml).toContain("发起授权失败：网络断开");
+    expect(dedupHtml).not.toContain("后端历史终止原因");
+  });
+});
+
+describe("匿名 403 限流直达引导（UpdateErrorBanner）", () => {
+  it("命中限流且未登录时在错误条末尾渲染 qt-inline-link 引导按钮", () => {
+    const html = renderToStaticMarkup(
+      <UpdateErrorBanner
+        operationError="网络错误：HTTP 403"
+        operationErrorDetail="API rate limit exceeded"
+        mobile={false}
+        errorDetailOpen={false}
+        errorDetailBodyId="detail-id"
+        onToggleErrorDetail={() => {}}
+        showRateLimitLoginCta={true}
+        onRateLimitSignIn={() => {}}
+      />,
+    );
+    expect(html).toContain("qt-inline-error");
+    expect(html).toContain("qt-rate-limit-cta");
+    expect(html).toContain("qt-inline-link");
+    expect(html).toContain(zh["settings.githubAuthRateLimitCta"]);
+  });
+
+  it("非限流或已登录时不渲染限流登录引导按钮", () => {
+    const html = renderToStaticMarkup(
+      <UpdateErrorBanner
+        operationError="网络超时"
+        operationErrorDetail={null}
+        mobile={true}
+        errorDetailOpen={false}
+        errorDetailBodyId="detail-id"
+        onToggleErrorDetail={() => {}}
+        showRateLimitLoginCta={false}
+        onRateLimitSignIn={() => {}}
+      />,
+    );
+    expect(html).toContain("qt-inline-error");
+    expect(html).not.toContain("qt-rate-limit-cta");
+    expect(html).not.toContain(zh["settings.githubAuthRateLimitCta"]);
   });
 });

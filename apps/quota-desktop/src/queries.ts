@@ -3,7 +3,7 @@ import { type QueryClient, useQueries, useQuery, useQueryClient } from "@tanstac
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { api } from "./api";
-import type { UpdateStateDto } from "./types";
+import type { GithubAuthStatus, UpdateStateDto } from "./types";
 
 export const PROVIDERS_CHANGED_EVENT = "providers-changed";
 /** 条目重排事件：各条目数据未变，只失效列表缓存（与后端常量成对）。 */
@@ -14,6 +14,8 @@ export const PROVIDERS_METADATA_CHANGED_EVENT = "providers-metadata-changed";
 /** 定价目录更新成功事件：失效 native-metas（模型/价格随新目录刷新）；
  * 已打开编辑页保留草稿，仅提示重新打开可用新数据（spec §7）。 */
 export const CATALOG_CHANGED_EVENT = "pricing-catalog-changed";
+/** GitHub 更新认证状态变更事件（设备流启动/轮询完成/失效/退出）。 */
+export const GITHUB_AUTH_CHANGED_EVENT = "github-auth-changed";
 
 type QueryInvalidator = {
   invalidateQueries: (filters: { queryKey: readonly unknown[] }) => unknown;
@@ -294,6 +296,30 @@ export function useUpdateState() {
   return useQuery({
     queryKey: ["update-state"],
     queryFn: api.getUpdateState,
+    staleTime: 30_000,
+  });
+}
+
+/** GitHub 更新认证状态（设置页「更新」展示；后端经事件即时推送）。 */
+export function useGithubAuthStatus() {
+  const qc = useQueryClient();
+  useEffect(() => {
+    const unlisten = listen<GithubAuthStatus>(GITHUB_AUTH_CHANGED_EVENT, (event) => {
+      qc.setQueryData(["github-auth-status"], event.payload);
+      if (event.payload.state === "signed_in" || event.payload.state === "invalid") {
+        void qc.invalidateQueries({ queryKey: ["update-state"] });
+      }
+    }).catch((err) => {
+      console.error("github-auth-changed 事件监听失败：", err);
+      return () => {};
+    });
+    return () => {
+      void unlisten.then((fn) => fn());
+    };
+  }, [qc]);
+  return useQuery({
+    queryKey: ["github-auth-status"],
+    queryFn: api.getGithubAuthStatus,
     staleTime: 30_000,
   });
 }

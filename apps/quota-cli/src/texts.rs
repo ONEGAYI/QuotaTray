@@ -297,6 +297,10 @@ pub enum T {
     HelpUpdateCheck,
     HelpUpdateYes,
     HelpUpdateOutput,
+    HelpUpdateLogin,
+    HelpUpdateLoginJson,
+    HelpUpdateLogout,
+    HelpUpdateLogoutJson,
     UpdateCheckFail,
     UpdateNoRelease,
     UpdateManualUrl,
@@ -305,6 +309,32 @@ pub enum T {
     UpdateSaveFail,
     UpdateRunHint,
     UpdateClientFail,
+    /// 已保存的 GitHub 授权失效（401 或密文不可解），已自动回退匿名检查。
+    UpdateAuthInvalidated,
+    /// 匿名触发 GitHub 限流时的登录引导。
+    UpdateRateLimitLoginHint,
+    /// `quota update login` 权限范围说明（仅公开只读）。
+    UpdateLoginScopeNote,
+    /// `quota update login` 等待浏览器完成授权提示（Ctrl+C 可取消）。
+    UpdateLoginWaiting,
+    /// `quota update login` 设备码申请失败前缀。
+    UpdateLoginStartFail,
+    /// `quota update login` 轮询授权失败前缀。
+    UpdateLoginPollFail,
+    /// `quota update login` 凭据保存失败前缀。
+    UpdateLoginSaveFail,
+    /// `quota update login` 用户拒绝授权。
+    UpdateLoginDenied,
+    /// `quota update login` 设备码已过期。
+    UpdateLoginExpired,
+    /// `quota update login` 授权成功（未获取到用户名时兜底）。
+    UpdateLoginSuccessAnon,
+    /// `quota update logout` 已退出登录。
+    UpdateLogoutDone,
+    /// `quota update logout` 本就未登录。
+    UpdateLogoutNotSignedIn,
+    /// `quota update logout` 清理失败前缀。
+    UpdateLogoutFail,
 
     // ---- pricing ----
     /// 「⚡高峰」标签。
@@ -610,11 +640,13 @@ fn zh(key: T) -> &'static str {
         }
 
         T::ClearConfirm => {
-            "将永久删除全部供应商条目、加密凭据、定价配置与查询历史（不可恢复）。确认清空？"
+            "将永久删除全部供应商条目、加密凭据（含 GitHub 更新登录授权）、定价配置与查询历史（不可恢复）。确认清空？"
         }
         T::ClearNonTty => "非交互会话必须显式 --yes 才能执行清空。",
-        T::ClearDone => "已清空全部用户数据（应用偏好与主密钥保留，重新添加条目可继续使用）。",
-        T::HelpClear => "清空全部用户数据（条目/凭据/定价/历史）",
+        T::ClearDone => {
+            "已清空全部用户数据（含 GitHub 更新登录授权；应用偏好与主密钥保留，重新添加条目可继续使用）。"
+        }
+        T::HelpClear => "清空全部用户数据（条目/凭据/GitHub 登录/定价/历史）",
         T::HelpClearYes => "跳过确认提示（非交互会话必须）",
 
         T::SmokeKeyFileFormat => "key 文件应为 {\"平台id\": \"key\"} 的 JSON 对象：",
@@ -677,10 +709,16 @@ fn zh(key: T) -> &'static str {
         T::HelpConfigImportStrategy => {
             "导入策略：merge 只补缺失、同 id 以本机为准（默认）；overwrite 完全替换本机数据"
         }
-        T::HelpUpdate => "检测 GitHub release 新版本，可选下载安装包",
+        T::HelpUpdate => "检测 GitHub release 新版本，可选下载安装包（含 GitHub 登录子命令）",
         T::HelpUpdateCheck => "只检测不下载",
         T::HelpUpdateYes => "跳过下载确认",
         T::HelpUpdateOutput => "安装包保存目录（默认当前目录）",
+        T::HelpUpdateLogin => {
+            "登录 GitHub 账号以提升更新检测 API 配额（Device Flow，公开只读权限）"
+        }
+        T::HelpUpdateLoginJson => "输出 JSON（仅含 authenticated 与 login，绝不含 token）",
+        T::HelpUpdateLogout => "退出已保存的 GitHub 更新账号登录态",
+        T::HelpUpdateLogoutJson => "输出 JSON",
         T::UpdateCheckFail => "检测失败：",
         T::UpdateNoRelease => "仓库暂无发布版本",
         T::UpdateManualUrl => "该版本没有可下载的安装包，请到发布页手动获取：",
@@ -689,6 +727,25 @@ fn zh(key: T) -> &'static str {
         T::UpdateSaveFail => "安装包写入失败：",
         T::UpdateRunHint => "下载完成，请手动运行安装包完成更新",
         T::UpdateClientFail => "无法构造 HTTP 客户端",
+        T::UpdateAuthInvalidated => {
+            "提示：已保存的 GitHub 更新授权已失效，已自动回退匿名检查；请运行 quota update login 重新登录。"
+        }
+        T::UpdateRateLimitLoginHint => {
+            "提示：匿名访问 GitHub API 配额已达上限，可运行 quota update login 登录 GitHub 解除限流。"
+        }
+        T::UpdateLoginScopeNote => {
+            "仅申请 GitHub 公开只读权限（不申请仓库或账号写权限），仅用于提升更新检测 API 配额。"
+        }
+        T::UpdateLoginWaiting => "等待浏览器完成授权（按 Ctrl+C 可取消）…",
+        T::UpdateLoginStartFail => "启动 GitHub 登录失败：",
+        T::UpdateLoginPollFail => "GitHub 授权轮询失败：",
+        T::UpdateLoginSaveFail => "保存 GitHub 登录态失败：",
+        T::UpdateLoginDenied => "GitHub 登录已取消：你在浏览器中拒绝了授权请求。",
+        T::UpdateLoginExpired => "GitHub 设备码已过期，请重新运行 quota update login。",
+        T::UpdateLoginSuccessAnon => "GitHub 登录成功，后续更新检测将自动复用加密登录态。",
+        T::UpdateLogoutDone => "已退出 GitHub 更新账号登录。",
+        T::UpdateLogoutNotSignedIn => "当前未登录 GitHub 更新账号。",
+        T::UpdateLogoutFail => "退出 GitHub 登录失败：",
         T::PeakLabel => "⚡高峰",
         T::OffPeakLabel => "空闲",
         T::ColPriceItem => "项目",
@@ -973,13 +1030,13 @@ fn en(key: T) -> &'static str {
         }
 
         T::ClearConfirm => {
-            "This permanently deletes all provider entries, encrypted credentials, pricing and query history (irreversible). Proceed?"
+            "This permanently deletes all provider entries, encrypted credentials (including GitHub update sign-in), pricing and query history (irreversible). Proceed?"
         }
         T::ClearNonTty => "non-interactive session requires an explicit --yes to clear.",
         T::ClearDone => {
-            "all user data cleared (app preferences and the master key are kept; re-adding entries keeps working)"
+            "all user data cleared (including GitHub update sign-in; app preferences and the master key are kept; re-adding entries keeps working)"
         }
-        T::HelpClear => "clear all user data (entries/credentials/pricing/history)",
+        T::HelpClear => "clear all user data (entries/credentials/GitHub sign-in/pricing/history)",
         T::HelpClearYes => "skip the confirmation prompt (required in non-interactive sessions)",
 
         T::SmokeKeyFileFormat => "key file must be a JSON object of {\"platform-id\": \"key\"}: ",
@@ -1064,10 +1121,18 @@ fn en(key: T) -> &'static str {
         T::HelpConfigImportStrategy => {
             "Import strategy: merge only fills gaps, same-id conflicts keep local (default); overwrite fully replaces local data"
         }
-        T::HelpUpdate => "Check for a new GitHub release, optionally download the installer",
+        T::HelpUpdate => {
+            "Check for a new GitHub release, optionally download the installer (or manage GitHub sign-in)"
+        }
         T::HelpUpdateCheck => "Check only, do not download",
         T::HelpUpdateYes => "Skip the download confirmation",
         T::HelpUpdateOutput => "Directory to save the installer (default: current directory)",
+        T::HelpUpdateLogin => {
+            "Sign in to GitHub to raise the update-check API rate limit (Device Flow, public read-only)"
+        }
+        T::HelpUpdateLoginJson => "Output JSON (authenticated and login only; never prints tokens)",
+        T::HelpUpdateLogout => "Sign out of the saved GitHub update account",
+        T::HelpUpdateLogoutJson => "Output JSON",
         T::UpdateCheckFail => "check failed: ",
         T::UpdateNoRelease => "No release published yet",
         T::UpdateManualUrl => {
@@ -1078,6 +1143,29 @@ fn en(key: T) -> &'static str {
         T::UpdateSaveFail => "failed to write the installer: ",
         T::UpdateRunHint => "Download complete; run the installer manually to update",
         T::UpdateClientFail => "failed to build an HTTP client",
+        T::UpdateAuthInvalidated => {
+            "note: saved GitHub update authorization is no longer valid; fell back to anonymous check. Run `quota update login` to sign in again."
+        }
+        T::UpdateRateLimitLoginHint => {
+            "hint: anonymous GitHub API rate limit reached; run `quota update login` to sign in and lift the limit."
+        }
+        T::UpdateLoginScopeNote => {
+            "Requests public read-only access only (no repo or account write scopes), solely to raise the GitHub update-check API quota."
+        }
+        T::UpdateLoginWaiting => "Waiting for browser authorization (press Ctrl+C to cancel)…",
+        T::UpdateLoginStartFail => "failed to start GitHub sign-in: ",
+        T::UpdateLoginPollFail => "GitHub authorization polling failed: ",
+        T::UpdateLoginSaveFail => "failed to save GitHub sign-in: ",
+        T::UpdateLoginDenied => {
+            "GitHub sign-in cancelled: authorization was denied in the browser."
+        }
+        T::UpdateLoginExpired => "GitHub device code expired; run `quota update login` again.",
+        T::UpdateLoginSuccessAnon => {
+            "Signed in to GitHub; future update checks will reuse the encrypted session."
+        }
+        T::UpdateLogoutDone => "Signed out of the GitHub update account.",
+        T::UpdateLogoutNotSignedIn => "Not currently signed in to a GitHub update account.",
+        T::UpdateLogoutFail => "failed to sign out of GitHub: ",
         T::PeakLabel => "Peak",
         T::OffPeakLabel => "Off-peak",
         T::ColPriceItem => "Item",
@@ -1735,6 +1823,40 @@ pub fn update_proxy_note(lang: Lang, port: u16) -> String {
     }
 }
 
+/// `quota update login` 打开链接指引。
+pub fn update_login_open_url(lang: Lang, url: &str) -> String {
+    match lang {
+        Lang::En => format!("Open this URL in your browser: {url}"),
+        _ => format!("请在浏览器打开：{url}"),
+    }
+}
+
+/// `quota update login` 一次性验证码展示。
+pub fn update_login_enter_code(lang: Lang, code: &str) -> String {
+    match lang {
+        Lang::En => format!("Enter the one-time code: {code}"),
+        _ => format!("输入一次性验证码：{code}"),
+    }
+}
+
+/// `quota update login` 成功提示（带 `@login`）。
+pub fn update_login_success(lang: Lang, login: &str) -> String {
+    match lang {
+        Lang::En => format!(
+            "Signed in to GitHub as @{login}; future update checks will reuse the encrypted session."
+        ),
+        _ => format!("GitHub 登录成功（@{login}），后续更新检测将自动复用加密登录态。"),
+    }
+}
+
+/// `quota update login` 协议错误详情。
+pub fn update_login_failed_reason(lang: Lang, reason: &str) -> String {
+    match lang {
+        Lang::En => format!("GitHub sign-in failed: {reason}"),
+        _ => format!("GitHub 登录失败：{reason}"),
+    }
+}
+
 // ---- clap help 运行时翻译 --------------------------------------------------
 
 /// 用选定语言覆盖 clap 命令面的 help 文案。
@@ -1870,6 +1992,14 @@ pub fn apply_help_lang(cmd: Command, lang: Lang) -> Command {
                 .mut_arg("check", |a| a.help(tr(T::HelpUpdateCheck)))
                 .mut_arg("yes", |a| a.help(tr(T::HelpUpdateYes)))
                 .mut_arg("output", |a| a.help(tr(T::HelpUpdateOutput)))
+                .mut_subcommand("login", |c| {
+                    c.about(tr(T::HelpUpdateLogin))
+                        .mut_arg("json", |a| a.help(tr(T::HelpUpdateLoginJson)))
+                })
+                .mut_subcommand("logout", |c| {
+                    c.about(tr(T::HelpUpdateLogout))
+                        .mut_arg("json", |a| a.help(tr(T::HelpUpdateLogoutJson)))
+                })
         });
     // dev-smoke 仅 debug 构建注册（release 下 mut_subcommand 对未注册
     // 名字 panic——本条修复曾让所有 release CLI 一运行即崩的预存缺陷）
@@ -1903,6 +2033,13 @@ mod tests {
             T::HelpAbout,
             T::HelpTemplateJson,
             T::Dash,
+            T::UpdateAuthInvalidated,
+            T::UpdateRateLimitLoginHint,
+            T::UpdateLoginScopeNote,
+            T::UpdateLogoutDone,
+            T::UpdateLogoutNotSignedIn,
+            T::ClearConfirm,
+            T::ClearDone,
         ] {
             let zh = t(Lang::Zh, key);
             let en = t(Lang::En, key);
@@ -2002,5 +2139,21 @@ mod tests {
                 .to_string()
                 .contains("Output JSON")
         );
+
+        let update_cmd = en_cmd.find_subcommand("update").unwrap();
+        let login = update_cmd
+            .find_subcommand("login")
+            .expect("update login 存在");
+        assert!(
+            login
+                .get_about()
+                .unwrap()
+                .to_string()
+                .contains("Sign in to GitHub")
+        );
+        let logout = update_cmd
+            .find_subcommand("logout")
+            .expect("update logout 存在");
+        assert!(logout.get_about().unwrap().to_string().contains("Sign out"));
     }
 }

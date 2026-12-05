@@ -49,6 +49,7 @@ description: QuotaTray 桌面与移动前端样式/交互规范的唯一事实�
 | T-015 | 托盘细环与大数字 | [tray/icon.md](references/tray/icon.md) | 原生桌面托盘 | 生效 | 2026-09-10 |
 | T-016 | 迁移模态特有类族 | [common-ui/transfer-dialog.md](references/common-ui/transfer-dialog.md) | 迁移导出/导入模态 | 草案 | 2026-09-18 |
 | T-017 | 托盘悬停多窗口点选与同源圆环 | [tray/hover-window-select.md](references/tray/hover-window-select.md) | 托盘悬停面板 | 草案 | 2026-11-30 |
+| T-018 | GitHub 设备授权区块与 403 限流引导 | [settings/github-auth.md](references/settings/github-auth.md) | 设置页「更新」 | 草案 | 2026-12-05 |
 
 ### 令牌条目（DT-）
 

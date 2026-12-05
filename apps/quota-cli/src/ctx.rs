@@ -106,13 +106,20 @@ impl Ctx {
             .unwrap_or_else(|| PathBuf::from("history.db"))
     }
 
+    /// 数据根目录：与配置文件同目录（`--config` 覆盖时自然跟随；
+    /// 便携形态即 `Data/`），供 history / catalog / github_auth / update_cache 共用。
+    pub fn data_root(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     /// 定价目录缓存目录：与历史库同根（`--config` 覆盖时自然跟随；
     /// 便携形态即 `Data/`），缓存文件与写锁都在此目录。
     pub fn catalog_dir(&self) -> PathBuf {
-        self.config_path
-            .parent()
-            .map(|dir| dir.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."))
+        self.data_root()
     }
 
     /// 滚动日志目录：与历史库同根（`~/.quotatray/logs` 或便携 `Data/logs`）。

@@ -376,6 +376,18 @@ export interface BootStateDto {
   platform: "desktop" | "android";
 }
 
+/** GitHub 更新认证状态（与后端 `get_github_auth_status` / `github-auth-changed` 镜像）。 */
+export type GithubAuthStatus =
+  | { state: "signed_out"; last_error?: string | null }
+  | { state: "signed_in"; login: string | null }
+  | { state: "invalid"; login: string | null; last_error?: string | null }
+  | {
+      state: "authorizing";
+      user_code: string;
+      verification_uri: string;
+      expires_at_ms: number;
+    };
+
 /** get_update_state 的 IPC 返回形状。 */
 export interface UpdateStateDto {
   current_version: string;
@@ -390,6 +402,8 @@ export interface UpdateStateDto {
   last_error: string | null;
   /** last_error 的详情（如限流 403 的 GitHub message），悬停展示；null = 无详情。 */
   last_error_detail: string | null;
+  /** 最近一次检测是否命中 GitHub API HTTP 403 限流。 */
+  last_error_rate_limited?: boolean;
   /** 已下载安装包的完整路径（与当前 available 资产匹配；null = 未下载）。 */
   downloaded_path: string | null;
 }

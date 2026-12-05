@@ -1,6 +1,6 @@
 import type { UiLang, TextKey } from "../i18n/zh";
 import { relativeTime } from "../display";
-import type { CatalogStatus, DownloadProgress } from "../types";
+import type { CatalogStatus, DownloadProgress, GithubAuthStatus } from "../types";
 
 export type UpdateViewStatus = "checking" | "available" | "error" | "current";
 
@@ -298,4 +298,39 @@ export function proxyPortFromInput(raw: string): number | null {
   const parsed = Number(raw);
   if (raw === "" || !Number.isFinite(parsed)) return null;
   return Math.min(65535, Math.max(1, Math.round(parsed)));
+}
+
+/** GitHub 设备流验证码剩余倒计时格式化为 `MM:SS`（纯函数）：
+ *  已过期或非有限时间戳归零为 `00:00`；未满整秒向上取整，避免剩余 <1s 时提前报 00:00。 */
+export function formatDeviceCountdown(expiresAtMs: number, nowMs: number = Date.now()): string {
+  if (!Number.isFinite(expiresAtMs) || !Number.isFinite(nowMs)) return "00:00";
+  const remainingSec = Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
+  const minutes = Math.floor(remainingSec / 60);
+  const seconds = remainingSec % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+/** GitHub 已登录/失效账号展示名：有 login 时加 `@` 前缀（不重复叠加），缺失回退兜底文案。 */
+export function formatGithubAccountLabel(
+  login: string | null | undefined,
+  fallback: string,
+): string {
+  const trimmed = login?.trim() ?? "";
+  if (!trimmed) return fallback;
+  return trimmed.startsWith("@") ? trimmed : `@${trimmed}`;
+}
+
+/** 匿名 403 限流直达登录引导：仅当更新错误条展示、后端标记 `last_error_rate_limited`
+ *  为 true 且当前处于未登录态（`signed_out` 或失效回退匿名的 `invalid`）时展示。 */
+export function shouldShowRateLimitLoginCta({
+  operationError,
+  lastErrorRateLimited,
+  authStatus,
+}: {
+  operationError: string | null;
+  lastErrorRateLimited: boolean | undefined;
+  authStatus: GithubAuthStatus | undefined;
+}): boolean {
+  if (!operationError || !lastErrorRateLimited) return false;
+  return authStatus?.state === "signed_out" || authStatus?.state === "invalid";
 }

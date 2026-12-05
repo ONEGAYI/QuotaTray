@@ -1,7 +1,7 @@
-//! `quota clear`：清空全部用户数据——供应商条目（含凭据密文）、峰谷
-//! 定价、自定义模型库与查询历史；应用偏好（settings.json）与主密钥
-//! 保留。确认提示默认否，`--yes` 跳过；非交互会话未显式 `--yes` 时
-//! 确定性拒绝（破坏性操作不允许静默放行，与便携首启同口径）。
+//! `quota clear`：清空全部用户数据——供应商条目（含凭据密文）、GitHub
+//! 更新登录授权与 ETag 缓存、峰谷定价、自定义模型库与查询历史；应用偏好
+//! （settings.json）与主密钥保留。确认提示默认否，`--yes` 跳过；非交互会话
+//! 未显式 `--yes` 时确定性拒绝（破坏性操作不允许静默放行，与便携首启同口径）。
 
 use dialoguer::{Confirm, theme::ColorfulTheme};
 use quota_core::AppConfig;
@@ -51,6 +51,17 @@ pub fn run(ctx: &Ctx, yes: bool) -> i32 {
     // GUI 下次启动把已删条目的快照恢复进结果表（清空后无查询触发
     // 快照过滤，残留不会自愈）；不存在时删除静默跳过
     let _ = std::fs::remove_file(ctx.config_path.with_file_name("cache.json"));
+    // 同步清空 GitHub 更新登录授权与 ETag 缓存（凭据文件删除失败如实报错，
+    // 幂等重跑可补清；文件不存在时 core 返回 Ok）
+    let data_root = ctx.data_root();
+    if let Err(e) = quota_core::clear_github_auth(&data_root) {
+        eprintln!("{}{e}", t(lang, T::Err));
+        return 1;
+    }
+    if let Err(e) = quota_core::update::clear_update_etag_cache(&data_root) {
+        eprintln!("{}{e}", t(lang, T::Err));
+        return 1;
+    }
     // 历史是用户显式要求删除的一部分：失败如实报错退出（与桌面端
     // clear_all_data 同口径；区别于单条目删除的孤儿数据告警降级）；
     // 此时配置已清，重跑本命令幂等可补清历史
@@ -148,6 +159,52 @@ mod tests {
         std::fs::write(&snapshot, r#"{"entries":{"e1":{}}}"#).unwrap();
         assert_eq!(run(&ctx, true), 0);
         assert!(!snapshot.exists(), "快照缓存应被删除");
+    }
+
+    /// 契约：--yes 顺带清除 GitHub 更新登录授权与 ETag 缓存，幂等可重跑。
+    #[test]
+    fn clear_yes_removes_github_auth_and_update_etag_cache() {
+        let ctx = test_ctx("github-auth");
+        AppConfig {
+            providers: vec![native("e1")],
+            custom_models: Default::default(),
+        }
+        .save(&ctx.config_path)
+        .unwrap();
+        let vault = ctx.open_vault().unwrap();
+        let data_root = ctx.data_root();
+        quota_core::save_github_auth(
+            &data_root,
+            &vault,
+            "gho_clear_test_123456",
+            Some("octo".into()),
+        )
+        .unwrap();
+        quota_core::update::save_update_etag_cache(
+            &data_root,
+            &quota_core::update::UpdateEtagCache {
+                etag: "\"etag-v1\"".into(),
+                tag_name: "v9.9.9".into(),
+                html_url: "https://github.com/ONEGAYI/QuotaTray/releases/v9.9.9".into(),
+                notes: None,
+                assets: vec![],
+            },
+        )
+        .unwrap();
+        assert!(quota_core::github_auth_path(&data_root).exists());
+        assert!(quota_core::update::update_cache_path(&data_root).exists());
+
+        assert_eq!(run(&ctx, true), 0);
+        assert!(
+            !quota_core::github_auth_path(&data_root).exists(),
+            "github_auth.json 应被同步删除"
+        );
+        assert!(
+            !quota_core::update::update_cache_path(&data_root).exists(),
+            "update_cache.json 应被同步删除"
+        );
+        // 幂等：文件已不存在时再次清空仍成功
+        assert_eq!(run(&ctx, true), 0);
     }
 
     /// 契约：非交互门控纯函数——非 tty 无 --yes 必拒；--yes 放行；

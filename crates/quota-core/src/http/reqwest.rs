@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::{HttpClient, HttpError, HttpRequest, HttpResponse};
+use super::{HttpClient, HttpError, HttpRequest, HttpResponse, HttpResponseWithHeaders};
 
 /// 基于 reqwest 的客户端（rustls，无 native-tls 依赖）。
 #[derive(Clone)]
@@ -80,6 +80,13 @@ impl ReqwestHttpClient {
 #[async_trait]
 impl HttpClient for ReqwestHttpClient {
     async fn execute(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.execute_with_headers(req).await.map(|r| r.response)
+    }
+
+    async fn execute_with_headers(
+        &self,
+        req: HttpRequest,
+    ) -> Result<HttpResponseWithHeaders, HttpError> {
         let method = match req.method {
             super::Method::Get => reqwest::Method::GET,
             super::Method::Post => reqwest::Method::POST,
@@ -94,6 +101,15 @@ impl HttpClient for ReqwestHttpClient {
         }
         let resp = request.send().await.map_err(|e| map_reqwest_err(e, &req))?;
         let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                std::str::from_utf8(v.as_bytes())
+                    .ok()
+                    .map(|val| (k.as_str().to_string(), val.to_string()))
+            })
+            .collect();
         // bytes 先行保真（raw 供二进制协议）；body 用 lossy UTF-8——
         // 取代 text() 的 charset 嗅探（既有平台全为 JSON，RFC 8259
         // 强制 UTF-8，无回归；text() 对无效序列同样 lossy）
@@ -103,7 +119,10 @@ impl HttpClient for ReqwestHttpClient {
             .map_err(|e| map_reqwest_err(e, &req))?
             .to_vec();
         let body = String::from_utf8_lossy(&raw).into_owned();
-        Ok(HttpResponse { status, body, raw })
+        Ok(HttpResponseWithHeaders {
+            response: HttpResponse { status, body, raw },
+            headers,
+        })
     }
 }
 
@@ -317,6 +336,48 @@ mod tests {
                 );
                 assert_eq!(elapsed, HTTP_FALLBACK_TIMEOUT);
             }
+        });
+    }
+
+    /// 契约：ReqwestHttpClient::execute_with_headers 采集响应头（ETag / RateLimit 等），
+    /// 且大小写不敏感可查。
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn execute_with_headers_collects_response_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf).await;
+                    let resp = concat!(
+                        "HTTP/1.1 200 OK\r\n",
+                        "ETag: W/\"tag-v1\"\r\n",
+                        "X-RateLimit-Remaining: 4998\r\n",
+                        "Content-Length: 2\r\n\r\n",
+                        "{}"
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let client = ReqwestHttpClient::new_direct(Duration::from_secs(5)).unwrap();
+            let resp = client
+                .execute_with_headers(HttpRequest::get(format!("http://127.0.0.1:{port}/test")))
+                .await
+                .unwrap();
+            assert_eq!(resp.response.status, 200);
+            assert_eq!(resp.response.body, "{}");
+            assert_eq!(resp.header("etag"), Some("W/\"tag-v1\""));
+            assert_eq!(resp.header("X-RateLimit-Remaining"), Some("4998"));
         });
     }
 }

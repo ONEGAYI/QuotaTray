@@ -450,3 +450,32 @@ test("窄屏与移动端满足元信息换行、折叠次要区禁 Tab 及触摸
     /@media \(max-width:\s*420px\)[\s\S]*?\.qt-provider-balance-col,\s*\n\s*\.qt-provider-balance\s*\{[^}]*padding-left:\s*0;/,
   );
 });
+
+test("Android GitHub 授权区块与 403 限流引导满足 44px 触控且避免热区重叠（T-010/T-018）", () => {
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-github-auth-row\s*\{[^}]*grid-template-columns:\s*1fr;/s,
+  );
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-github-device-card \.qt-btn\s*\{[^}]*min-height:\s*44px;/s,
+  );
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-rate-limit-cta\s*\{[^}]*display:\s*block;/s,
+  );
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-rate-limit-cta \.qt-inline-link\s*\{[^}]*min-height:\s*44px;/s,
+  );
+  assert.match(
+    css,
+    /body\.qt-mobile-runtime \.qt-rate-limit-cta \.qt-inline-link::before\s*\{[^}]*content:\s*none;/s,
+  );
+  // T-018 / DT-001：GitHub 设备授权区块严禁硬编码 hex/rgba 色值
+  const ghBlockStart = css.indexOf("/* ---- 设置 · 更新：GitHub 设备授权区块（T-018） ---- */");
+  const ghBlockEnd = css.indexOf(".qt-pricing-section", ghBlockStart);
+  assert.ok(ghBlockStart >= 0 && ghBlockEnd > ghBlockStart, "缺少 GitHub 授权样式区块");
+  const ghCss = css.slice(ghBlockStart, ghBlockEnd);
+  assert.doesNotMatch(ghCss, /#[0-9a-fA-F]{3,8}\b|rgba?\(/);
+});

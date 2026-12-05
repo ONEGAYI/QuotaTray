@@ -7,6 +7,7 @@ const dialog = await readFile(new URL("../src/components/SettingsDialog.tsx", im
 const app = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
 const zh = await readFile(new URL("../src/i18n/zh.ts", import.meta.url), "utf8");
 const en = await readFile(new URL("../src/i18n/en.ts", import.meta.url), "utf8");
+const types = await readFile(new URL("../src/types.ts", import.meta.url), "utf8");
 
 test("设置页签类型单一事实源：SettingsTab 含 network（#133）", () => {
   // 页签字面量此前散布 SettingsDialog 与 App 两处、加页签常漏同步——
@@ -79,6 +80,36 @@ test("网络环境页与指路文案中英双语齐全", () => {
   const dicts = [["zh", zh], ["en", en]];
   for (const [name, dict] of dicts) {
     for (const key of ["settings.tabNetwork", "settings.proxyMovedHint", "settings.proxyMovedOpen"]) {
+      assert.match(dict, new RegExp(`"${key}":`), `${name} 缺键 ${key}`);
+    }
+  }
+});
+
+test("GitHub 更新授权区块位于自动下载安装包之后、模型与价格目录之前，且桌面/Android 共用", () => {
+  const autoDownloadPos = dialog.indexOf('t("settings.updateAutoDownloadTitle")');
+  const githubAuthPos = dialog.indexOf("<GithubAuthSection");
+  const catalogPos = dialog.indexOf("<CatalogSettingsSection");
+  assert.ok(autoDownloadPos >= 0, "缺少自动下载安装包行");
+  assert.ok(githubAuthPos > autoDownloadPos, "GithubAuthSection 应位于自动下载安装包之后");
+  assert.ok(catalogPos > githubAuthPos, "GithubAuthSection 应位于模型与价格目录之前");
+  // 不得被 !mobile 门控隐藏（桌面与 Android 均需渲染）
+  const between = dialog.slice(autoDownloadPos, githubAuthPos);
+  assert.doesNotMatch(between, /!mobile\s*&&\s*\(\s*<GithubAuthSection/);
+  // T-004 主钮让位与精简 IPC 契约
+  assert.match(dialog, /hasPrimaryUpdateAction=\{hasPrimaryUpdateAction\}/);
+  assert.doesNotMatch(types, /\blast_check_not_modified\b/);
+});
+
+test("清空配置成功后显式失效 github-auth-status 缓存，且清空/迁移文案含双语说明", () => {
+  assert.match(dialog, /invalidateQueries\(\{\s*queryKey:\s*\["github-auth-status"\]\s*\}\)/);
+  const dicts = [["zh", zh], ["en", en]];
+  for (const [name, dict] of dicts) {
+    for (const key of [
+      "settings.githubAuthTitle",
+      "settings.githubAuthSignIn",
+      "settings.githubAuthCopyAndOpen",
+      "settings.githubAuthRateLimitCta",
+    ]) {
       assert.match(dict, new RegExp(`"${key}":`), `${name} 缺键 ${key}`);
     }
   }
