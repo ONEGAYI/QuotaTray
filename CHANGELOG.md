@@ -2,6 +2,17 @@
 
 本项目所有显著变更记录于此文件。格式基于 [Keep a CHANGELOG](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.21.1] - 2026-12-05
+
+在 Windows 上，QuotaTray 通过官方 CLI 刷新 Antigravity 额度时，即使网络不稳定或登录已失效，也不会自动打开 Google 登录页。
+
+### Bug 修复
+
+**Antigravity 额度查询不再触发交互式登录**（Windows 桌面端 / CLI，[3c6acba](https://github.com/ONEGAYI/QuotaTray/commit/3c6acba38fed4d77d58f3c81490b48132b9c807c)）
+
+- 选择「优先使用官方 CLI」时，认证失败后不再等待网页授权，QuotaTray 会继续尝试从桌面客户端读取额度
+- 如果桌面查询也失败，错误提示会提醒你检查网络和 CLI 登录状态。需要重新登录时，在终端中主动运行 `agy` 即可
+
 ## [0.21.0] - 2026-12-05
 
 本版本为更新检测新增 GitHub OAuth 登录与 ETag 条件请求缓存：在 TUN 模式或共享代理节点下登录 GitHub 即可摆脱匿名 IP 每小时 60 次的限流困扰，同时未变更的版本检查不再消耗 API 配额。
@@ -1044,6 +1055,7 @@
 - CLI 中 clap 内置的错误骨架文案（`error:` / `Usage:`）为库英文原文，无法翻译（生态限制）（#4）
 
 <!-- 变更链接 -->
+[0.21.1]: https://github.com/ONEGAYI/QuotaTray/compare/v0.21.0...v0.21.1
 [0.21.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.20.0...v0.21.0
 [0.20.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/ONEGAYI/QuotaTray/compare/v0.19.0...v0.19.1
