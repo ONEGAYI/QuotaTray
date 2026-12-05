@@ -39,9 +39,13 @@ flexi-logging = ["dep:flexi_logger"]
 windows-native-keyring-store = "1.1.0"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
 ] }
 

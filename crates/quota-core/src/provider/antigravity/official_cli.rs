@@ -7,7 +7,21 @@ use crate::model::{QueryError, UsageData};
 
 use super::{SourceError, is_region_message};
 
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+use windows::spawn_cli;
+
 const NO_USAGE: &str = "官方 Antigravity CLI 未返回可用额度。请在官方 CLI 执行 /usage 查看原因。";
+
+#[cfg(not(target_os = "android"))]
+const MAX_REPORT_BYTES: u64 = 256 * 1024;
+
+#[cfg(not(target_os = "android"))]
+struct CliOutput {
+    stdout: Vec<u8>,
+    exit_success: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "UPPERCASE")]
@@ -144,7 +158,7 @@ fn cli_env() -> [(&'static str, &'static str); 1] {
 /// （`super::OFFICIAL_CLI_BUDGET`）对齐。实测它不约束启动与认证阶段、会截断
 /// agent 轮次；是否约束 `/usage` 本身未实测——若约束，取值短于外层预算会在
 /// 外层预算耗尽前自行中止慢查询，使放宽失效。外层仍以 30 秒硬截止
-/// （kill_on_drop）兜底。
+/// 兜底，取消查询时终止 CLI。
 #[cfg(any(not(target_os = "android"), test))]
 fn query_args() -> [&'static str; 10] {
     [
@@ -165,32 +179,45 @@ fn query_args() -> [&'static str; 10] {
     ]
 }
 
-#[cfg(not(target_os = "android"))]
-fn spawn_cli(cmd: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
-    use std::process::Stdio;
-
-    cmd.stdout(Stdio::piped())
+#[cfg(not(any(target_os = "android", target_os = "windows")))]
+fn spawn_cli(
+    program: &std::path::Path,
+    args: &[&str],
+    cwd: &std::path::Path,
+    env: &[(&str, &str)],
+) -> std::io::Result<impl Future<Output = std::io::Result<CliOutput>> + use<>> {
+    use std::{io, process::Stdio};
+    use tokio::io::AsyncReadExt;
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
-    #[cfg(target_os = "windows")]
-    {
-        // agy 静默认证失败时，会把 NUL 当成可交互的字符设备；即使 stdin
-        // 是管道，CREATE_NO_WINDOW 也仍可打开 CONIN$，从而拉起网页登录。
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(DETACHED_PROCESS).stdin(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        drop(child.stdin.take()); // 立即发送 EOF，不等到读完 stdout 才关闭。
-        Ok(child)
-    }
-    #[cfg(not(target_os = "windows"))]
-    cmd.stdin(Stdio::null()).spawn()
+        .kill_on_drop(true)
+        .spawn()?;
+    Ok(async move {
+        let mut stdout = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("official CLI stdout is piped")
+            .take(MAX_REPORT_BYTES + 1)
+            .read_to_end(&mut stdout)
+            .await?;
+        if stdout.len() as u64 > MAX_REPORT_BYTES {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(CliOutput {
+            stdout,
+            exit_success: child.wait().await?.success(),
+        })
+    })
 }
 
 #[cfg(not(target_os = "android"))]
 pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
-    use tokio::io::AsyncReadExt;
-
-    const MAX_REPORT_BYTES: u64 = 256 * 1024;
     const NO_INSTALL: &str = "未找到官方 Antigravity CLI。请按配置指引安装并登录同一账号。";
     let binary = if cfg!(target_os = "windows") {
         dirs::data_local_dir().map(|dir| dir.join("agy").join("bin").join("agy.exe"))
@@ -200,35 +227,24 @@ pub(super) async fn query() -> Result<Vec<UsageData>, SourceError> {
         None
     }
     .ok_or_else(|| QueryError::deterministic(NO_INSTALL))?;
-    let mut cmd = tokio::process::Command::new(&binary);
     // 仅执行官方默认位置的二进制，不经过 PATH 上的同名脚本或 shell。
-    cmd.args(query_args())
-        .current_dir(std::env::temp_dir())
-        .envs(cli_env());
-    let mut child = spawn_cli(&mut cmd).map_err(|err| {
-        let message = if err.kind() == std::io::ErrorKind::NotFound {
-            NO_INSTALL
-        } else {
-            "无法启动官方 Antigravity CLI。请检查 CLI 安装。"
-        };
-        QueryError::deterministic(message)
-    })?;
-    let failed = || QueryError::deterministic(NO_USAGE);
-    let mut stdout = Vec::new();
-    child
-        .stdout
-        .take()
-        .expect("official CLI stdout is piped")
-        .take(MAX_REPORT_BYTES + 1)
-        .read_to_end(&mut stdout)
+    let result =
+        spawn_cli(&binary, &query_args(), &std::env::temp_dir(), &cli_env()).map_err(|err| {
+            let message = if err.kind() == std::io::ErrorKind::NotFound {
+                NO_INSTALL
+            } else {
+                "无法启动官方 Antigravity CLI。请检查 CLI 安装。"
+            };
+            QueryError::deterministic(message)
+        })?;
+    let output = result
         .await
-        .map_err(|_| failed())?;
-    if stdout.len() as u64 > MAX_REPORT_BYTES {
-        return Err(failed().into());
-    }
+        .map_err(|_| QueryError::deterministic(NO_USAGE))?;
     // 官方的失败诊断位于 JSON error 字段；非零退出不能丢掉它，也不能采信额度。
-    let exit_success = child.wait().await.map_err(|_| failed())?.success();
-    Ok(with_cli_path(decode_usage(&stdout, exit_success)?, &binary))
+    Ok(with_cli_path(
+        decode_usage(&output.stdout, output.exit_success)?,
+        &binary,
+    ))
 }
 
 #[cfg(all(target_os = "android", test))]
@@ -244,14 +260,17 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn official_cli_cannot_prompt_for_browser_login() {
-        // 用当前测试程序代替 agy，在子进程内检查实际继承的输入与控制台。
+    async fn official_cli_has_no_console_and_cannot_spawn_children() {
+        // 用当前测试程序代替 agy，并模拟它尝试启动一个控制台型 MCP 服务。
         const PROBE: &str = "QUOTATRAY_TEST_AGY_STDIN";
         if std::env::var_os(PROBE).is_some() {
-            use std::os::windows::io::AsRawHandle;
+            use std::io::Read;
+            use std::os::windows::{io::AsRawHandle, process::CommandExt};
+            use windows_sys::Win32::Foundation::ERROR_CHILD_PROCESS_BLOCKED;
             use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType};
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
-            let stdin = std::io::stdin();
+            let mut stdin = std::io::stdin();
             // SAFETY: stdin 在调用期间持有有效的标准输入句柄。
             let pipe = unsafe { GetFileType(stdin.as_raw_handle()) } == FILE_TYPE_PIPE;
             let console = std::fs::OpenOptions::new()
@@ -259,22 +278,35 @@ mod tests {
                 .write(true)
                 .open("CONIN$")
                 .is_ok();
-            println!("pipe={pipe}, console={console}");
+            let eof = stdin.read(&mut [0]).unwrap() == 0;
+            let blocked = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--list")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_err_and(|err| err.raw_os_error() == Some(ERROR_CHILD_PROCESS_BLOCKED as i32));
+            println!("pipe={pipe}, console={console}, eof={eof}, blocked={blocked}");
             return;
         }
 
-        let mut cmd = tokio::process::Command::new(std::env::current_exe().unwrap());
-        cmd.args([
-            "official_cli_cannot_prompt_for_browser_login",
-            "--nocapture",
-        ])
-        .env(PROBE, "1");
-        let child = spawn_cli(&mut cmd).unwrap();
-        assert!(child.stdin.is_none(), "启动后应立即关闭 stdin 写端");
-        let output = child.wait_with_output().await.unwrap();
+        let pending = spawn_cli(
+            &std::env::current_exe().unwrap(),
+            &[
+                "official_cli_has_no_console_and_cannot_spawn_children",
+                "--nocapture",
+            ],
+            &std::env::temp_dir(),
+            &[(PROBE, "1")],
+        )
+        .unwrap();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+            .await
+            .expect("启动后应立即看到 stdin EOF")
+            .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.contains("pipe=true, console=false"),
+            output.exit_success
+                && stdout.contains("pipe=true, console=false, eof=true, blocked=true"),
             "{stdout}"
         );
     }

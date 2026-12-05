@@ -180,6 +180,8 @@ QuotaTray/
 │       │   ├── provider/        # 预置平台查询
 │       │   │   ├── aliyun_bss.rs    # 阿里云余额查询 provider
 │       │   │   ├── antigravity/     # AGY 查询适配
+│       │   │   │   ├── official_cli/   # 官方 CLI 平台适配
+│       │   │   │   │   └── windows.rs # Windows额度查询进程隔离
 │       │   │   │   └── official_cli.rs # 官方 CLI 额度读取
 │       │   │   ├── antigravity.rs   # Antigravity 订阅用量查询
 │       │   │   ├── claude.rs        # Claude 订阅查询
