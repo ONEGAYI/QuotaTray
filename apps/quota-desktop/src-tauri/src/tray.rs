@@ -741,8 +741,11 @@ fn handle_tray_event(app: &AppHandle, event: &TrayIconEvent) {
 }
 
 fn emit_refresh(app: &AppHandle) {
-    crate::poll_sched::refresh_all_now(app);
-    let _ = app.emit("refresh-now", ());
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::poll_sched::sync_disk(&app, true);
+        let _ = app.emit("refresh-now", ());
+    });
 }
 
 /// 显示并聚焦主窗口（托盘左键 / 单实例回调 / 菜单项共用）。

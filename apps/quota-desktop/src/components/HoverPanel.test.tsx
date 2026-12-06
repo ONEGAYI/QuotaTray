@@ -25,6 +25,7 @@ const ctx = vi.hoisted(() => ({
   lang: "zh" as "zh" | "en",
   snapshots: {} as Record<string, SnapshotEntry>,
   states: {} as Record<string, QueryOutcome>,
+  querying: new Set<string>(),
   providers: [] as ProviderEntry[],
   mode: "single" as "multi" | "single",
   trayIconEntryId: null as string | null,
@@ -55,7 +56,7 @@ vi.mock("../api", () => ({
 vi.mock("../queries", async (importOriginal) => ({
   ...await importOriginal<typeof import("../queries")>(),
   useProviderStateEvents: () => {},
-  useQueryingProviders: () => new Set<string>(),
+  useQueryingProviders: () => ctx.querying,
   useRefreshNow: () => {},
   useHoverPanelShown: () => {},
   useHoverPanelHidden: () => {},
@@ -81,6 +82,7 @@ beforeEach(() => {
   ctx.providers = [provider("p1", "账户")];
   ctx.snapshots = {};
   ctx.states = {};
+  ctx.querying.clear();
 });
 afterEach(() => {
   cleanup();
@@ -343,6 +345,22 @@ describe("多条目列表（spec #151 / T-29）", () => {
     expect((html.match(/qt-hover-metric-ring/g) ?? []).length).toBe(1);
     expect(html).toContain("qt-hover-metric is-selected is-target-active");
     expect(html).toContain("qt-hover-metric is-secondary");
+  });
+});
+
+describe("内存恢复的快照与在途刷新", () => {
+  it.each(["multi", "single"] as const)("%s 保留上次数字、快照徽章和所选窗口", (mode) => {
+    ctx.mode = mode;
+    ctx.querying.add("p1");
+    ctx.providers[0].tray_window = "week";
+    ctx.states.p1 = { ok: true, from_snapshot: true, error: null, at: 42,
+      data: [{ used: 10, unit: "%", plan_name: "5h" }, { used: 80, unit: "%", plan_name: "week" }],
+      tray_window_ids: ["hour", "week"] };
+    const html = renderCachedPanel();
+    expect(html).toContain(zh["card.snapshot"]);
+    expect(html).toContain("20%");
+    if (mode === "single") expect(html).toContain("剩余 周限");
+    else expect(html).toContain(zh["card.refreshing"]);
   });
 });
 

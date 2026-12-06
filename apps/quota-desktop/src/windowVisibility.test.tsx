@@ -26,6 +26,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("./api", () => ({
   api: {
     getBootState: async () => ({ platform: "desktop" }),
+    takePendingInstanceNotice: async () => false,
     setHoverPanelBusy: vi.fn(async () => {}),
     setMainWindowTab: vi.fn(async () => {}),
     listProviders: async () => [{ id: "p", name: "账户甲", enabled: true, kind: { type: "native", provider: "deepseek" } }],
@@ -97,6 +98,8 @@ it("桌面主窗只消费共享结果；切页、收托盘、托盘刷新均不�
   expect(api.getHistory).not.toHaveBeenCalled();
   Object.values(dialogs).forEach((dialog) => expect(dialog).not.toHaveBeenCalled());
   selectPanel("usage");
+  // 等同一份懒加载模块就绪，再断言该页实际发出了 IPC；不把磁盘转译耗时算进断言超时。
+  await act(async () => { await import("./components/UsageStatsPage"); });
   await waitFor(() => expect(api.getHistory).toHaveBeenCalledTimes(1));
   expect(document.querySelector("[data-card-id='p']")).toBe(card);
 

@@ -77,24 +77,49 @@ it("二次唤起从原主题和统计页骨架接到真实页；提示三秒，�
   await waitFor(() => expect(screen.queryByText(zh["app.instanceRunning"])).toBeNull(), { timeout: 4000 });
 });
 
-function mockMain(boot: Promise<object>, ids: string[] = []) {
+function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => false, samples: Record<string, unknown> = {}) {
   const reorder = vi.fn();
   const close = vi.fn();
   mockIPC((cmd, args) => {
     switch (cmd) {
       case "get_boot_state": return boot;
+      case "take_pending_instance_notice": return takeNotice();
       case "get_settings": return { theme: "light", language: "zh", usage_comparison_series: [] };
       case "list_providers": return ids.map((id) => ({ id, name: id, enabled: true, kind: { type: "native", provider: "deepseek" } }));
-      case "reorder_providers": return reorder(args);
+      case "schedule_reorder_providers": return reorder(args);
       case "plugin:window|close": return close();
       case "get_message_center_state": return { messages: [], seen: [] };
-      case "get_snapshots": case "get_provider_states": return {};
+      case "get_snapshots": case "get_provider_states": return samples[cmd] ?? {};
       case "get_querying_providers": case "list_native_metas": case "set_app_foreground": case "get_history": return [];
       case "plugin:window|is_maximized": return false;
     }
   }, { shouldMockEvents: true });
   return { reorder, close };
 }
+
+it.each(["get_snapshots", "get_provider_states"])("账户已返回时仍显示骨架，首份 %s 读数到达立即显示", async (first) => {
+  const ipc = pending<object>();
+  const samples = { get_provider_states: pending<object>().promise, get_snapshots: pending<object>().promise, [first]: ipc.promise };
+  mockMain(Promise.resolve({ platform: "desktop" }), ["A"], () => false, samples);
+  const { container } = await mountWindow();
+  await screen.findByText("1 个账户");
+  expect(container.querySelector(".qt-skeleton-card")).not.toBeNull();
+  expect(container.querySelector("[data-card-id]")).toBeNull();
+  await act(async () => ipc.resolve({ A: { ok: true, from_snapshot: true, data: [{ remaining: 71.25 }], at: 10, error: null } }));
+  expect(await screen.findByText("71.25")).toBeTruthy();
+  expect(container.querySelector(".qt-skeleton-card")).toBeNull();
+});
+
+it("主窗启动状态已读后到达的单实例通知，经已注册监听补取且只消费一次", async () => {
+  let queued = true;
+  const take = vi.fn(() => { const value = queued; queued = false; return value; });
+  mockMain(Promise.resolve({ platform: "desktop", instanceAlreadyRunning: false }), [], take);
+  await mountWindow();
+  expect(await screen.findByText(zh["app.instanceRunning"])).toBeTruthy();
+  await act(async () => { await emit("instance-already-running"); });
+  expect(take.mock.results.map(r => r.value)).toEqual([true, false]);
+  expect(screen.getAllByText(zh["app.instanceRunning"])).toHaveLength(1);
+});
 
 it("Android 等待启动时直接显示移动骨架；统计选 24h 后切后台再回来仍是 24h", async () => {
   history.replaceState(null, "", "/index.html?platform=android");
@@ -120,47 +145,23 @@ it("Android 等待启动时直接显示移动骨架；统计选 24h 后切后台
   expect(restored.getAttribute("aria-pressed")).toBe("true");
 });
 
-it.each(["pagehide", "beforeunload", "unmount", "timeout"])(
-  "快速连续调序后由 %s 落盘：只提交最后一次，后续关闭信号不重发",
-  async (first) => {
-    const { reorder } = mockMain(Promise.resolve({ platform: "desktop" }), ["A", "B", "C"]);
-    const { container, unmount } = await mountWindow();
-    await screen.findByText("A");
-    const card = container.querySelector("[data-card-id='A']")!;
-    expect(card.closest(".qt-skeleton-reveal")).not.toBeNull();
-    const handle = card.querySelector(".qt-drag-handle")!;
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    vi.stubGlobal("requestAnimationFrame", () => 0);
-    for (let i = 0; i < 2; i++) {
-      fireEvent.keyDown(handle, { key: "ArrowDown" });
-      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
-    }
-    expect(reorder).not.toHaveBeenCalled();
-    if (first === "unmount") unmount();
-    else if (first === "timeout") await act(async () => { await vi.advanceTimersByTimeAsync(300); });
-    else fireEvent(window, new Event(first));
-    expect(reorder).toHaveBeenCalledExactlyOnceWith({ ids: ["B", "C", "A"] });
-    fireEvent(window, new Event("beforeunload"));
-    fireEvent(window, new Event("pagehide"));
-    unmount();
-    await vi.advanceTimersByTimeAsync(300);
-    expect(reorder).toHaveBeenCalledOnce();
-  },
-);
-
-it("原生关闭请求先结算排序，再走普通关窗；无需浏览器派发卸载事件", async () => {
+it("每次键盘重排立即托管给 Rust，关闭、F5 卸载都不补写或重发关窗", async () => {
+  const { reorder, close } = mockMain(Promise.resolve({ platform: "desktop" }), ["A", "B", "C"]);
   const save = pending<void>();
-  const { reorder, close } = mockMain(Promise.resolve({ platform: "desktop" }), ["A", "B"]);
   reorder.mockReturnValue(save.promise);
-  const { container } = await mountWindow();
+  const { container, unmount } = await mountWindow();
   await screen.findByText("A");
+  const handle = container.querySelector("[data-card-id='A'] .qt-drag-handle")!;
   vi.stubGlobal("requestAnimationFrame", () => 0);
-  fireEvent.keyDown(container.querySelector("[data-card-id='A'] .qt-drag-handle")!, { key: "ArrowDown" });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  expect(reorder).toHaveBeenNthCalledWith(1, { ids: ["B", "A", "C"] });
+  await waitFor(() => expect(container.querySelector("[data-card-id]")?.getAttribute("data-card-id")).toBe("B"));
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  expect(reorder).toHaveBeenNthCalledWith(2, { ids: ["B", "C", "A"] });
   await act(async () => { await emit("tauri://close-requested"); });
-  expect(reorder).toHaveBeenCalledExactlyOnceWith({ ids: ["B", "A"] });
-  await act(async () => { await emit("tauri://close-requested"); });
-  expect(close).not.toHaveBeenCalled();
+  fireEvent(window, new Event("pagehide"));
+  unmount();
   await act(async () => save.resolve());
-  expect(close).toHaveBeenCalledOnce();
-  expect(reorder).toHaveBeenCalledOnce();
+  expect(close).not.toHaveBeenCalled();
+  expect(reorder).toHaveBeenCalledTimes(2);
 });

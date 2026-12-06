@@ -47,12 +47,51 @@ mod platform {
     use webview2_com::{
         Microsoft::Web::WebView2::Win32::{
             COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, ICoreWebView2, ICoreWebView2_3,
-            ICoreWebView2_19, ICoreWebView2Controller,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL, COREWEBVIEW2_PROCESS_FAILED_KIND,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+            COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, ICoreWebView2,
+            ICoreWebView2_3, ICoreWebView2_19, ICoreWebView2Controller,
         },
-        TrySuspendCompletedHandler,
+        ProcessFailedEventHandler, TrySuspendCompletedHandler,
     };
     use windows_core::Interface;
+
+    pub(crate) fn watch_hover_process(window: &WebviewWindow, generation: u64) {
+        let app = window.app_handle().clone();
+        with_controller(window, move |label, controller| unsafe {
+            let Some(view) = checked(label, "CoreWebView2", controller.CoreWebView2()) else {
+                return;
+            };
+            let handler = ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if let Some(args) = args
+                    && checked(
+                        LABEL,
+                        "ProcessFailedKind",
+                        args.ProcessFailedKind(&mut kind),
+                    )
+                    .is_some()
+                    && matches!(
+                        kind,
+                        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                            | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+                            | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+                    )
+                {
+                    crate::hover_panel::process_failed(&app, generation);
+                }
+                Ok(())
+            }));
+            // 注册寿命与该 COM WebView 一致；闭包不持有窗口或控制器。
+            let mut token = 0;
+            checked(
+                label,
+                "add_ProcessFailed",
+                view.add_ProcessFailed(&handler, &mut token),
+            );
+        });
+    }
 
     pub(crate) fn on_hover_shown(window: &WebviewWindow) {
         window

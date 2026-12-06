@@ -116,6 +116,10 @@ struct HoverLifecycle {
     generation: u64,
     pointer_watch_generation: u64,
     idle_destroy_generation: u64,
+    hidden_since: Option<Instant>,
+    last_tray_surface: Option<PhysicalBox>,
+    #[cfg(windows)]
+    window_generation: u64,
     cold: Option<ColdRequest>,
     // 请求可以取消，已经开始的原生 build 不可取消；两者的寿命不同。
     building: bool,
@@ -221,11 +225,43 @@ impl HoverLifecycle {
         !self.busy && !self.destroying
     }
 
-    /// 只有在隐藏窗口上结束一次真实的刷新，才从此刻开始保活。
+    fn mark_hidden(&mut self) {
+        self.hidden_since.get_or_insert_with(Instant::now);
+    }
+
+    fn shown(&mut self, tray_surface: PhysicalBox) {
+        self.hidden_since = None;
+        self.last_tray_surface = Some(tray_surface);
+    }
+
+    fn hide_due(
+        &self,
+        ticket: u64,
+        cursor: Option<PhysicalPosition<i32>>,
+        panel: Option<PhysicalBox>,
+    ) -> bool {
+        should_hide(ticket, self.generation, self.tray_inside, self.panel_inside)
+            && !cursor.is_some_and(|p| pointer_over_surfaces(p, self.last_tray_surface, panel))
+    }
+
+    /// 隐藏中结束刷新才恢复回收，不从刷新结束时重新计时。
     fn set_busy(&mut self, busy: bool, hidden: bool) -> bool {
+        if self.destroying {
+            return false;
+        }
         let was_busy = self.busy;
         self.busy = busy;
         was_busy && self.can_reclaim() && hidden
+    }
+
+    #[cfg(windows)]
+    fn begin_process_failure(&mut self, generation: u64) -> bool {
+        if self.window_generation != generation || self.destroying {
+            return false;
+        }
+        self.busy = false;
+        self.closing();
+        true
     }
 
     fn closing(&mut self) {
@@ -244,7 +280,10 @@ impl HoverLifecycle {
             .map(|_| self.generation)
     }
 
-    fn panel_pointer(&mut self, inside: bool) -> Option<u64> {
+    fn panel_pointer(&mut self, inside: bool, visible: bool) -> Option<u64> {
+        if !visible || self.destroying {
+            return None;
+        }
         self.panel_inside = inside;
         if inside {
             self.idle_destroy_generation += 1;
@@ -259,7 +298,11 @@ impl HoverLifecycle {
 
     fn arm_idle(&mut self, delay: Duration) -> Timer {
         self.idle_destroy_generation += 1;
-        Timer::new(self.idle_destroy_generation, delay)
+        let since = self.hidden_since.get_or_insert_with(Instant::now);
+        Timer::new(
+            self.idle_destroy_generation,
+            delay.saturating_sub(since.elapsed()),
+        )
     }
 
     fn can_destroy(&self, ticket: u64, visible: bool) -> bool {
@@ -290,10 +333,11 @@ impl PhysicalBox {
 
 fn pointer_over_surfaces(
     cursor: PhysicalPosition<i32>,
-    tray: PhysicalBox,
+    tray: Option<PhysicalBox>,
     panel: Option<PhysicalBox>,
 ) -> bool {
-    tray.contains(cursor) || panel.is_some_and(|surface| surface.contains(cursor))
+    tray.is_some_and(|surface| surface.contains(cursor))
+        || panel.is_some_and(|surface| surface.contains(cursor))
 }
 
 fn panel_position(
@@ -444,7 +488,7 @@ fn create(app: &AppHandle, height_logical: i32) -> tauri::Result<WebviewWindow> 
         &state.settings.read().unwrap().hover_panel_mode,
         height_logical,
     );
-    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
+    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
         .title("QuotaTray")
         .inner_size(PANEL_WIDTH, f64::from(height_logical))
         .background_color(background)
@@ -458,7 +502,16 @@ fn create(app: &AppHandle, height_logical: i32) -> tauri::Result<WebviewWindow> 
         .shadow(true)
         .focused(false)
         .visible(false)
-        .build()
+        .build()?;
+    #[cfg(windows)]
+    {
+        let generation = with_life(app, |life| {
+            life.window_generation += 1;
+            life.window_generation
+        });
+        crate::webview_memory::watch_hover_process(&window, generation);
+    }
+    Ok(window)
 }
 
 fn physical_box(rect: Rect) -> PhysicalBox {
@@ -679,6 +732,7 @@ fn show(app: &AppHandle, window: &WebviewWindow, layout: &PanelLayout, reuse: bo
         }
         return;
     }
+    with_life(app, |life| life.shown(layout.tray_surface));
     // 每次唤起都通知前端重置为列表视图（规格 #151：不记忆上次账户）。
     let _ = window.emit("hover-panel-shown", ());
     raise_to_topmost(window);
@@ -741,7 +795,7 @@ fn watch_pointer(
         let mut outside = None;
         if let Some(cursor) = cursor_position(app) {
             with_life(app, |life| life.tray_inside = tray_surface.contains(cursor));
-            if !pointer_over_surfaces(cursor, tray_surface, window_box(&window)) {
+            if !pointer_over_surfaces(cursor, Some(tray_surface), window_box(&window)) {
                 let since = outside_since.unwrap_or_else(Instant::now);
                 if since.elapsed() >= Duration::from_millis(HIDE_DELAY_MS) {
                     hide(app);
@@ -778,9 +832,15 @@ fn schedule_hide(app: &AppHandle, ticket: u64) {
         app,
         Timer::new(ticket, Duration::from_millis(HIDE_DELAY_MS)),
         |app, ticket| {
-            if with_life(app, |life| {
-                should_hide(ticket, life.generation, life.tray_inside, life.panel_inside)
-            }) {
+            let Some(window) = app
+                .get_webview_window(LABEL)
+                .filter(|w| w.is_visible().unwrap_or(false))
+            else {
+                return;
+            };
+            let cursor = cursor_position(app);
+            let panel = window_box(&window);
+            if with_life(app, |life| life.hide_due(ticket, cursor, panel)) {
                 hide(app);
             }
         },
@@ -796,8 +856,10 @@ fn keep_alive(app: &AppHandle) {
     if !with_life(app, |life| life.can_reclaim()) {
         return;
     }
-    crate::webview_memory::on_hover_hidden(app.clone());
     let timer = with_life(app, |life| life.arm_idle(idle_destroy_delay()));
+    if !timer.delay.is_zero() {
+        crate::webview_memory::on_hover_hidden(app.clone());
+    }
     after(app, timer, |app, ticket| {
         if let Some(window) = app.get_webview_window(LABEL) {
             let visible = window.is_visible().unwrap_or(false);
@@ -824,9 +886,34 @@ pub fn hide(app: &AppHandle) {
     let _ = window.emit("hover-panel-hidden", ());
     if let Err(e) = window.hide() {
         log::warn!("悬停面板隐藏失败：{e}");
-    } else if action == HideAction::HideAndKeepAlive {
-        keep_alive(app);
+    } else {
+        with_life(app, HoverLifecycle::mark_hidden);
+        if action == HideAction::HideAndKeepAlive {
+            keep_alive(app);
+        }
     }
+}
+
+#[cfg(windows)]
+pub(super) fn process_failed(app: &AppHandle, generation: u64) {
+    // 离开 COM 回调再销毁；同 label 重建后，旧渲染器的迟到通知不能销毁新窗。
+    after(
+        app,
+        Timer::new(generation, Duration::ZERO),
+        |app, generation| {
+            let Some(window) = app.get_webview_window(LABEL) else {
+                return;
+            };
+            if !with_life(app, |life| life.begin_process_failure(generation)) {
+                return;
+            }
+            cancel_pending_suspend(app);
+            if let Err(e) = window.destroy() {
+                log::warn!("销毁故障悬停面板失败：{e}");
+                end_destroy(app);
+            }
+        },
+    );
 }
 
 pub(super) fn closing(app: &AppHandle) {
@@ -849,16 +936,20 @@ fn end_destroy(app: &AppHandle) {
 }
 
 pub(super) fn destroyed(app: &AppHandle) {
-    with_life(app, |life| life.busy = false);
+    with_life(app, |life| {
+        life.busy = false;
+        life.hidden_since = None;
+        life.last_tray_surface = None;
+    });
     end_destroy(app);
 }
 
 #[tauri::command]
 pub fn set_hover_panel_busy(app: AppHandle, busy: bool) {
-    let hidden = !busy
-        && app
-            .get_webview_window(LABEL)
-            .is_some_and(|w| matches!(w.is_visible(), Ok(false)));
+    let Some(window) = app.get_webview_window(LABEL) else {
+        return;
+    };
+    let hidden = !busy && matches!(window.is_visible(), Ok(false));
     let rearm = with_life(&app, |life| life.set_busy(busy, hidden));
     if busy {
         // 忙通知可能晚于隐藏；同时撤销已经投递的 400 ms 挂起任务。
@@ -870,7 +961,10 @@ pub fn set_hover_panel_busy(app: AppHandle, busy: bool) {
 
 #[tauri::command]
 pub fn set_hover_panel_pointer_inside(app: AppHandle, inside: bool) {
-    if let Some(ticket) = with_life(&app, |life| life.panel_pointer(inside)) {
+    let visible = app
+        .get_webview_window(LABEL)
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    if let Some(ticket) = with_life(&app, |life| life.panel_pointer(inside, visible)) {
         schedule_hide(&app, ticket);
     }
 }
@@ -986,7 +1080,7 @@ mod tests {
         let hover = anchor(100);
         let mut life = HoverLifecycle::default();
         let timer = enter_cold(&mut life, hover);
-        life.panel_pointer(true); // 上一窗口迟到的 IPC，不是本次托盘悬停的凭据
+        life.panel_pointer(true, false); // 上一窗口迟到的 IPC，不是本次托盘悬停的凭据
         life.cold_due(timer.wait().await);
         let (ticket, _) = life.claim_cold().unwrap();
         assert!(!life.cold_still_wanted(ticket, hover.tray, Some(PhysicalPosition::new(0, 0))));
@@ -1121,11 +1215,71 @@ mod tests {
         let mut life = HoverLifecycle::default();
         life.hidden();
         let timer = life.arm_idle(Duration::from_secs(300));
-        life.panel_pointer(true);
+        life.panel_pointer(true, true);
         let ticket = timer.wait().await;
         assert!(!life.can_destroy(ticket, false));
-        life.panel_pointer(false);
+        life.panel_pointer(false, true);
         assert!(!life.can_destroy(ticket, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hidden_pointer_and_busy_cannot_renew_the_hidden_deadline() {
+        let mut life = HoverLifecycle::default();
+        life.request_hide(true);
+        life.mark_hidden();
+        let timer = life.arm_idle(Duration::from_secs(300));
+        assert!(life.panel_pointer(true, false).is_none());
+        assert!(life.can_destroy(timer.generation, false));
+        life.set_busy(true, true);
+        tokio::time::advance(Duration::from_secs(297)).await;
+        assert!(life.set_busy(false, true));
+        assert_eq!(
+            life.arm_idle(Duration::from_secs(300)).delay,
+            Duration::from_secs(3)
+        );
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert_eq!(
+            life.arm_idle(Duration::from_secs(300)).delay,
+            Duration::ZERO
+        );
+        life.shown(anchor(10).tray);
+        life.mark_hidden();
+        assert_eq!(
+            life.arm_idle(Duration::from_secs(300)).delay,
+            Duration::from_secs(300)
+        );
+        life.closing();
+        let generation = life.idle_destroy_generation;
+        assert!(life.panel_pointer(true, true).is_none());
+        assert_eq!(life.idle_destroy_generation, generation);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_failure_releases_busy_only_for_its_own_window() {
+        let mut life = HoverLifecycle {
+            window_generation: 2,
+            busy: true,
+            ..Default::default()
+        };
+        assert!(!life.begin_process_failure(1));
+        assert!(life.busy && !life.destroying);
+        assert!(life.begin_process_failure(2));
+        assert!(!life.busy && life.destroying);
+        assert!(!life.begin_process_failure(2));
+    }
+
+    #[test]
+    fn skeleton_panel_uses_real_cursor_before_delayed_hide() {
+        let mut life = HoverLifecycle::default();
+        let tray = anchor(10);
+        let panel = anchor(200);
+        life.shown(tray.tray);
+        let ticket = life.leave();
+        assert!(!life.hide_due(ticket, panel.enter_cursor, Some(panel.tray)));
+        assert!(!life.hide_due(ticket, tray.enter_cursor, Some(panel.tray)));
+        assert!(life.hide_due(ticket, Some(PhysicalPosition::new(0, 0)), Some(panel.tray)));
+        assert!(life.hide_due(ticket, None, Some(panel.tray)));
     }
 
     #[test]
@@ -1267,17 +1421,17 @@ mod tests {
 
         assert!(pointer_over_surfaces(
             PhysicalPosition::new(1810, 1050),
-            tray,
+            Some(tray),
             Some(panel),
         ));
         assert!(pointer_over_surfaces(
             PhysicalPosition::new(1600, 700),
-            tray,
+            Some(tray),
             Some(panel),
         ));
         assert!(!pointer_over_surfaces(
             PhysicalPosition::new(1000, 700),
-            tray,
+            Some(tray),
             Some(panel),
         ));
     }

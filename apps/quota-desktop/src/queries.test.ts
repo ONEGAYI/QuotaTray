@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type PropsWithChildren } from "react";
@@ -293,6 +293,21 @@ describe("Android 单条目轮询的计时语义", () => {
       await vi.advanceTimersByTimeAsync(ms);
     });
   };
+
+  it("Android 隐藏后不再发起卡片轮询，回到前台才补查", async () => {
+    vi.useFakeTimers();
+    const mounted = mountProviderQuery(1);
+    try {
+      await advance(0);
+      act(() => focusManager.setFocused(false));
+      await advance(3 * MINUTE);
+      expect(mounted.calledAt).toEqual([0]);
+      await act(async () => focusManager.setFocused(true));
+      expect(mounted.calledAt).toEqual([0, 3 * MINUTE]);
+    } finally {
+      mounted.unmount(); mounted.qc.clear(); focusManager.setFocused(undefined); vi.useRealTimers();
+    }
+  });
 
   it.each(["成功", "业务失败", "IPC 拒绝（超时）"] as const)(
     "上一次查询以「%s」结束后才重新计时；在途期间到点的轮询并入在途查询",

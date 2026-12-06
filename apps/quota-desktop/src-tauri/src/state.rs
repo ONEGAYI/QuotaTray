@@ -100,6 +100,8 @@ impl ErrorInfo {
 /// `error` 是最近一次查询的错误（覆盖式更新）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntryState {
+    // 只驻留内存，不进入 cache.json 或前端 IPC。延后的快照写回也要核对来源。
+    pub(crate) source: Option<std::sync::Arc<crate::commands::SourceFingerprint>>,
     pub data: Option<Vec<UsageData>>,
     /// 启动恢复的数据在本会话的首次查询结束前仍是快照。
     pub from_snapshot: bool,
@@ -114,6 +116,7 @@ impl EntryState {
     pub(crate) fn from_sample(data: Vec<UsageData>, at: u64, kind: Option<&ProviderKind>) -> Self {
         let tray_window_ids = tray_window_ids(&data, kind);
         Self {
+            source: None,
             data: Some(data),
             from_snapshot: false,
             at: Some(at),
@@ -523,6 +526,7 @@ pub struct DataDirCommitGuard {
     pub query_flights: QuerySingleFlight,
     pub snapshot_lock: Mutex<()>,
     config_write: Mutex<()>,
+    pub(crate) pending_reorder: Mutex<Option<crate::commands::PendingReorder>>,
 }
 
 impl DataDirCommitGuard {
@@ -855,12 +859,92 @@ pub static LOW_BALANCE_WINDOWS: std::sync::LazyLock<
 /// 不初始化 AppState/托盘/调度器，前端先渲染首启安全确认页；用户确认
 /// 后由 `confirm_portable_init` 命令建钥并补齐全部启动步骤。
 ///
-/// `mode` 快照避免 confirm 时二次解析 argv/exe（幂等性由解析纯函数
-/// 保证，此处直接复用结果）；confirm 认领时将 `pending` take 置 None
-/// （一次性认领，失败回填允许重试），`get_boot_state` 据此返回 ready。
-#[derive(Default)]
-pub struct BootGate {
-    pub pending: std::sync::Mutex<Option<quota_core::RuntimeMode>>,
+/// 认领与关窗在同一把锁内转移状态：初始化中的一次关窗只影响失败路径。
+pub struct BootGate(Mutex<PortablePhase>);
+
+enum PortablePhase {
+    Pending(quota_core::RuntimeMode),
+    Initializing { closed: bool },
+    Ready,
+}
+
+impl BootGate {
+    pub(crate) fn new(mode: quota_core::RuntimeMode) -> Self {
+        Self(Mutex::new(PortablePhase::Pending(mode)))
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), PortablePhase::Ready)
+    }
+
+    pub(crate) fn pending_mode(&self) -> Option<quota_core::RuntimeMode> {
+        match &*self.0.lock().unwrap() {
+            PortablePhase::Pending(mode) => Some(mode.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn claim(&self) -> Option<quota_core::RuntimeMode> {
+        let mut phase = self.0.lock().unwrap();
+        if let PortablePhase::Pending(mode) = &*phase {
+            let mode = mode.clone();
+            *phase = PortablePhase::Initializing { closed: false };
+            Some(mode)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn on_close(&self) -> bool {
+        match &mut *self.0.lock().unwrap() {
+            PortablePhase::Pending(_) => true,
+            PortablePhase::Initializing { closed } => {
+                *closed = true;
+                false
+            }
+            PortablePhase::Ready => false,
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn on_open(&self) {
+        if let PortablePhase::Initializing { closed } = &mut *self.0.lock().unwrap() {
+            *closed = false;
+        }
+    }
+
+    pub(crate) fn finish(&self, mode: quota_core::RuntimeMode, success: bool) -> bool {
+        let mut phase = self.0.lock().unwrap();
+        let exit = !success && matches!(*phase, PortablePhase::Initializing { closed: true });
+        *phase = if success {
+            PortablePhase::Ready
+        } else {
+            PortablePhase::Pending(mode)
+        };
+        exit
+    }
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn portable_gate_closing_while_initializing_exits_only_on_failure() {
+    let mode = quota_core::RuntimeMode::Portable {
+        root: "unused".into(),
+    };
+    let gate = BootGate::new(mode.clone());
+    assert!(gate.on_close(), "尚未确认时直接退出");
+    let claimed = gate.claim().unwrap();
+    assert!(gate.claim().is_none());
+    assert!(!gate.on_close(), "认领后等初始化结果");
+    assert!(gate.finish(claimed, false), "失败且确认窗已关必须退出");
+    let claimed = gate.claim().unwrap();
+    assert!(!gate.finish(claimed, false), "窗口未关允许重试");
+    let claimed = gate.claim().unwrap();
+    assert!(!gate.on_close());
+    assert!(!gate.finish(claimed, true), "成功后由托盘驻留");
+    assert!(gate.ready());
+    assert!(!gate.on_close());
 }
 
 /// 当前 epoch 毫秒。
@@ -1004,17 +1088,16 @@ impl AppState {
         let results = Snapshots::load(&paths.snapshot())
             .entries
             .into_iter()
-            .map(|(id, snap)| {
-                let kind = config
-                    .providers
-                    .iter()
-                    .find(|entry| entry.id == id)
-                    .map(|entry| &entry.kind);
+            .filter_map(|(id, snap)| {
+                let entry = config.providers.iter().find(|p| p.id == id)?;
                 let state = EntryState {
                     from_snapshot: true,
-                    ..EntryState::from_sample(snap.data, snap.at, kind)
+                    source: Some(std::sync::Arc::new(crate::commands::source_fingerprint(
+                        entry,
+                    ))),
+                    ..EntryState::from_sample(snap.data, snap.at, Some(&entry.kind))
                 };
-                (id, state)
+                Some((id, state))
             })
             .collect();
         // 历史库（M5）非关键：打开失败降级内存库，不阻断启动

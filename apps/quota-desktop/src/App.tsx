@@ -30,7 +30,7 @@ import {
 import type { ProviderEntry } from "./types";
 import { Button } from "./components/ui";
 import { initialMainPanelState, reduceMainPanelTransition, type MainPanel } from "./mainPanelView";
-import { useCardDragSort, usePersistCardOrder } from "./useCardDragSort";
+import { useCardDragSort } from "./useCardDragSort";
 import { runtimeUiPolicy, type RuntimePlatform } from "./runtimeView";
 
 const queryClient = new QueryClient();
@@ -53,9 +53,16 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
   // 顶部短暂 toast 让用户明白「为什么新点的没有打开」
   const [instanceToast, setInstanceToast] = useState(instanceAlreadyRunning ? 1 : 0);
   useEffect(() => {
-    const unlisten = listen("instance-already-running", () => setInstanceToast((n) => n + 1));
-    return () => { void unlisten.then((fn) => fn()); };
-  }, []);
+    if (runtime.mobile) return;
+    let active = true;
+    // 事件只是唤醒信号。补读和事件竞争同一枚读清标志，启动状态已消费的提示不会重播。
+    const consume = async () => {
+      if (active && await api.takePendingInstanceNotice() && active) setInstanceToast((n) => n + 1);
+    };
+    const unlisten = listen("instance-already-running", () => { void consume().catch(console.error); });
+    void unlisten.then(consume).catch(console.error);
+    return () => { active = false; void unlisten.then((off) => off(), () => {}); };
+  }, [runtime.mobile]);
   useEffect(() => {
     if (!instanceToast) return;
     const timer = window.setTimeout(() => setInstanceToast(0), 3000);
@@ -69,7 +76,11 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
   const querying = useQueryingProviders(observe);
   const providers = useProviders();
   const settings = useSettings();
-  const snapshots = useSnapshots(!runtime.backendPolling);
+  const hasAccounts = Boolean(providers.data?.length);
+  const snapshots = useSnapshots(!runtime.backendPolling || (observe && hasAccounts && states.isPending));
+  const waitingForSamples = runtime.backendPolling && hasAccounts
+    && states.isPending && states.data == null && snapshots.isPending && snapshots.data == null;
+  const loadingAccounts = (providers.isLoading && providers.data == null) || waitingForSamples;
   const nativeMetas = useNativeMetas();
   const [editOpen, setEditOpen] = useState(false);
   const [editing, setEditing] = useState<ProviderEntry | null>(null);
@@ -119,18 +130,6 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
     () => (providers.data ?? []).map((entry) => entry.id),
     [providers.data],
   );
-  // 落库尾随合并：乐观更新即时生效，后端写盘按 300ms 合并——键盘长按
-  // 调序（系统按键重复 ~30 次/秒）不再每次 keydown 都触发全量 config
-  // 保存 + 托盘重建；快速连续拖拽同理。最后一次的顺序即最终落库序。
-  const persistOrder = useCallback((ids: string[]) => {
-    // 防抖期间 GUI / CLI 导入可能已替换顺序；只提交仍与当前缓存一致的乐观结果。
-    const current = qc.getQueryData<ProviderEntry[]>(["providers"]);
-    if (current?.length !== ids.length || !current.every((entry, i) => entry.id === ids[i])) return;
-    return api.reorderProviders(ids).catch(() => {
-      void qc.invalidateQueries({ queryKey: ["providers"] });
-    });
-  }, [qc]);
-  const scheduleOrder = usePersistCardOrder(persistOrder, !runtime.mobile && providerIds.length > 1);
   const commitDragOrder = useCallback(
     (orderedIds: string[]) => {
       const current = providers.data;
@@ -143,9 +142,11 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
         .filter((entry): entry is ProviderEntry => entry != null);
       if (reordered.length !== orderedIds.length) return;
       qc.setQueryData(["providers"], reordered);
-      scheduleOrder(orderedIds);
+      void api.scheduleReorderProviders(orderedIds).catch(() => {
+        void qc.invalidateQueries({ queryKey: ["providers"] });
+      });
     },
-    [providers.data, qc, scheduleOrder],
+    [providers.data, qc],
   );
   const dragSort = useCardDragSort({
     containerRef: listRef,
@@ -240,8 +241,8 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
           }}
         >
           {/* 切页保留卡片展开状态；Android 卡片同时持有前台轮询。 */}
-          <div className={`qt-panel-page${!runtime.mobile && providers.data != null ? " qt-skeleton-reveal" : ""}`} hidden={mainPanel.visible !== "accounts"}>
-            {providers.isLoading && providers.data == null && (
+          <div className={`qt-panel-page${!runtime.mobile && !loadingAccounts && providers.data != null ? " qt-skeleton-reveal" : ""}`} hidden={mainPanel.visible !== "accounts"}>
+            {loadingAccounts && (
               runtime.mobile ? <div className="qt-loading-card">{t("app.loading")}</div>
                 : <div role="status" aria-label={t("app.loading")} aria-busy="true"><AccountCardsSkeleton /></div>
             )}
@@ -260,7 +261,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
               ref={listRef}
               className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
             >
-              {(providers.data ?? []).map((entry) => {
+              {!waitingForSamples && (providers.data ?? []).map((entry) => {
                 const nativeProviderId =
                   entry.kind.type === "native" ? entry.kind.provider : undefined;
                 return (
@@ -272,7 +273,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
                     outcome={states.data?.[entry.id]}
                     backendFetching={querying.has(entry.id)}
                     thresholdPercent={threshold}
-                    snapshot={snapshots.data?.[entry.id]}
+                    snapshot={!runtime.backendPolling || states.data == null ? snapshots.data?.[entry.id] : undefined}
                     nativeMeta={
                       nativeProviderId
                         ? nativeMetas.data?.find((meta) => meta.id === nativeProviderId)

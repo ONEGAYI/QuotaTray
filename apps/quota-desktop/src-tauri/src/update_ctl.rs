@@ -196,13 +196,6 @@ pub fn notify_available_once(app: &AppHandle, state: &AppState) {
         inner.available_notified = Some(version.clone());
         version
     };
-    crate::message_center::record_update(
-        app,
-        state,
-        crate::message_center::CenterMessage::UpdateAvailable {
-            version: version.clone(),
-        },
-    );
     let _ = app.emit(
         UPDATE_AVAILABLE_EVENT,
         UpdateAvailableEvent {
@@ -615,7 +608,7 @@ pub fn should_notify_ready(manual_update: bool, inner: &UpdateCtlState) -> Optio
 /// 「更新就绪」单次广播：[`should_notify_ready`] 判定通过时，先登记
 /// 广播状态（防与手动检测并发的双重系统通知）再推送事件；主窗不可见
 /// 时补发系统通知。覆盖自动下载完成与重启后探测恢复两个来源。
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(desktop)]
 fn notify_ready_once(app: &AppHandle, state: &AppState) {
     let manual_update =
         update::AssetSelector::for_runtime(update::arch_label(), state.mode.is_portable())
@@ -733,6 +726,8 @@ pub fn spawn_scheduler(app: AppHandle) {
                     // 检测后联动：探测恢复广播 + 自动下载（内部自 spawn）
                     post_check(&app, &state);
                 }
+                // 借用已有后台分钟 tick 发现 CLI 改动；未换源的计划保留原节拍。
+                crate::poll_sched::sync_disk(&app, false);
                 // 峰谷标签过期兜底：任一启用条目峰/谷翻转才重建并广播（内部自比对）
                 tray::rebuild_on_peak_flip(&app, &state);
             }

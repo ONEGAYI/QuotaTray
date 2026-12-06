@@ -1016,7 +1016,10 @@ function HoverPanelInner() {
   const overThreshold = singleValidWindows.some(
     ({ item }) => (remainingPercent(item) ?? Infinity) <= (settings.data?.low_balance_remaining_percent ?? 20),
   );
-  const renderedStatus = overThreshold ? t("settings.thresholdTitle") : t(statusKey(view.kind));
+  const sourceStatus = t(statusKey(view.kind));
+  const renderedStatus = overThreshold
+    ? [t("settings.thresholdTitle"), view.kind === "snapshot" && sourceStatus].filter(Boolean).join(" · ")
+    : sourceStatus;
   const renderedTone = overThreshold ? "danger" : statusTone(view.kind);
   const singleError = actionError ?? (trayWindowError?.id === entry?.id ? trayWindowError?.message : null)
     ?? view.errorMessage;
@@ -1047,7 +1050,8 @@ function HoverPanelInner() {
           <BrandMark className="qt-hover-mark" />
           <div>
             <strong>QuotaTray</strong>
-            <small><i />{headerAt ? relativeTime(headerAt, lang, nowMs) : t("card.neverSucceeded")}</small>
+            <small><i />{headerAt ? relativeTime(headerAt, lang, nowMs) : t("card.neverSucceeded")}
+              {compact && mode === "single" && view.kind === "snapshot" && ` · ${sourceStatus}`}</small>
           </div>
         </div>
         <div className="qt-hover-actions">
@@ -1108,7 +1112,8 @@ function HoverPanelInner() {
                   peakTick,
                   row.windows[0]?.item.unit,
                 )?.modelLabel;
-                const subtitle = [rowPlatform, rowModel].filter(Boolean).join(" · ");
+                const refreshing = row.metrics.length > 0 && querying.has(row.id);
+                const subtitle = [refreshing && t("card.refreshing"), rowPlatform, rowModel].filter(Boolean).join(" · ");
                 return (
                   <button
                     key={row.id}

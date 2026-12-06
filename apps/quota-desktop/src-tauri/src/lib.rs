@@ -172,12 +172,9 @@ fn finish_setup(
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn activate_main(app: &tauri::AppHandle) {
+    app.state::<main_window::MainWindowLifecycle>()
+        .queue_instance_notice();
     let exists = app.get_webview_window(main_window::LABEL).is_some();
-    if !exists {
-        // 建窗之前登记：新页面可能在 show/focus 返回前就已读取启动状态。
-        app.state::<main_window::MainWindowLifecycle>()
-            .queue_instance_notice();
-    }
     tray::show_main(app);
     if exists {
         let _ = tauri::Emitter::emit_to(app, main_window::LABEL, "instance-already-running", ());
@@ -323,9 +320,7 @@ pub fn run() {
                 // 便携首启：仅托管门控，AppState/托盘/调度器待确认后补齐。
                 // HoverPanelState 已由 startup_builder 提前托管，确认页或
                 // 普通初始化期间的单实例回调都能安全隐藏悬停窗。
-                app.manage(state::BootGate {
-                    pending: std::sync::Mutex::new(Some(mode)),
-                });
+                app.manage(state::BootGate::new(mode));
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 open_startup_window(app.handle(), true)?;
                 return Ok(());
@@ -376,13 +371,12 @@ pub fn run() {
                         main_window::track_geometry(window)
                     }
                     tauri::WindowEvent::CloseRequested { .. } => {
-                        if window
+                        let exit = window
                             .try_state::<state::BootGate>()
-                            .is_some_and(|g| g.pending.lock().unwrap().is_some())
-                        {
+                            .is_some_and(|gate| gate.on_close());
+                        main_window::save_on_close(window);
+                        if exit {
                             main_window::request_app_exit(window.app_handle());
-                        } else {
-                            main_window::save_on_close(window);
                         }
                         // 不拦截关闭；Tauri 销毁 main，下次按同一 label 重建。
                     }
@@ -413,6 +407,7 @@ pub fn run() {
             commands::prepare_provider_avatar,
             commands::remove_provider,
             commands::reorder_providers,
+            commands::schedule_reorder_providers,
             commands::clear_all_data,
             commands::list_native_metas,
             commands::catalog_status,
@@ -435,6 +430,7 @@ pub fn run() {
             commands::set_resolved_theme,
             commands::get_snapshots,
             commands::get_boot_state,
+            commands::take_pending_instance_notice,
             commands::set_main_window_tab,
             commands::confirm_portable_init,
             commands::cancel_portable_init,
@@ -467,12 +463,24 @@ pub fn run() {
         .expect("QuotaTray 启动失败");
     app.run(|app, event| {
         #[cfg(desktop)]
+        if let tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } = &event
+            && label == main_window::LABEL
+        {
+            main_window::destroyed(app);
+        }
+        #[cfg(desktop)]
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
             if code.is_none() && !main_window::exit_allowed(app) {
                 api.prevent_exit();
             } else if let Some(main) = app.get_webview_window(main_window::LABEL) {
                 // 托盘退出/启动安装包不会先派发主窗 CloseRequested。
                 main_window::save_on_close(&main.as_ref().window());
+            } else if let Some(state) = app.try_state::<state::AppState>() {
+                commands::flush_pending_reorder(app, &state);
             }
         }
         #[cfg(mobile)]

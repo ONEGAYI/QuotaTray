@@ -84,6 +84,8 @@ export const api = {
   clearAllData: (): Promise<void> => invoke("clear_all_data"),
   /** 按完整 id 顺序重排条目（卡片拖拽排序落库；集合不一致时后端拒绝）。 */
   reorderProviders: (ids: string[]): Promise<void> => invoke("reorder_providers", { ids }),
+  takePendingInstanceNotice: (): Promise<boolean> => invoke("take_pending_instance_notice"),
+  scheduleReorderProviders: (ids: string[]): Promise<void> => invoke("schedule_reorder_providers", { ids }),
   listNativeMetas: (): Promise<NativeMeta[]> => invoke("list_native_metas"),
   catalogStatus: (): Promise<CatalogStatus> => invoke("catalog_status"),
   catalogUpdate: (): Promise<CatalogUpdateResult> => invoke("catalog_update"),

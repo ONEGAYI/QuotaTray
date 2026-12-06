@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use tauri::{AppHandle, Emitter, State};
 
 const RECOVERED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+#[cfg(any(desktop, test))]
 const BALANCE_CAP: usize = 5;
 const CHANGED: &str = "message-center-changed";
 
@@ -19,7 +20,7 @@ const CHANGED: &str = "message-center-changed";
 pub(crate) enum CenterMessage {
     #[cfg_attr(not(any(desktop, test)), allow(dead_code))]
     UpdateReady { version: String },
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    #[cfg(test)]
     UpdateAvailable { version: String },
     #[cfg_attr(not(any(desktop, test)), allow(dead_code))]
     LowBalance {
@@ -40,6 +41,7 @@ impl CenterMessage {
     fn id(&self) -> String {
         match self {
             Self::UpdateReady { version } => format!("update-ready:{version}"),
+            #[cfg(test)]
             Self::UpdateAvailable { version } => format!("update-available:{version}"),
             Self::LowBalance { provider_id, .. } => format!("low-balance:{provider_id}"),
             Self::BalanceRecovered { provider_id, .. } => {
@@ -48,6 +50,7 @@ impl CenterMessage {
         }
     }
 
+    #[cfg(any(desktop, test))]
     fn balance_group(&self) -> Option<&str> {
         match self {
             Self::LowBalance { provider_id, .. } | Self::BalanceRecovered { provider_id, .. } => {
@@ -85,6 +88,7 @@ impl MessageCenterState {
             .retain(|id| self.messages.iter().any(|m| m.id() == *id));
     }
 
+    #[cfg(any(desktop, test))]
     fn merge_message(&mut self, incoming: CenterMessage) -> bool {
         let id = incoming.id();
         if self.messages.iter().any(|m| m.id() == id) {
@@ -188,6 +192,7 @@ fn changed(app: &AppHandle) {
     let _ = app.emit(CHANGED, ());
 }
 
+#[cfg(desktop)]
 pub(crate) fn record_update(app: &AppHandle, state: &AppState, message: CenterMessage) {
     if state.message_center.lock().unwrap().merge_message(message) {
         changed(app);

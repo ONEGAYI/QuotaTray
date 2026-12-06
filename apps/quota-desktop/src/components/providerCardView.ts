@@ -81,6 +81,19 @@ interface Input {
   nowMs?: number;
 }
 
+/** Rust 的结果表可携带启动快照；数据、时间和选窗 ID 必须来自同一份采样。 */
+export function cardSamples(outcome?: QueryOutcome, snapshot?: SnapshotEntry) {
+  if (outcome?.from_snapshot === true) {
+    return {
+      outcome: undefined,
+      snapshot: outcome.data && outcome.at != null
+        ? { data: outcome.data, at: outcome.at, tray_window_ids: outcome.tray_window_ids }
+        : snapshot,
+    };
+  }
+  return { outcome, snapshot };
+}
+
 /** `is_valid: false` 哨兵统一映射为 `invalid`（优先于 snapshot/stale/transient）。 */
 function findInvalidCardState(
   data: UsageData[] | null | undefined,

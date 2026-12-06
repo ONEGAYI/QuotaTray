@@ -5,8 +5,8 @@ use std::sync::{
 };
 
 use tauri::{
-    AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, Window, window::Color,
+    AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder,
+    Window, window::Color,
 };
 
 use crate::settings::{
@@ -20,13 +20,37 @@ use crate::state::AppState;
 pub(crate) const LABEL: &str = "main";
 
 #[derive(Default)]
+struct CloseCycle {
+    closing: bool,
+    reopen_requested: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct MainWindowLifecycle {
     allow_exit: AtomicBool,
+    close_cycle: Mutex<CloseCycle>,
     pending_instance_notice: AtomicBool,
     last_normal_state: Mutex<Option<MainWindowState>>,
 }
 
 impl MainWindowLifecycle {
+    fn begin_close(&self) -> bool {
+        !std::mem::replace(&mut self.close_cycle.lock().unwrap().closing, true)
+    }
+
+    fn defer_open(&self) -> bool {
+        let mut cycle = self.close_cycle.lock().unwrap();
+        if cycle.closing {
+            cycle.reopen_requested = true;
+        }
+        cycle.closing
+    }
+
+    fn finish_destroy(&self) -> bool {
+        std::mem::take(&mut *self.close_cycle.lock().unwrap()).reopen_requested
+            && !self.exit_allowed()
+    }
+
     fn request_exit(&self, exit: impl FnOnce()) {
         self.allow_exit.store(true, Ordering::Release);
         exit();
@@ -41,7 +65,8 @@ impl MainWindowLifecycle {
     }
 
     pub(crate) fn take_pending_instance_notice(&self) -> bool {
-        self.pending_instance_notice.swap(false, Ordering::AcqRel)
+        !self.close_cycle.lock().unwrap().closing
+            && self.pending_instance_notice.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn set_tab(&self, tab: String) {
@@ -103,12 +128,15 @@ fn client_size_for_outer(
 }
 
 /// 只从主线程的普通任务或 setup 调用，不在同步 WebView2 IPC 栈内建窗。
-pub(crate) fn ensure_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+pub(crate) fn ensure_main_window(app: &AppHandle) -> tauri::Result<()> {
+    if app.state::<MainWindowLifecycle>().defer_open() || exit_allowed(app) {
+        return Ok(());
+    }
     if let Some(window) = app.get_webview_window(LABEL) {
         window.show()?;
         window.unminimize()?;
         window.set_focus()?;
-        return Ok(window);
+        return Ok(());
     }
 
     let (dark, saved) = match app.try_state::<AppState>() {
@@ -160,7 +188,27 @@ pub(crate) fn ensure_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow
     }
     window.show()?;
     window.set_focus()?;
-    Ok(window)
+    if let Some(gate) = app.try_state::<crate::state::BootGate>() {
+        gate.on_open();
+    }
+    Ok(())
+}
+
+/// 在 RunEvent::WindowEvent::Destroyed 中调用：Tauri 此时已移除旧 label。
+pub(crate) fn destroyed(app: &AppHandle) {
+    if app.state::<MainWindowLifecycle>().finish_destroy() {
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let app = handle.clone();
+            if let Err(e) = handle.run_on_main_thread(move || {
+                if let Err(e) = ensure_main_window(&app) {
+                    log::warn!("关闭后重新打开主窗口失败：{e}");
+                }
+            }) {
+                log::warn!("调度主窗重开失败：{e}");
+            }
+        });
+    }
 }
 
 pub(crate) fn track_geometry(window: &Window) {
@@ -186,11 +234,16 @@ pub(crate) fn track_geometry(window: &Window) {
 
 /// 拖动和调整大小只更新内存。关闭时才合并到本机设置；磁盘出错仍释放窗口。
 pub(crate) fn save_on_close(window: &Window) {
+    let life = window.state::<MainWindowLifecycle>();
+    let first_close = life.begin_close();
     let Some(state) = window.try_state::<AppState>() else {
         return;
     };
+    crate::commands::flush_pending_reorder(window.app_handle(), &state);
+    if !first_close {
+        return;
+    }
     track_geometry(window);
-    let life = window.state::<MainWindowLifecycle>();
     let saved = life.last_normal_state.lock().unwrap().clone();
     if let Some(saved) = saved
         && let Err(e) = state
@@ -212,6 +265,22 @@ mod tests {
         let life = MainWindowLifecycle::default();
         assert!(!life.exit_allowed());
         life.request_exit(|| assert!(life.exit_allowed(), "调用运行时退出前必须已放行"));
+    }
+
+    #[test]
+    fn open_during_close_is_replayed_once_after_destroy() {
+        let life = MainWindowLifecycle::default();
+        assert!(life.begin_close());
+        assert!(!life.begin_close(), "重复关闭不得再写几何");
+        assert!(life.defer_open());
+        assert!(life.defer_open());
+        assert!(life.finish_destroy());
+        assert!(!life.defer_open());
+        assert!(!life.finish_destroy());
+        assert!(life.begin_close());
+        assert!(life.defer_open());
+        life.request_exit(|| {});
+        assert!(!life.finish_destroy(), "显式退出时绝不补开");
     }
 
     #[test]

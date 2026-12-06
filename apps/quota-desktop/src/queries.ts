@@ -104,7 +104,7 @@ export function useSettings() {
   });
 }
 
-/** 单条目轮询：默认 5 分钟，后台（托盘态）继续刷新。
+/** Android 前台单条目轮询：默认 5 分钟，后台刷新由 WorkManager 负责。
  * staleTime 对齐轮询周期：周期内的重挂载、窗口恢复聚焦、网络重连
  * 都不追加查询——刷新只由首次取数、轮询到点、手动刷新与条目变更/
  * 导入失效触发；周期外的恢复聚焦由框架默认 refetchOnWindowFocus
@@ -116,7 +116,7 @@ export function useProviderQuery(id: string, enabled: boolean, intervalMinutes: 
     queryFn: () => api.queryProvider(id),
     enabled,
     refetchInterval: enabled ? intervalMs : false,
-    refetchIntervalInBackground: true,
+    refetchIntervalInBackground: false,
     staleTime: intervalMs,
     // 错误双轨已在 QueryOutcome 内表达，不启用框架层重试
     retry: false,

@@ -35,6 +35,7 @@ import type { DragHandleProps } from "../useCardDragSort";
 import type { NativeMeta, ProviderEntry, QueryOutcome, SnapshotEntry } from "../types";
 import {
   canCopyError,
+  cardSamples,
   antigravityCliPath,
   antigravityQuerySource,
   deriveProviderCardState,
@@ -159,11 +160,9 @@ export const ProviderCard = memo(function ProviderCard({
     const timer = window.setTimeout(() => setFeedback(null), 4_000);
     return () => window.clearTimeout(timer);
   }, [feedback]);
-  const restored = backendPolling && outcome?.from_snapshot ? outcome : undefined;
   const view = deriveProviderCardState({
     enabled: entry.enabled,
-    outcome: backendPolling ? (restored ? undefined : outcome) : query.data,
-    snapshot: restored?.data && restored.at != null ? { data: restored.data, at: restored.at } : snapshot,
+    ...cardSamples(backendPolling ? outcome : query.data, snapshot),
     isFetching: fetching,
   });
   const configured = Boolean(entry.api_key_enc);

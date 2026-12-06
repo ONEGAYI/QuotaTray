@@ -1,7 +1,9 @@
 //! 每个启用条目独占一个等待循环。控制句柄只传递最新计划，不积压到点或刷新请求。
 #![cfg_attr(not(any(desktop, test)), allow(dead_code))]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::commands::{SourceFingerprint, source_fingerprint};
+use quota_core::ProviderEntry;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -118,35 +120,62 @@ impl PollWorker {
     }
 }
 
+struct Scheduled {
+    source: Arc<SourceFingerprint>,
+    tx: Control,
+}
+
 #[derive(Default)]
 pub(crate) struct PollScheduler {
-    entries: Mutex<HashMap<String, Control>>,
+    entries: Mutex<HashMap<String, Scheduled>>,
 }
 
 impl PollScheduler {
+    #[cfg(desktop)]
+    pub(crate) fn source(&self, id: &str) -> Option<Arc<SourceFingerprint>> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|p| p.source.clone())
+    }
+
     fn upsert(
         &self,
-        id: &str,
-        enabled: bool,
+        entry: &ProviderEntry,
         restart: bool,
         minutes: u32,
-        spawn: impl FnOnce(PollWorker),
+        spawn: impl FnOnce(PollWorker, Arc<SourceFingerprint>),
     ) {
         let mut entries = self.entries.lock().unwrap();
-        if !enabled {
-            entries.remove(id);
-        } else if restart || !entries.contains_key(id) {
+        let source = Arc::new(source_fingerprint(entry));
+        if !entry.enabled {
+            entries.remove(&entry.id);
+        } else if restart
+            || entries
+                .get(&entry.id)
+                .is_none_or(|prev| prev.source != source)
+        {
             let (tx, changes) = watch::channel(Plan {
                 interval: interval(minutes),
                 finished: None,
             });
             let tx = Arc::new(tx);
             let completion = Completion(Arc::downgrade(&tx));
-            entries.insert(id.to_owned(), tx);
-            spawn(PollWorker {
-                changes,
-                completion,
-            });
+            entries.insert(
+                entry.id.clone(),
+                Scheduled {
+                    source: source.clone(),
+                    tx,
+                },
+            );
+            spawn(
+                PollWorker {
+                    changes,
+                    completion,
+                },
+                source,
+            );
         }
     }
 
@@ -155,7 +184,7 @@ impl PollScheduler {
             .lock()
             .unwrap()
             .get(id)
-            .map(|tx| Completion(Arc::downgrade(tx)))
+            .map(|p| Completion(Arc::downgrade(&p.tx)))
     }
 
     pub(crate) fn remove(&self, id: &str) {
@@ -167,36 +196,53 @@ impl PollScheduler {
     }
 
     pub(crate) fn set_interval(&self, minutes: u32) {
-        for tx in self.entries.lock().unwrap().values() {
-            tx.send_modify(|plan| plan.interval = interval(minutes));
+        for p in self.entries.lock().unwrap().values() {
+            p.tx.send_modify(|plan| plan.interval = interval(minutes));
         }
     }
 
-    /// 调用者持配置写锁。先唤醒保留的任务并移除停用项，再为缺少的条目安排首查。
+    /// 对账与显式刷新共用同一轮差异计算；新计划自带首查，不能再唤醒一次。
     fn refresh_from_disk(
         &self,
         path: &std::path::Path,
-        mut start: impl FnMut(&str),
-    ) -> Result<(), quota_core::config::ConfigError> {
+        refresh: bool,
+        mut invalidate: impl FnMut(&str, bool),
+        mut start: impl FnMut(&ProviderEntry),
+    ) -> Result<bool, quota_core::config::ConfigError> {
         let cfg = quota_core::AppConfig::load(path)?;
-        let mut missing: HashSet<_> = cfg
+        let mut missing: HashMap<_, _> = cfg
             .providers
             .iter()
             .filter(|p| p.enabled)
-            .map(|p| p.id.as_str())
+            .map(|p| (p.id.as_str(), p))
             .collect();
-        self.entries.lock().unwrap().retain(|id, tx| {
-            let keep = missing.remove(id.as_str());
-            if keep {
-                tx.send_modify(|plan| plan.finished = None);
+        let mut retired = Vec::new();
+        self.entries.lock().unwrap().retain(|id, plan| {
+            if missing
+                .get(id.as_str())
+                .is_some_and(|p| source_fingerprint(p) == *plan.source)
+            {
+                missing.remove(id.as_str());
+                if refresh {
+                    plan.tx.send_modify(|plan| plan.finished = None);
+                }
+                true
+            } else {
+                let same_account = missing
+                    .get(id.as_str())
+                    .is_some_and(|p| plan.source.same_account(p));
+                retired.push((id.clone(), same_account));
+                false
             }
-            keep
         });
-        // 不持 entries 锁调用 start（sync_entry 自己会加锁）。新任务自带一次首查。
-        for id in missing {
-            start(id);
+        let changed = !retired.is_empty() || !missing.is_empty();
+        for (id, same_account) in retired {
+            invalidate(&id, same_account);
         }
-        Ok(())
+        for p in missing.into_values() {
+            start(p);
+        }
+        Ok(changed)
     }
 }
 
@@ -207,28 +253,26 @@ fn interval(minutes: u32) -> Duration {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop {
     use crate::state::AppState;
-    use quota_core::AppConfig;
+    use quota_core::{AppConfig, ProviderEntry};
     use tauri::{AppHandle, Manager};
 
     pub(crate) fn sync_entry(
         app: &AppHandle,
         state: &AppState,
-        id: &str,
-        enabled: bool,
+        entry: &ProviderEntry,
         restart: bool,
     ) {
         let settings = state.settings.read().unwrap();
         state.poll_scheduler.upsert(
-            id,
-            enabled,
+            entry,
             restart,
             settings.refresh_interval_minutes,
-            |worker| {
-                let (app, id) = (app.clone(), id.to_owned());
+            |worker, source| {
+                let (app, id) = (app.clone(), entry.id.clone());
                 tauri::async_runtime::spawn(worker.run(move || {
-                    let (app, id) = (app.clone(), id.clone());
+                    let (app, id, source) = (app.clone(), id.clone(), source.clone());
                     async move {
-                        let _ = crate::commands::refetch_and_store(&app, id).await;
+                        let _ = crate::commands::refetch_for_source(&app, id, Some(&source)).await;
                     }
                 }));
             },
@@ -241,30 +285,47 @@ mod desktop {
         match AppConfig::load(&state.paths.config()) {
             Ok(cfg) => {
                 for entry in cfg.providers {
-                    sync_entry(app, state, &entry.id, entry.enabled, false);
+                    sync_entry(app, state, &entry, false);
                 }
             }
             Err(e) => log::warn!("读取轮询配置失败：{e}"),
         }
     }
 
-    pub(crate) fn refresh_all_now(app: &AppHandle) {
+    pub(crate) fn sync_disk(app: &AppHandle, refresh: bool) {
         let state = app.state::<AppState>();
         let result = state.commit_guard.with_config_write(|| {
-            state
-                .poll_scheduler
-                .refresh_from_disk(&state.paths.config(), |id| {
-                    sync_entry(app, &state, id, true, false)
-                })
+            state.poll_scheduler.refresh_from_disk(
+                &state.paths.config(),
+                refresh,
+                |id, same_account| {
+                    let lock = state.commit_guard.tracker.entry_lock(id);
+                    let _entry = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    state.commit_guard.tracker.bump_entry_rev(id, same_account);
+                    state.results.write().unwrap().remove(id);
+                    if !same_account {
+                        crate::commands::clear_balance_alerts_for_entries(
+                            &state.paths.alert_state(),
+                            &[id],
+                        );
+                    }
+                },
+                |p| sync_entry(app, &state, p, false),
+            )
         });
-        if let Err(e) = result {
-            log::warn!("立即刷新读取轮询配置失败：{e}");
+        match result {
+            Ok(true) => {
+                crate::commands::after_state_change(app, &state);
+                let _ = tauri::Emitter::emit(app, "providers-changed", ());
+            }
+            Ok(false) => {}
+            Err(e) => log::warn!("读取轮询配置失败：{e}"),
         }
     }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(crate) use desktop::{refresh_all_now, reload, sync_entry};
+pub(crate) use desktop::{reload, sync_disk, sync_entry};
 
 #[cfg(test)]
 mod tests {
@@ -282,8 +343,23 @@ mod tests {
         work: u64,
         count: &Arc<AtomicUsize>,
     ) {
+        let entry = serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "kind":{"type":"native","provider":"deepseek"}, "enabled":enabled
+        }))
+        .unwrap();
+        plan_entry(s, &entry, new_source, minutes, work, count);
+    }
+
+    fn plan_entry(
+        s: &PollScheduler,
+        entry: &ProviderEntry,
+        restart: bool,
+        minutes: u32,
+        work: u64,
+        count: &Arc<AtomicUsize>,
+    ) {
         let count = count.clone();
-        s.upsert(id, enabled, new_source, minutes, |worker| {
+        s.upsert(entry, restart, minutes, |worker, _| {
             tokio::spawn(worker.run(move || {
                 count.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_secs(work))
@@ -316,8 +392,14 @@ mod tests {
             .map(|id| (id, Arc::new(AtomicUsize::new(0))))
             .into_iter()
             .collect::<HashMap<_, _>>();
-        let refresh =
-            || s.refresh_from_disk(&path, |id| plan(&s, id, true, false, 1, 1, &counts[id]));
+        let refresh = || {
+            s.refresh_from_disk(
+                &path,
+                true,
+                |_, _| {},
+                |p| plan_entry(&s, p, false, 1, 1, &counts[p.id.as_str()]),
+            )
+        };
         let calls = || {
             ["keep", "disabled", "removed", "enabled", "new"]
                 .map(|id| counts[id].load(Ordering::SeqCst))
@@ -357,6 +439,52 @@ mod tests {
         std::fs::write(&path, "{").unwrap();
         assert!(refresh().is_err());
         assert!(s.completion("new").is_some(), "读坏配置不能清掉已有任务");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hot_sync_replaces_only_changed_source_even_during_a_query() {
+        let path = std::env::temp_dir().join(format!("quota-source-{}.json", uuid::Uuid::new_v4()));
+        write_config(&path, &[("account", true)]);
+        let s = PollScheduler::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let invalidated = std::cell::RefCell::new(Vec::new());
+        let sync = |refresh| {
+            s.refresh_from_disk(
+                &path,
+                refresh,
+                |id, _| invalidated.borrow_mut().push(id.to_owned()),
+                |p| plan_entry(&s, p, false, 1, 20, &calls),
+            )
+            .unwrap()
+        };
+        sync(false);
+        step(1).await;
+        let mut cfg = quota_core::AppConfig::load(&path).unwrap();
+        cfg.providers[0].name = "只改名".into();
+        cfg.save(&path).unwrap();
+        sync(false);
+        step(1).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(invalidated.borrow().is_empty());
+        let old = s.completion("account").unwrap();
+        cfg.providers[0].api_key_enc = Some("v1:test-only".into());
+        cfg.save(&path).unwrap();
+        sync(true);
+        step(1).await;
+        assert!(!old.finish());
+        assert_eq!(*invalidated.borrow(), ["account"]);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "旧查询仍在途，新源首查一次，不额外唤醒"
+        );
+        step(20).await;
+        sync(false);
+        step(59).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        step(1).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         std::fs::remove_file(path).unwrap();
     }
 
@@ -415,7 +543,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("quota-poll-{}.json", uuid::Uuid::new_v4()));
         write_config(&path, &[("甲", true)]);
         let refresh = || {
-            s.refresh_from_disk(&path, |_| panic!("不应重建已有任务"))
+            s.refresh_from_disk(&path, true, |_, _| {}, |_| panic!("不应重建已有任务"))
                 .unwrap()
         };
         let n = Arc::new(AtomicUsize::new(0));
