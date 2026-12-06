@@ -13,6 +13,7 @@ import {
   resolveHoverProvider,
   resolveTrayWindow,
   resolveValidWindows,
+  shouldShowHoverSkeleton,
 } from "./hoverPanelView";
 
 function provider(id: string, enabled = true): ProviderEntry {
@@ -62,6 +63,39 @@ describe("isCompactViewport", () => {
     expect(isCompactViewport(399)).toBe(true);
     expect(isCompactViewport(260)).toBe(true);
     expect(isCompactViewport(Number.NaN)).toBe(false);
+  });
+});
+
+describe("shouldShowHoverSkeleton（首轮账户、设置与快照）", () => {
+  const pending = { data: undefined, isPending: true, isError: false };
+  const providers = { data: [provider("active")], isPending: false, isError: false };
+  const settings = { data: { hover_panel_mode: "multi" }, isPending: false, isError: false };
+  const failed = { data: undefined, isPending: false, isError: true };
+  const snapshots = { data: {}, isPending: false, isError: false };
+
+  it("首次缺少任一项均等待；可显示的实时结果可代替尚未返回的快照", () => {
+    expect(shouldShowHoverSkeleton(pending, pending, pending)).toBe(true);
+    expect(shouldShowHoverSkeleton(providers, pending, snapshots)).toBe(true);
+    expect(shouldShowHoverSkeleton(pending, settings, snapshots)).toBe(true);
+    expect(shouldShowHoverSkeleton(providers, settings, pending)).toBe(true);
+    expect(shouldShowHoverSkeleton(providers, settings, pending, true)).toBe(false);
+  });
+
+  it("空账户列表也是已到达的数据，后台刷新不覆盖内容", () => {
+    const refetching = { ...providers, isFetching: true };
+    for (const data of [[], [provider("off", false)]]) {
+      expect(shouldShowHoverSkeleton({ ...providers, data }, pending, pending)).toBe(false);
+    }
+    expect(shouldShowHoverSkeleton(providers, settings, snapshots)).toBe(false);
+    expect(shouldShowHoverSkeleton(refetching, settings, { ...snapshots, isPending: true })).toBe(false);
+    expect(shouldShowHoverSkeleton({ ...pending, isPending: false }, settings, snapshots)).toBe(false);
+  });
+
+  it("配置错误可直接显示；仅快照出错时先等账户列表", () => {
+    expect(shouldShowHoverSkeleton(failed, pending, pending)).toBe(false);
+    expect(shouldShowHoverSkeleton(pending, failed, pending)).toBe(false);
+    expect(shouldShowHoverSkeleton(pending, settings, failed)).toBe(true);
+    expect(shouldShowHoverSkeleton(providers, settings, failed)).toBe(false);
   });
 });
 

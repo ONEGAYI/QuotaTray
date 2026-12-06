@@ -7,6 +7,13 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(not(any(desktop, test)), allow(dead_code))]
+#[path = "window_geometry.rs"]
+pub(crate) mod window_geometry;
+pub use window_geometry::MainWindowState;
+
+type DiskSettings = serde_json::Map<String, serde_json::Value>;
+
 /// 应用设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -93,6 +100,13 @@ pub struct Settings {
     /// 迁移包。
     #[serde(default)]
     pub usage_marker_lines: Option<Vec<u64>>,
+    /// 主窗口正常态几何、最大化意图和页签；仅存本机，不随配置迁移。
+    #[serde(
+        default,
+        deserialize_with = "window_geometry::deserialize_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub main_window_state: Option<MainWindowState>,
 }
 
 /// 定位线上限：与前端 `usageChartView.ts` 的 `USAGE_MARKER_LIMIT` 同值，
@@ -180,6 +194,7 @@ impl Default for Settings {
             background_refresh_interval_minutes: default_background_interval(),
             usage_comparison_series: None,
             usage_marker_lines: None,
+            main_window_state: None,
             auto_update_pricing_catalog: default_true(),
         }
     }
@@ -278,6 +293,13 @@ impl Settings {
             }
             self.usage_marker_lines = Some(cleaned);
         }
+        if let Some(state) = &mut self.main_window_state {
+            window_geometry::sanitize_main_window_state(state);
+        }
+    }
+
+    pub(crate) fn proxy_route(&self) -> (Option<&str>, Option<u16>) {
+        (self.update_proxy_host.as_deref(), self.update_proxy_port)
     }
 
     /// 加载设置；文件缺失或损坏返回默认值（非关键数据，容错优先）。
@@ -312,22 +334,171 @@ impl Settings {
         }
     }
 
-    /// 原子保存（tmp + rename，与 core AppConfig 同一模式）。
-    /// tmp 名含进程内递增序号：同进程并发保存（多查询同时触发收尾）不互踩。
-    pub fn save(&self, path: &Path) -> Result<(), std::io::Error> {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
+    /// 原生菜单只拥有显示目标；成功落盘后才更新本会话的镜像。
+    #[cfg(desktop)]
+    pub(crate) fn save_tray_target(
+        &mut self,
+        path: &Path,
+        target: Option<String>,
+    ) -> std::io::Result<()> {
+        self.edit_disk(path, |disk| {
+            disk.insert("tray_icon_entry_id".into(), serde_json::to_value(&target)?);
+            Ok(())
+        })?;
+        self.tray_icon_entry_id = target;
+        Ok(())
+    }
+
+    /// 关闭窗口不应以过期快照重写其他设置（包括新版 CLI 写入的未知字段）。
+    /// 文件不可读时保留原件；本会话仍可从内存恢复位置。
+    #[cfg(desktop)]
+    pub(crate) fn remember_main_window(
+        &mut self,
+        path: &Path,
+        saved: MainWindowState,
+    ) -> std::io::Result<()> {
+        self.main_window_state = Some(saved);
+        self.edit_disk(path, |disk| {
+            disk.insert(
+                "main_window_state".into(),
+                serde_json::to_value(&self.main_window_state)?,
+            );
+            Ok(())
+        })
+    }
+
+    pub(crate) fn update_comparison_series(
+        &mut self,
+        path: &Path,
+        edit: impl FnOnce(
+            Option<Vec<quota_core::UsageComparisonSeries>>,
+        ) -> Option<Vec<quota_core::UsageComparisonSeries>>,
+    ) -> std::io::Result<()> {
+        self.edit_series_key(path, |old| {
+            let local = old.map(serde_json::from_value).transpose()?.flatten();
+            Ok(edit(local))
+        })
+    }
+
+    pub(crate) fn replace_comparison_series(
+        &mut self,
+        path: &Path,
+        rows: Option<Vec<quota_core::UsageComparisonSeries>>,
+    ) -> std::io::Result<()> {
+        self.edit_series_key(path, |_| Ok(rows))
+    }
+
+    fn edit_series_key(
+        &mut self,
+        path: &Path,
+        edit: impl FnOnce(
+            Option<serde_json::Value>,
+        ) -> std::io::Result<Option<Vec<quota_core::UsageComparisonSeries>>>,
+    ) -> std::io::Result<()> {
+        const KEY: &str = "usage_comparison_series";
+        self.usage_comparison_series = self.edit_disk(path, |disk| {
+            let next = edit(disk.remove(KEY))?.map(quota_core::sanitize_usage_comparison_series);
+            if let Some(rows) = &next {
+                disk.insert(KEY.into(), serde_json::to_value(rows)?);
+            }
+            Ok(next)
         })?;
         Ok(())
     }
+
+    pub(crate) fn save_last_check(&mut self, path: &Path, now: u64) -> std::io::Result<()> {
+        self.edit_disk(path, |disk| {
+            disk.insert("update_last_check".into(), now.into());
+            Ok(())
+        })?;
+        self.update_last_check = Some(now);
+        Ok(())
+    }
+
+    /// 已有文件只改所属字段。只有文件不存在时才以会话设置为初始值。
+    fn edit_disk<T>(
+        &self,
+        path: &Path,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let mut disk = self.read_object(path)?;
+        let result = edit(&mut disk)?;
+        save_json(path, &disk)?;
+        Ok(result)
+    }
+
+    fn read_object(&self, path: &Path) -> std::io::Result<DiskSettings> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.disk_object(),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 写设置前读取原对象；将被整体替换的旧组合不参与类型解析。
+    pub(crate) fn for_edit(
+        &self,
+        path: &Path,
+        replaces_series: bool,
+    ) -> std::io::Result<(Self, DiskSettings)> {
+        let mut disk = self.read_object(path)?;
+        if replaces_series {
+            disk.remove("usage_comparison_series");
+        }
+        let mut value = serde_json::Value::Object(disk);
+        migrate_legacy_low_balance_threshold(&mut value);
+        let settings = Self::deserialize(&value)?;
+        let serde_json::Value::Object(disk) = value else {
+            unreachable!()
+        };
+        Ok((settings, disk))
+    }
+
+    pub(crate) fn save_merged(&self, path: &Path, mut disk: DiskSettings) -> std::io::Result<()> {
+        // 这两项允许缺键；不能把较早的可选值遗留在合并结果里。
+        disk.remove("usage_comparison_series");
+        disk.remove("main_window_state");
+        disk.extend(self.disk_object()?);
+        save_json(path, &disk)
+    }
+
+    pub(crate) fn rollback_autostart(&mut self, path: &Path, old: bool) -> std::io::Result<()> {
+        self.autostart = old;
+        self.edit_disk(path, |disk| {
+            disk.insert("autostart".into(), old.into());
+            Ok(())
+        })
+    }
+
+    // IPC 仍返回可空字段；磁盘上未初始化的组合必须缺键，供旧版 CLI 读取。
+    fn disk_object(&self) -> std::io::Result<serde_json::Map<String, serde_json::Value>> {
+        let mut disk: serde_json::Map<_, _> = serde_json::from_value(serde_json::to_value(self)?)?;
+        if self.usage_comparison_series.is_none() {
+            disk.remove("usage_comparison_series");
+        }
+        Ok(disk)
+    }
+
+    #[cfg(test)]
+    pub fn save(&self, path: &Path) -> Result<(), std::io::Error> {
+        save_json(path, &self.disk_object()?)
+    }
+}
+
+/// 原子保存（tmp + rename）；tmp 名含进程内递增序号，独立写入不互踩。
+fn save_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
 }
 
 /// 旧版低余额阈值字段名（已用语义，≥ 触发；T-21 前的 settings.json）。
@@ -398,7 +569,87 @@ mod tests {
         p
     }
 
+    /// 有记忆时，读取只清理坏几何和未知页签。
+    #[test]
+    fn main_window_state_load_sanitizes_without_losing_other_settings() {
+        let path = temp_path("main-window-state");
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","main_window_state":{"x":-32000,"y":10,"width":900,"height":700,"maximized":true,"last_tab":"typo"}}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap()["main_window_state"],
+            serde_json::json!({"width":900,"height":700,"maximized":true,"last_tab":"accounts"})
+        );
+    }
+
+    #[test]
+    fn round2_bad_geometry_isolated_from_theme_language_and_proxy() {
+        let json = r#"{"main_window_state":{"width":-1},"theme":"dark","language":"en","update_proxy_host":"localhost","update_proxy_port":7890}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.main_window_state, None);
+        assert_eq!((s.theme.as_str(), s.language.as_str()), ("dark", "en"));
+        assert_eq!(
+            (s.update_proxy_host.as_deref(), s.update_proxy_port),
+            (Some("localhost"), Some(7890))
+        );
+    }
+
+    #[test]
+    fn round3_only_objects_can_describe_window_geometry() {
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!([1, 2, 3, 4, false, "usage"]),
+            serde_json::json!(7),
+            serde_json::json!("pos"),
+            serde_json::Value::Null,
+        ] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "main_window_state": invalid, "theme":"dark"
+            }))
+            .unwrap();
+            assert!(settings.main_window_state.is_none(), "{invalid}");
+            assert_eq!(settings.theme, "dark");
+        }
+    }
+
+    #[test]
+    fn main_window_state_defaults_missing_tab_without_inventing_geometry() {
+        let settings: Settings = serde_json::from_str(r#"{"main_window_state":{}}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(settings).unwrap()["main_window_state"],
+            serde_json::json!({"maximized": false, "last_tab": "accounts"})
+        );
+    }
+
     /// 契约：保存后加载 roundtrip 无损（含 M4 字段）。
+    #[cfg(desktop)]
+    #[test]
+    fn round4_tray_target_changes_only_its_own_json_key() {
+        let path = temp_path("r4-tray");
+        let disk = serde_json::json!({"usage_comparison_series":[{"provider_id":"cli","window_key":"w0","color_slot":0}],"foreign":7});
+        std::fs::write(&path, disk.to_string()).unwrap();
+        let mut settings = Settings::default();
+        settings
+            .save_tray_target(&path, Some("next".into()))
+            .unwrap();
+        let mut next: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            next.as_object_mut().unwrap().remove("tray_icon_entry_id"),
+            Some("next".into())
+        );
+        assert_eq!(next, disk);
+        std::fs::write(&path, "{").unwrap();
+        assert!(settings.save_tray_target(&path, None).is_err());
+        assert_eq!(settings.tray_icon_entry_id.as_deref(), Some("next"));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn save_load_roundtrip() {
         let path = temp_path("roundtrip");
@@ -428,6 +679,14 @@ mod tests {
                 metric: None,
             }]),
             usage_marker_lines: Some(vec![1_700_000_000_000, 1_700_086_000_000]),
+            main_window_state: Some(MainWindowState {
+                x: Some(-1100),
+                y: Some(64),
+                width: Some(920),
+                height: Some(680),
+                maximized: true,
+                last_tab: "usage".into(),
+            }),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s, "完整设置 roundtrip 无损");
@@ -479,6 +738,7 @@ mod tests {
             "旧版/首次运行等待前端自动初始化"
         );
         assert_eq!(s.usage_marker_lines, None, "默认没有定位线");
+        assert_eq!(s.main_window_state, None, "首次启动没有窗口记忆");
     }
 
     /// 契约：悬停面板模式只接受 multi/single，手改文件的未知值回落 multi。
@@ -637,6 +897,14 @@ mod tests {
         );
         assert_eq!(s.background_refresh_interval_minutes, 30);
         assert_eq!(s.usage_marker_lines, None, "老版本配置缺定位线字段回退默认");
+        assert_eq!(s.main_window_state, None);
+        assert!(
+            serde_json::to_value(&s)
+                .unwrap()
+                .get("main_window_state")
+                .is_none(),
+            "保存旧设置不凭空写入窗口记忆"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -686,6 +954,7 @@ mod tests {
             background_refresh_interval_minutes: 9999,
             usage_comparison_series: None,
             usage_marker_lines: None,
+            main_window_state: None,
         };
         s.sanitize();
         assert_eq!(s.refresh_interval_minutes, 1);

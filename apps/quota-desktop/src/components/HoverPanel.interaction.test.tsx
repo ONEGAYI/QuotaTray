@@ -23,6 +23,7 @@ const ctx = vi.hoisted(() => ({
 const apiMock = vi.hoisted(() => ({
   hideHoverPanel: vi.fn(async () => {}),
   setHoverPanelPointerInside: vi.fn(async () => {}),
+  setHoverPanelBusy: vi.fn(async (_busy: boolean) => {}),
   openMainWindow: vi.fn(async () => {}),
   queryProvider: vi.fn(async (id: string): Promise<QueryOutcome> => {
     if (ctx.queryOutcome) return ctx.queryOutcome(id);
@@ -70,6 +71,7 @@ vi.mock("../theme", () => ({
 }));
 vi.mock("../queries", () => ({
   useProviderStateEvents: () => {},
+  useQueryingProviders: () => new Set<string>(),
   useRefreshNow: () => {},
   useHoverPanelShown: () => {},
   useHoverPanelHidden: () => {},
@@ -118,6 +120,7 @@ beforeEach(() => {
   apiMock.hideHoverPanel.mockClear();
   apiMock.patchSettings.mockClear();
   apiMock.queryProvider.mockClear();
+  apiMock.setHoverPanelBusy.mockClear();
   apiMock.setProviderTrayWindow.mockReset();
   apiMock.setProviderTrayWindow.mockResolvedValue(undefined);
 });
@@ -253,6 +256,70 @@ describe("显示目标切换（on/off 环）", () => {
 });
 
 describe("刷新（T-31）", () => {
+  it("空闲新文档主动复位；刷新中离开文档也通知原生清忙", async () => {
+    let finish!: () => void;
+    ctx.queryOutcome = () => new Promise(resolve => { finish = () => resolve({ ok: true, data: [], error: null, at }); });
+    let view = render(<HoverPanel />);
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenLastCalledWith(false));
+    view.unmount();
+    apiMock.setHoverPanelBusy.mockClear();
+    view = render(<HoverPanel />);
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenCalledExactlyOnceWith(false));
+    fireEvent.click(rowButton("账户乙"));
+    fireEvent.click(within(drawer()).getByLabelText("刷新"));
+    await waitFor(() => expect(finish).toBeTypeOf("function"));
+    fireEvent(window, new Event("beforeunload"));
+    expect(apiMock.setHoverPanelBusy).toHaveBeenLastCalledWith(false);
+    await act(async () => finish());
+    view.unmount();
+  });
+
+  it.each(["全部", "单条"])("%s刷新：最后一个 IPC 完成前一直通知后端保活", async (scope) => {
+    const replies: (() => void)[] = [];
+    ctx.queryOutcome = () => new Promise((resolve) => {
+      replies.push(() => resolve({ ok: true, data: [], error: null, at }));
+    });
+    render(<HoverPanel />);
+    if (scope === "单条") {
+      fireEvent.click(rowButton("账户乙"));
+      fireEvent.click(within(drawer()).getByLabelText("刷新"));
+    } else {
+      fireEvent.click(screen.getByLabelText("刷新"));
+    }
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenLastCalledWith(true));
+    const busyCalls = apiMock.setHoverPanelBusy.mock.calls.length;
+    await act(async () => replies.shift()!());
+    if (scope === "全部") {
+      await waitFor(() => expect(apiMock.queryProvider).toHaveBeenCalledTimes(2));
+      expect(apiMock.setHoverPanelBusy).toHaveBeenCalledTimes(busyCalls);
+      await act(async () => replies.shift()!());
+    }
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenLastCalledWith(false));
+  });
+
+  it("重叠的全刷和单刷共享忙态回执，最后一个查询结束才释放", async () => {
+    let ready!: () => void;
+    const replies: (() => void)[] = [];
+    ctx.queryOutcome = () => new Promise(resolve => replies.push(() => resolve({ok:true, data:[], at, error:null})));
+    render(<HoverPanel />);
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenCalledWith(false));
+    apiMock.setHoverPanelBusy.mockClear().mockImplementationOnce(() => new Promise(resolve => { ready = resolve; }));
+    fireEvent.click(rowButton("账户乙"));
+    const all = document.querySelector<HTMLButtonElement>(".qt-hover-actions button")!;
+    const one = within(drawer()).getByLabelText("刷新");
+    act(() => { all.click(); one.click(); });
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenCalledWith(true));
+    expect(apiMock.queryProvider).not.toHaveBeenCalled();
+    await act(async () => ready());
+    await waitFor(() => expect(replies).toHaveLength(2));
+    await act(async () => replies[1]());
+    expect(apiMock.setHoverPanelBusy.mock.calls).toEqual([[true]]);
+    await act(async () => replies[0]());
+    await waitFor(() => expect(replies).toHaveLength(3));
+    await act(async () => replies[2]());
+    await waitFor(() => expect(apiMock.setHoverPanelBusy.mock.calls).toEqual([[true],[false]]));
+  });
+
   it("头部全量刷新串行调用全部启用条目，失败汇总带账户名", async () => {
     ctx.queryOutcome = async (id) =>
       id === "b"

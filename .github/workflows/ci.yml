@@ -75,6 +75,7 @@ jobs:
           pnpm test:edit-style
           pnpm test:settings-style
           pnpm test:hover-style
+          pnpm test:skeleton-style
           pnpm test:avatar-style
           pnpm test:dev
       - name: Lint
@@ -83,6 +84,8 @@ jobs:
         run: pnpm test
       - name: 构建（tsc + vite）
         run: pnpm build
+      - name: 检查构建产物的代码拆分
+        run: pnpm test:code-splitting
 
   android-preview:
     runs-on: ubuntu-latest

@@ -1,7 +1,26 @@
 export type RuntimePlatform = "desktop" | "android";
 
+const LANGUAGE_PREFERENCE = "quotatray.language";
+
+export function resolveUiLang(setting?: string): "en" | "zh" {
+  if (setting === "zh" || setting === "en") return setting;
+  return navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
+}
+
+export function initialLanguage() {
+  let preference: string | undefined;
+  try { preference = localStorage.getItem(LANGUAGE_PREFERENCE) ?? undefined; } catch { /* 存储受限时跟随系统。 */ }
+  return resolveUiLang(preference);
+}
+
+export function rememberLanguage(setting: string) {
+  try { localStorage.setItem(LANGUAGE_PREFERENCE, setting); } catch { /* 本次选择仍生效。 */ }
+}
+
 export interface RuntimeUiPolicy {
   mobile: boolean;
+  /** 桌面由 Rust 常驻轮询；Android 仍由可见卡片与后台 Worker 分工。 */
+  backendPolling: boolean;
   hover: boolean;
   titleBar: boolean;
   tray: boolean;
@@ -23,6 +42,7 @@ export function runtimeUiPolicy(platform: RuntimePlatform): RuntimeUiPolicy {
   const mobile = platform === "android";
   return {
     mobile,
+    backendPolling: !mobile,
     hover: !mobile,
     titleBar: !mobile,
     tray: !mobile,

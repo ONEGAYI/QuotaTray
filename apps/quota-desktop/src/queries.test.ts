@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import { focusManager, onlineManager, QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type PropsWithChildren } from "react";
@@ -14,14 +14,19 @@ import {
   invalidateHoverPanelCaches,
   invalidateProviderCaches,
   useGithubAuthStatus,
+  useHistories,
+  useHistory,
   useProviderQuery,
+  useProviderStateEvents,
+  useProviderStates,
+  useQueryingProviders,
   useProviders,
 } from "./queries";
 import type { GithubAuthStatus, QueryOutcome } from "./types";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("./api", () => ({
-  api: { listProviders: vi.fn(), queryProvider: vi.fn(), getGithubAuthStatus: vi.fn() },
+  api: { listProviders: vi.fn(), queryProvider: vi.fn(), getProviderStates: vi.fn(), getQueryingProviders: vi.fn(), getGithubAuthStatus: vi.fn(), getHistory: vi.fn() },
 }));
 
 describe("Provider 跨窗口变更事件", () => {
@@ -103,19 +108,23 @@ describe("Provider 跨窗口变更事件", () => {
     ]);
   });
 
-  it("头像变更只刷新列表，不打断正在等待的额度查询", async () => {
+  it.each([
+    ["provider-avatar-changed", "p1"],
+    ["providers-changed", { listOnly: true }],
+  ] as const)("%s 展示变更只刷新列表，不动快照和额度查询", async (name, payload) => {
     const qc = new QueryClient();
     const queryProvider = vi.fn(() => new Promise<number>(() => {}));
     const observer = new QueryObserver(qc, { queryKey: ["provider", "p1"], queryFn: queryProvider });
     const unsubscribe = observer.subscribe(() => {});
     let notifyAvatarChanged = () => {};
     vi.mocked(listen).mockImplementation(async (event, handler) => {
-      if (event === "provider-avatar-changed") {
-        notifyAvatarChanged = () => handler({ event, id: 1, payload: "p1" });
+      if (event === name) {
+        notifyAvatarChanged = () => handler({ event, id: 1, payload });
       }
       return () => {};
     });
-    vi.mocked(api.listProviders).mockResolvedValue([]);
+    vi.mocked(api.listProviders).mockClear().mockResolvedValue([]);
+    const invalidate = vi.spyOn(qc, "invalidateQueries");
     const { result, unmount } = renderHook(() => useProviders(), {
       wrapper: ({ children }: PropsWithChildren) => createElement(QueryClientProvider, { client: qc }, children),
     });
@@ -123,6 +132,7 @@ describe("Provider 跨窗口变更事件", () => {
     try {
       await waitFor(() => expect(result.current.isSuccess).toBe(true));
       act(notifyAvatarChanged);
+      expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).toEqual([["providers"]]);
       await waitFor(() => expect(api.listProviders).toHaveBeenCalledTimes(2));
       expect(queryProvider).toHaveBeenCalledTimes(1);
     } finally {
@@ -159,13 +169,107 @@ describe("标题栏显示设置缓存失效", () => {
 });
 
 describe("历史查询滚动时间窗", () => {
+  it("整页历史卸载后保留一分钟，随即回收", async () => {
+    vi.useFakeTimers();
+    const qc = new QueryClient();
+    const ids = ["p1"];
+    const span = 30 * 86_400_000;
+    const key = ["history", ids[0], span];
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(api.getHistory).mockResolvedValue([]);
+    const view = renderHook(() => useHistories(ids, span), {
+      wrapper: ({ children }: PropsWithChildren) => createElement(QueryClientProvider, { client: qc }, children),
+    });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      view.unmount();
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(qc.getQueryData(key)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(qc.getQueryState(key)).toBeUndefined();
+    } finally {
+      qc.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it("每次查询都按当下时刻计算范围下界", () => {
     expect(historyFromNow(7_000, 20_000)).toBe(13_000);
     expect(historyFromNow(7_000, 5_000)).toBe(0);
   });
 });
 
-describe("单条目轮询的计时语义", () => {
+it("离线历史与结果读取完成，Android 平台 HTTP 轮询仍为 paused", async () => {
+  const qc = new QueryClient();
+  vi.mocked(listen).mockResolvedValue(() => {});
+  vi.mocked(api.getHistory).mockResolvedValue([]);
+  vi.mocked(api.getProviderStates).mockResolvedValue({});
+  vi.mocked(api.queryProvider).mockClear();
+  onlineManager.setOnline(false);
+  const ids = ["comparison"];
+  const view = renderHook(() => ({
+    local: [useHistory("single", 1000), ...useHistories(ids, 1000), useProviderStates()],
+    remote: useProviderQuery("android", true, 5),
+  }), { wrapper: ({children}: PropsWithChildren) => createElement(QueryClientProvider, {client: qc}, children) });
+  try {
+    await waitFor(() => expect(view.result.current.local.every(q => q.isSuccess && q.fetchStatus === "idle")).toBe(true));
+    expect(view.result.current.remote.fetchStatus).toBe("paused");
+    expect(api.queryProvider).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    qc.clear();
+    onlineManager.setOnline(true);
+  }
+});
+
+describe("桌面在途集合", () => {
+  it("结果首读期间完成的首查不会被旧的只读回执覆盖", async () => {
+    const client = new QueryClient();
+    let notify!: () => void;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      notify = () => handler({ event, id: 1, payload: "p" });
+      return () => {};
+    });
+    let finishOld!: (v: Record<string, QueryOutcome>) => void;
+    const current = { p: { ok: true, at: 10, data: [], error: null } };
+    vi.mocked(api.getProviderStates).mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; })).mockResolvedValue(current);
+    const view = renderHook(() => useProviderStates(useProviderStateEvents(true)), {
+      wrapper: ({ children }: PropsWithChildren) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await waitFor(() => expect(finishOld).toBeDefined());
+      await act(async () => { notify(); finishOld({}); });
+      await waitFor(() => expect(view.result.current.data).toEqual(current));
+    } finally {
+      view.unmount();
+      client.clear();
+    }
+  });
+
+  it("先订阅再同步，初始回执不能抹掉途中收到的开始和结束事件", async () => {
+    let emit!: (id: string, querying: boolean) => void;
+    const stop = vi.fn();
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      expect(event).toBe("provider-querying-changed");
+      emit = (id, querying) => handler({ event, id: 1, payload: { id, querying } });
+      return stop;
+    });
+    let resolve!: (ids: string[]) => void;
+    vi.mocked(api.getQueryingProviders).mockImplementation(() => new Promise((done) => { resolve = done; }));
+    const view = renderHook(({ enabled }) => useQueryingProviders(enabled), { initialProps: { enabled: false } });
+    expect(api.getQueryingProviders).not.toHaveBeenCalled();
+    view.rerender({ enabled: true });
+    await waitFor(() => expect(api.getQueryingProviders).toHaveBeenCalledOnce());
+    await act(async () => { emit("乙", true); emit("甲", false); resolve(["甲", "丙"]); });
+    expect(view.result.current).toEqual(new Set(["乙", "丙"]));
+    act(() => emit("乙", false));
+    expect(view.result.current).toEqual(new Set(["丙"]));
+    view.unmount();
+    await waitFor(() => expect(stop).toHaveBeenCalledOnce());
+  });
+});
+
+describe("Android 单条目轮询的计时语义", () => {
   const MINUTE = 60_000;
   const okOutcome: QueryOutcome = {
     ok: true,
@@ -218,6 +322,21 @@ describe("单条目轮询的计时语义", () => {
       await vi.advanceTimersByTimeAsync(ms);
     });
   };
+
+  it("Android 隐藏后不再发起卡片轮询，回到前台才补查", async () => {
+    vi.useFakeTimers();
+    const mounted = mountProviderQuery(1);
+    try {
+      await advance(0);
+      act(() => focusManager.setFocused(false));
+      await advance(3 * MINUTE);
+      expect(mounted.calledAt).toEqual([0]);
+      await act(async () => focusManager.setFocused(true));
+      expect(mounted.calledAt).toEqual([0, 3 * MINUTE]);
+    } finally {
+      mounted.unmount(); mounted.qc.clear(); focusManager.setFocused(undefined); vi.useRealTimers();
+    }
+  });
 
   it.each(["成功", "业务失败", "IPC 拒绝（超时）"] as const)(
     "上一次查询以「%s」结束后才重新计时；在途期间到点的轮询并入在途查询",

@@ -466,8 +466,10 @@ pub fn rebuild(app: &AppHandle, state: &AppState) {
 /// 配置读盘失败返回 None——调用方应保留既有菜单而非构建空菜单
 /// （读盘失败 ≠ 无供应商，清空会误导用户）。
 fn snapshot_views(state: &AppState) -> Option<(AppConfig, HashMap<String, EntryState>, Settings)> {
-    let cfg = AppConfig::load(&state.paths.config()).ok()?;
-    let results = state.results.read().unwrap().clone();
+    let cfg = state.load_config().ok()?;
+    let results = AppState::matching_results(&cfg, &state.results.read().unwrap())
+        .map(|(id, sample)| (id.clone(), sample.clone()))
+        .collect();
     let settings = state.settings.read().unwrap().clone();
     Some((cfg, results, settings))
 }
@@ -685,13 +687,15 @@ fn build_icon_source_submenu(
 /// 磁盘/内存/UI 三方不分裂）。
 fn set_icon_entry(app: &AppHandle, id: Option<String>) {
     let state = app.state::<AppState>();
-    let mut updated = state.settings.read().unwrap().clone();
-    updated.tray_icon_entry_id = id;
-    if let Err(e) = updated.save(&state.paths.settings()) {
+    if let Err(e) = state
+        .settings
+        .write()
+        .unwrap()
+        .save_tray_target(&state.paths.settings(), id)
+    {
         eprintln!("图标显示设置写入失败：{e}");
         return;
     }
-    *state.settings.write().unwrap() = updated; // 写锁即取即释，rebuild 内部读不冲突
     rebuild(app, &state);
 }
 
@@ -703,7 +707,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             if let Some(tray) = app.tray_by_id(TRAY_ID) {
                 let _ = tray.set_visible(false);
             }
-            app.exit(0);
+            crate::main_window::request_app_exit(app);
         }
         _ => {
             if id == ICON_SRC_AUTO_ID {
@@ -733,22 +737,24 @@ fn handle_tray_event(app: &AppHandle, event: &TrayIconEvent) {
         TrayIconEvent::Leave { .. } => crate::hover_panel::tray_leave(app),
         // Windows 上游偶发漏发 Leave 后，下一次经过图标只会收到 Move；
         // 本地状态已隐藏/离开时将其作为恢复性 Enter（同样只管浮层）。
-        TrayIconEvent::Move { rect, .. } if crate::hover_panel::tray_move(app, *rect) => {}
+        TrayIconEvent::Move { rect, .. } => crate::hover_panel::tray_move(app, *rect),
         _ => {}
     }
 }
 
 fn emit_refresh(app: &AppHandle) {
-    let _ = app.emit("refresh-now", ());
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::poll_sched::sync_disk(&app, true);
+        let _ = app.emit("refresh-now", ());
+    });
 }
 
 /// 显示并聚焦主窗口（托盘左键 / 单实例回调 / 菜单项共用）。
 pub fn show_main(app: &AppHandle) {
     crate::hover_panel::hide(app);
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
+    if let Err(e) = crate::main_window::ensure_main_window(app) {
+        log::warn!("打开主窗口失败：{e}");
     }
 }
 

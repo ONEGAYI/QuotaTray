@@ -64,7 +64,7 @@ import { ClearConfigDialog } from "./ClearConfigDialog";
 import { GithubAuthSection } from "./GithubAuthSection";
 import { TransferExportDialog } from "./TransferExportDialog";
 import { TransferImportDialog } from "./TransferImportDialog";
-import { Button, DialogShell, SettingRow, Switch } from "./ui";
+import { Button, DialogBody, SettingRow, Switch } from "./ui";
 
 interface Props {
   open: boolean;
@@ -363,6 +363,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   }, []);
 
   const save = useMutation({
+    networkMode: "always",
     mutationFn: (value: Settings) => api.saveSettings(value),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["settings"] });
@@ -398,6 +399,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
 
   /** Android：以系统安装器打开已保存的 APK；false = 无安装器降级引导。 */
   const openApk = useMutation({
+    networkMode: "always",
     mutationFn: api.openDownloadedApk,
     onSuccess: (dispatched) => {
       if (!dispatched) setInstallFallback(true);
@@ -405,6 +407,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   });
 
   const install = useMutation({
+    networkMode: "always",
     mutationFn: api.installUpdate,
     // 文件丢失等失败场景后端已清记录：刷新状态让按钮回到「下载安装包」
     onError: () => void qc.invalidateQueries({ queryKey: ["update-state"] }),
@@ -418,6 +421,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   });
 
   const cancelGithubOauth = useMutation({
+    networkMode: "always",
     mutationFn: api.cancelGithubOauth,
     onSuccess: (next) => {
       qc.setQueryData(["github-auth-status"], next);
@@ -425,6 +429,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   });
 
   const logoutGithubOauth = useMutation({
+    networkMode: "always",
     mutationFn: api.logoutGithubOauth,
     onSuccess: (next) => {
       qc.setQueryData(["github-auth-status"], next);
@@ -459,12 +464,14 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
    * 不设 staleTime——用户可能经「去系统设置」手动改权限，返回应用后
    * （visibilitychange invalidate + 对话框重开）必须能取到新值。 */
   const notificationPermission = useQuery({
+    networkMode: "always",
     queryKey: ["notification-permission"],
     queryFn: api.getNotificationPermission,
     enabled: mobile && open,
   });
   /** 请求通知运行时权限（弹系统对话框；结果即最新权限状态）。 */
   const requestNotification = useMutation({
+    networkMode: "always",
     mutationFn: api.requestNotificationPermission,
     onSuccess: (permission) => {
       qc.setQueryData(["notification-permission"], permission);
@@ -473,6 +480,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   /** 跳系统「应用通知设置」页；false = 系统无该页面（API<26 文案引导）。 */
   const [openNotificationSettingsFailed, setOpenNotificationSettingsFailed] = useState(false);
   const openNotificationSettings = useMutation({
+    networkMode: "always",
     mutationFn: api.openNotificationSettings,
     onSuccess: (dispatched) => {
       if (!dispatched) setOpenNotificationSettingsFailed(true);
@@ -480,6 +488,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   });
 
   const exportConfiguration = useMutation({
+    networkMode: "always",
     mutationFn: (vars: { path: string; options: ExportOptions }) =>
       api.exportConfiguration(vars.path, vars.options),
     onSuccess: (outcome, vars) => {
@@ -498,6 +507,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   });
 
   const importConfiguration = useMutation({
+    networkMode: "always",
     mutationFn: (vars: { path: string; options: ImportOptions }) =>
       api.importConfiguration(vars.path, vars.options),
     // 成功反馈按策略带新增/跳过计数（覆盖模无跳过概念，单独文案）；
@@ -586,7 +596,8 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, updateState.data?.last_check]);
 
-  if (!open || !draft) return null;
+  if (!open) return null;
+  if (!draft) return <DialogBody><p role="status" aria-busy="true">{t("app.loading")}</p></DialogBody>;
   const update = updateState.data;
   const available = update?.available ?? null;
   // 版本快照一致的已保存 APK 才可用（重检测出新版本自动失效）
@@ -650,13 +661,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   const percent = downloadProgress ? downloadPercent(downloadProgress) : null;
 
   return (
-    <DialogShell
-      title={t("settings.title")}
-      description={t("settings.description")}
-      onClose={onClose}
-      closeLabel={t("titlebar.close")}
-      size="md"
-      className="qt-dialog-settings"
+    <DialogBody
       footer={
         tab === "data" ? (
           <Button onClick={onClose}>{t("titlebar.close")}</Button>
@@ -1355,6 +1360,6 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
           ]);
         }}
       />
-    </DialogShell>
+    </DialogBody>
   );
 }

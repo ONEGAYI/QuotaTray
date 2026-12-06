@@ -189,13 +189,13 @@ pub fn should_notify_available(inner: &UpdateCtlState) -> Option<String> {
 #[cfg(target_os = "android")]
 pub fn notify_available_once(app: &AppHandle, state: &AppState) {
     let version = {
-        let inner = state.update_ctl.read().unwrap();
+        let mut inner = state.update_ctl.write().unwrap();
         let Some(version) = should_notify_available(&inner) else {
             return;
         };
+        inner.available_notified = Some(version.clone());
         version
     };
-    state.update_ctl.write().unwrap().available_notified = Some(version.clone());
     let _ = app.emit(
         UPDATE_AVAILABLE_EVENT,
         UpdateAvailableEvent {
@@ -423,15 +423,14 @@ pub async fn run_check(
         }
     }
 
-    // settings 节流时间戳落盘（磁盘权威顺序：clone → 改 → save 成功 → 写回内存）
+    // 与关闭窗口等设置写入串行，避免用旧快照覆盖刚保存的几何。
+    if let Err(e) = state
+        .settings
+        .write()
+        .unwrap()
+        .save_last_check(&state.paths.settings(), now)
     {
-        let mut s = state.settings.read().unwrap().clone();
-        s.update_last_check = Some(now);
-        match s.save(&state.paths.settings()) {
-            Ok(()) => *state.settings.write().unwrap() = s,
-            // 非关键失败：仅节流精度回退（下次可能多检一次），不阻断
-            Err(e) => eprintln!("更新检测时间戳写入失败：{e}"),
-        }
+        eprintln!("更新检测时间戳写入失败：{e}");
     }
     *state.update_ctl.write().unwrap() = inner.clone();
     RunCheckOutcome {
@@ -609,25 +608,26 @@ pub fn should_notify_ready(manual_update: bool, inner: &UpdateCtlState) -> Optio
 /// 「更新就绪」单次广播：[`should_notify_ready`] 判定通过时，先登记
 /// 广播状态（防与手动检测并发的双重系统通知）再推送事件；主窗不可见
 /// 时补发系统通知。覆盖自动下载完成与重启后探测恢复两个来源。
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(desktop)]
 fn notify_ready_once(app: &AppHandle, state: &AppState) {
     let manual_update =
         update::AssetSelector::for_runtime(update::arch_label(), state.mode.is_portable())
             .requires_manual_update();
-    let (version, asset_name) = {
-        let inner = state.update_ctl.read().unwrap();
+    let version = {
+        let mut inner = state.update_ctl.write().unwrap();
         let Some(version) = should_notify_ready(manual_update, &inner) else {
             return;
         };
-        (
-            version,
-            inner.downloaded.as_ref().unwrap().asset_name.clone(),
-        )
+        inner.ready_notified = inner.downloaded.as_ref().map(|d| d.asset_name.clone());
+        version
     };
-    // 先置位后广播：与手动检测命令并发时，后到者读到已置位的
-    // ready_notified 直接短路——前端 mergeMessage 本就去重，此处防的是
-    // 用户可见的重复系统通知
-    state.update_ctl.write().unwrap().ready_notified = Some(asset_name);
+    crate::message_center::record_update(
+        app,
+        state,
+        crate::message_center::CenterMessage::UpdateReady {
+            version: version.clone(),
+        },
+    );
     let _ = app.emit(
         UPDATE_READY_EVENT,
         UpdateReadyEvent {
@@ -726,6 +726,8 @@ pub fn spawn_scheduler(app: AppHandle) {
                     // 检测后联动：探测恢复广播 + 自动下载（内部自 spawn）
                     post_check(&app, &state);
                 }
+                // 借用已有后台分钟 tick 发现 CLI 改动；未换源的计划保留原节拍。
+                crate::poll_sched::sync_disk(&app, false);
                 // 峰谷标签过期兜底：任一启用条目峰/谷翻转才重建并广播（内部自比对）
                 tray::rebuild_on_peak_flip(&app, &state);
             }
@@ -763,7 +765,12 @@ mod tests {
             paths,
             settings: std::sync::RwLock::new(Settings::default()),
             results: std::sync::RwLock::new(HashMap::new()),
+            snapshots_pending: false.into(),
             commit_guard,
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Default::default(),
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(UpdateCtlState::default()),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
@@ -889,6 +896,28 @@ mod tests {
             "便携形态命中 portable zip 而非 setup.exe"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round3_update_check_merges_timestamp_and_preserves_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("qt-updctl-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = sandbox_state(&dir);
+        let path = state.paths.settings();
+        let http = RouteHttp {
+            routes: vec![("releases/latest", 404, "".into())],
+        };
+        std::fs::write(&path, r#"{"theme":"dark","future":42}"#).unwrap();
+        run_check(&state, &http, None).await;
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["future"], 42);
+        assert_eq!(disk["theme"], "dark");
+        assert!(disk["update_last_check"].is_u64());
+        std::fs::write(&path, "{broken").unwrap();
+        run_check(&state, &http, None).await;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{broken");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 契约：run_check 端到端更新状态表 + settings 节流时间戳落盘；

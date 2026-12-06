@@ -1,4 +1,6 @@
-import { defineConfig } from "vite";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 
@@ -16,8 +18,32 @@ if (rawDevPort !== undefined && !devPortValid) {
 }
 const devPort = devPortValid ? parsedDevPort : 1420;
 
+// 拆包契约读取本次生产构建的两张图：源码同步依赖、产物同步块。
+// 仅写 Vite 本地缓存，不把模块路径随 Tauri 资产分发，也不用为测试重建 dist。
+function bundleInventory(): Plugin {
+  let cacheDir: string;
+  return {
+    name: "quota-bundle-inventory",
+    apply: "build",
+    configResolved(config) { cacheDir = config.cacheDir; },
+    writeBundle(_options, bundle) {
+      const root = [...this.getModuleIds()].find((id) => id.endsWith("/src/components/HoverPanel.tsx"));
+      const hoverModules = new Set(root ? [root] : []);
+      for (const id of hoverModules) {
+        this.getModuleInfo(id)?.importedIds.forEach((dep) => hoverModules.add(dep));
+      }
+      const chunks = Object.values(bundle).flatMap((c) => c.type === "chunk" ? [{
+        name: c.fileName, entry: c.isEntry, dynamic: c.isDynamicEntry, imports: c.imports,
+        modules: Object.keys(c.modules), bytes: Buffer.byteLength(c.code),
+      }] : []);
+      mkdirSync(cacheDir, { recursive: true });
+      writeFileSync(join(cacheDir, "quota-bundle.json"), JSON.stringify({ hoverModules: [...hoverModules], chunks }));
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), bundleInventory()],
   clearScreen: false,
   server: {
     port: devPort,

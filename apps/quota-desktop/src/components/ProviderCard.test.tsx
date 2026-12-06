@@ -42,7 +42,7 @@ function render(model: string, suppliedMeta = meta) {
   const entry: ProviderEntry = { id: "test", name: "账户", kind: { type: "native", provider: suppliedMeta.id }, enabled: true, pricing: { model } };
   const html = renderToStaticMarkup(
     <QueryClientProvider client={client}>
-      <ProviderCard entry={entry} nativeMeta={suppliedMeta} intervalMinutes={5} thresholdPercent={10} onEdit={() => {}} />
+      <ProviderCard entry={entry} outcome={mockProviderOutcome.current} nativeMeta={suppliedMeta} intervalMinutes={5} thresholdPercent={10} onEdit={() => {}} />
     </QueryClientProvider>,
   );
   client.clear();
@@ -69,6 +69,7 @@ function renderWithSnapshot(
     <QueryClientProvider client={client}>
       <ProviderCard
         entry={entry}
+        outcome={mockProviderOutcome.current}
         nativeMeta={suppliedMeta}
         intervalMinutes={5}
         thresholdPercent={thresholdPercent}
@@ -82,6 +83,27 @@ function renderWithSnapshot(
 }
 
 describe("主窗定价的实际渲染", () => {
+  it("桌面卡片从共享结果显示实际额度，不依赖轮询缓存", () => {
+    const client = new QueryClient();
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <ProviderCard entry={{ id: "p", name: "共享账户", enabled: true, kind: { type: "native", provider: "deepseek" } }}
+          intervalMinutes={5} thresholdPercent={20} onEdit={() => {}}
+          outcome={{ ok: true, data: [{ remaining: 37.25, unit: "CNY" }], error: null, at: 1 }} backendFetching />
+      </QueryClientProvider>,
+    );
+    client.clear();
+    expect(html).toContain("37.25");
+    expect(html).toContain(zh["card.refreshing"]);
+  });
+  it("后端只恢复了磁盘数据时仍标为启动快照，不冒充成功首查", () => {
+    mockProviderOutcome.current = { ok: true, data: [{ remaining: 18 }], at: 1, error: null, from_snapshot: true };
+    try {
+      expect(render("current")).toContain(zh["card.snapshot"]);
+    } finally {
+      mockProviderOutcome.current = undefined;
+    }
+  });
   it("可展开查看官方来源和真实核验日期", () => {
     const withSource: NativeMeta = {
       ...meta, pricing: { ...meta.pricing!, models: meta.pricing!.models.map((m) => ({ ...m, source_urls: ["https://example.com/pricing"], verified_at: "2026-09-09" })) },
@@ -492,6 +514,7 @@ describe("Antigravity 多模型池 Tab 与主页报错配置指引入口", () =>
         <QueryClientProvider client={client}>
           <ProviderCard
             entry={agEntry}
+            outcome={mockProviderOutcome.current}
             nativeMeta={agMeta}
             intervalMinutes={5}
             thresholdPercent={20}

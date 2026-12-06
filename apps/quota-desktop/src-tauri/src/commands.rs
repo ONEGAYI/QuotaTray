@@ -227,9 +227,11 @@ pub fn template_needs_api_key2(config: &TemplateConfig) -> bool {
 }
 
 /// 结果表 → 快照（仅保留有成功数据的条目）。
-fn snapshots_from_results(results: &std::collections::HashMap<String, EntryState>) -> Snapshots {
+fn snapshots_from_results<'a>(
+    results: impl IntoIterator<Item = (&'a String, &'a EntryState)>,
+) -> Snapshots {
     let entries = results
-        .iter()
+        .into_iter()
         .filter_map(|(id, st)| {
             st.data.as_ref().map(|data| {
                 (
@@ -237,6 +239,7 @@ fn snapshots_from_results(results: &std::collections::HashMap<String, EntryState
                     SnapshotEntry {
                         data: data.clone(),
                         at: st.at.unwrap_or_default(),
+                        source_hash: st.source_hash.clone(),
                     },
                 )
             })
@@ -248,24 +251,30 @@ fn snapshots_from_results(results: &std::collections::HashMap<String, EntryState
 /// 状态变更后的统一收尾：快照落盘 + 托盘重建。
 ///
 /// 快照写盘前按当前 config 过滤：删除/编辑条目时在途查询的迟到结果
-/// 不会以孤儿身分落入 cache.json（托盘侧本就按 config 过滤，此处补齐
-/// 存储一致性）；config 读盘失败时跳过过滤（保留现状）。
+/// 不会以孤儿或错误来源落入 cache.json；无法核实配置时保留原快照。
 /// 串行读取内存结果表并原子落盘快照，防止高并发收尾后发先至覆盖新值（L4）。
 pub(crate) fn save_snapshots_serialized(state: &AppState) {
+    if let Err(e) = write_snapshots_serialized(state) {
+        log::warn!("快照写入失败：{e}");
+    }
+}
+
+fn write_snapshots_serialized(state: &AppState) -> Result<(), String> {
     let _snap_guard = state
         .commit_guard
         .snapshot_lock
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let mut snaps = snapshots_from_results(&state.results.read().unwrap());
-    if let Ok(cfg) = AppConfig::load(&state.paths.config()) {
-        let live: std::collections::HashSet<&str> =
-            cfg.providers.iter().map(|p| p.id.as_str()).collect();
-        snaps.entries.retain(|id, _| live.contains(id.as_str()));
-    }
-    if let Err(e) = snaps.save(&state.paths.snapshot()) {
-        eprintln!("快照写入失败：{e}");
-    }
+    let Some(cfg) = state.config_for_snapshots()? else {
+        return Ok(());
+    };
+    let snaps = {
+        let results = state.results.read().unwrap();
+        snapshots_from_results(AppState::matching_results(&cfg, &results))
+    };
+    snaps
+        .save(&state.paths.snapshot())
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn after_state_change(app: &AppHandle, state: &AppState) {
@@ -279,6 +288,14 @@ fn emit_providers_changed(app: &AppHandle, entry_id: &str) {
     if let Err(e) = app.emit(PROVIDERS_CHANGED_EVENT, entry_id) {
         eprintln!("Provider 变更事件发送失败：{e}");
     }
+}
+
+/// CLI 只改展示字段或排序冲突：让打开的窗口读回列表，不让快照和远端查询陪刷。
+pub(crate) fn emit_provider_list_changed(app: &AppHandle) {
+    let _ = app.emit(
+        PROVIDERS_CHANGED_EVENT,
+        serde_json::json!({ "listOnly": true }),
+    );
 }
 
 /// 保存前统一校验（upsert 用，纯函数可测）：id/name 非空、模板静态校验、
@@ -617,6 +634,7 @@ fn finalize_import_bundle_locked(
     // 调用端策略接线：历史库与比较组合按 strategy 写入；失败降级为
     // 明细透出（配置已导入成功，两者属尽力而为数据，#130），告警同步
     // 落 JSONL 滚动日志
+    discard_pending_order(state);
     let mut degraded = Vec::new();
     if let Err(e) = apply_history_import(
         &state.history.lock().unwrap(),
@@ -626,26 +644,61 @@ fn finalize_import_bundle_locked(
         log::warn!("导入历史写入失败：{e}");
         degraded.push(TransferDegraded::History { reason: e });
     }
-    let local_series = state
-        .settings
-        .read()
-        .unwrap()
-        .usage_comparison_series
-        .clone()
-        .unwrap_or_default();
     let mut counts = bundle.counts;
-    let series_decision = resolve_imported_series(
-        &local_series,
-        bundle.usage_comparison_series.as_deref(),
-        strategy,
-        &mut counts,
-    );
-    if let SeriesImportDecision::Replace(value) = series_decision
-        && let Err(e) = persist_usage_comparison_settings(state, value)
+    if bundle.usage_comparison_series.is_some()
+        || matches!(strategy, quota_core::ImportStrategy::Overwrite)
     {
-        log::warn!("导入使用统计比较组合失败（配置已导入）：{e}");
-        degraded.push(TransferDegraded::UsageComparison { reason: e });
+        let mut merged_counts = counts;
+        let result = if matches!(strategy, quota_core::ImportStrategy::Overwrite) {
+            state
+                .settings
+                .write()
+                .unwrap()
+                .replace_comparison_series(
+                    &state.paths.settings(),
+                    bundle.usage_comparison_series.clone(),
+                )
+                .map_err(|e| e.to_string())
+        } else {
+            persist_usage_comparison_settings(state, |local| {
+                match resolve_imported_series(
+                    local.as_deref().unwrap_or_default(),
+                    bundle.usage_comparison_series.as_deref(),
+                    strategy,
+                    &mut merged_counts,
+                ) {
+                    SeriesImportDecision::Replace(next) => next,
+                    SeriesImportDecision::Unchanged => local,
+                }
+            })
+        };
+        match result {
+            Ok(()) => counts = merged_counts,
+            Err(e) => {
+                log::warn!("导入使用统计比较组合失败（配置已导入）：{e}");
+                degraded.push(TransferDegraded::UsageComparison { reason: e });
+            }
+        }
     }
+    // 合并包中的同 ID 条目可能已被跳过；只比较提交前后的本机生效配置。
+    let effective = state.load_config().ok();
+    let unchanged: std::collections::HashSet<_> = before_cfg
+        .into_iter()
+        .flat_map(|c| &c.providers)
+        .filter(|old| {
+            effective.as_ref().is_some_and(|cfg| {
+                cfg.providers
+                    .iter()
+                    .any(|new| new.id == old.id && !query_source_changed(old, new))
+            })
+        })
+        .map(|p| p.id.as_str())
+        .collect();
+    state
+        .message_center
+        .lock()
+        .unwrap()
+        .retain_balance_groups(|id| unchanged.contains(id));
     match strategy {
         quota_core::ImportStrategy::Overwrite => {
             state.commit_guard.tracker.bump_all();
@@ -659,7 +712,10 @@ fn finalize_import_bundle_locked(
                 scoped_ids.extend(prev.providers.iter().map(|p| p.id.clone()));
             }
             scoped_ids.extend(state.results.read().unwrap().keys().cloned());
-            clear_all_balance_alerts_scoped(&state.paths.alert_state(), &scoped_ids);
+            if let Err(e) = clear_all_balance_alerts_scoped(&state.paths.alert_state(), &scoped_ids)
+            {
+                log::warn!("导入后清空提醒状态失败：{e}");
+            }
         }
         quota_core::ImportStrategy::Merge => {
             // 合并保留所有本机条目，同 ID 的备份条目会被跳过。
@@ -668,8 +724,10 @@ fn finalize_import_bundle_locked(
                 .commit_guard
                 .tracker
                 .bump_all_preserving_pending(|id| {
-                    before_cfg
-                        .is_some_and(|cfg| cfg.providers.iter().any(|p| p.id == id && p.enabled))
+                    unchanged.contains(id)
+                        && effective.as_ref().is_some_and(|cfg| {
+                            cfg.providers.iter().any(|p| p.id == id && p.enabled)
+                        })
                 });
         }
     }
@@ -688,7 +746,7 @@ pub(crate) fn apply_import_at_with_barrier(
         .barrier
         .write()
         .unwrap_or_else(|p| p.into_inner());
-    let before_cfg = AppConfig::load(&state.paths.config()).ok();
+    let before_cfg = state.load_config().ok();
     let bundle = import_configuration_at(path, &state.paths.config(), &state.vault, options)?;
     Ok(finalize_import_bundle_locked(
         state,
@@ -723,7 +781,7 @@ pub async fn import_configuration(
             .barrier
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        let before_cfg = AppConfig::load(&state.paths.config()).ok();
+        let before_cfg = state.load_config().ok();
         #[cfg(target_os = "android")]
         let bundle = if let Some(bytes) = saf_bytes {
             quota_core::import_config_bytes_to_path_with_options(
@@ -750,9 +808,16 @@ pub async fn import_configuration(
         )?;
         let outcome =
             finalize_import_bundle_locked(&state, before_cfg.as_ref(), &bundle, options.strategy);
+        #[cfg(desktop)]
+        crate::poll_sched::reload(&app, &state);
         (outcome, bundle.config.providers.len())
     };
+    #[cfg(desktop)]
+    if matches!(options.strategy, quota_core::ImportStrategy::Merge) {
+        redispatch_pending_alerts(&app, &state, None);
+    }
     after_state_change(&app, &state);
+    crate::message_center::changed(&app);
     if let Err(e) = app.emit("configuration-imported", provider_count) {
         log::warn!("配置导入事件发送失败：{e}");
     }
@@ -761,9 +826,7 @@ pub async fn import_configuration(
 
 #[tauri::command]
 pub fn list_providers(state: State<'_, AppState>) -> Result<Vec<ProviderEntry>, String> {
-    AppConfig::load(&state.paths.config())
-        .map(|cfg| cfg.providers)
-        .map_err(|e| e.to_string())
+    state.load_config().map(|cfg| cfg.providers)
 }
 
 #[tauri::command]
@@ -778,70 +841,114 @@ pub fn upsert_provider(
     validate_entry(&entry, lang)?;
     // 编辑保位 / 新增追加（entry 随后 move 进配置，id 先行拷出）
     let entry_id = entry.id.clone();
-    state
-        .commit_guard
-        .with_config_write(|| -> Result<(), String> {
-            let entry_lock = state.commit_guard.tracker.entry_lock(&entry_id);
-            let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
-            let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
-            let existing = cfg.providers.iter().find(|p| p.id == entry.id).cloned();
-            // 头像和托盘默认窗口走独立写入；编辑或切模型不能抹掉已存偏好。
-            let mut entry = preserve_avatar_on_upsert(entry, existing.as_ref());
-            entry = preserve_tray_window_on_upsert(entry, existing.as_ref());
-            enforce_provider_write_policy(
-                std::env::consts::OS,
-                &entry,
-                existing.as_ref(),
-                new_api_key.as_deref(),
-                new_api_key2.as_deref(),
-                lang,
-            )?;
-            apply_key_policy(
-                &mut entry,
-                existing.as_ref(),
-                new_api_key.as_deref(),
-                &state.vault,
-                lang,
-            )?;
-            apply_key2_policy(
-                &mut entry,
-                existing.as_ref(),
-                new_api_key2.as_deref(),
-                &state.vault,
-                lang,
-            )?;
+    let (invalidate_ticket, source_changed) =
+        state
+            .commit_guard
+            .with_config_write(|| -> Result<_, String> {
+                let entry_lock = state.commit_guard.tracker.entry_lock(&entry_id);
+                let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
+                let mut cfg = state.load_config()?;
+                let existing = cfg.providers.iter().find(|p| p.id == entry.id).cloned();
+                // 头像和托盘默认窗口走独立写入；编辑或切模型不能抹掉已存偏好。
+                let mut entry = preserve_avatar_on_upsert(entry, existing.as_ref());
+                entry = preserve_tray_window_on_upsert(entry, existing.as_ref());
+                enforce_provider_write_policy(
+                    std::env::consts::OS,
+                    &entry,
+                    existing.as_ref(),
+                    new_api_key.as_deref(),
+                    new_api_key2.as_deref(),
+                    lang,
+                )?;
+                apply_key_policy(
+                    &mut entry,
+                    existing.as_ref(),
+                    new_api_key.as_deref(),
+                    &state.vault,
+                    lang,
+                )?;
+                apply_key2_policy(
+                    &mut entry,
+                    existing.as_ref(),
+                    new_api_key2.as_deref(),
+                    &state.vault,
+                    lang,
+                )?;
 
-            let source_changed = existing
-                .as_ref()
-                .is_some_and(|old| query_source_changed(old, &entry));
-            let preserve_pending = !source_changed
-                && entry.enabled
-                && existing.as_ref().is_some_and(|old| old.enabled);
-            match cfg.providers.iter_mut().find(|p| p.id == entry.id) {
-                Some(slot) => *slot = entry,
-                None => cfg.providers.push(entry),
-            }
-            cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+                let fingerprint = source_fingerprint(&entry);
+                #[cfg(desktop)]
+                let planned = state.poll_scheduler.source(&entry_id);
+                let source_changed = existing
+                    .as_ref()
+                    .is_some_and(|old| query_source_changed(old, &entry));
+                #[cfg(desktop)]
+                let source_changed = source_changed
+                    || planned
+                        .as_ref()
+                        .is_some_and(|old| old.account != fingerprint.account);
+                let preserve_pending = !source_changed
+                    && entry.enabled
+                    && existing.as_ref().is_some_and(|old| old.enabled);
 
-            // 递增条目版本号，使改配置前发出的在途查询无法写回结果与告警态（#11）
-            state
-                .commit_guard
-                .tracker
-                .bump_entry_rev(&entry_id, preserve_pending);
-            // 条目已变，作废该条目的旧查询结果（其他条目的 keep-last-good 数据与快照保留）
-            state.results.write().unwrap().remove(&entry_id);
-            if source_changed {
-                // 查询源/账号凭据发生语义变更时清掉旧源遗留的告警跟踪窗口，避免新源永久沉默或误报恢复（#11）
-                clear_balance_alerts_for_entries(&state.paths.alert_state(), &[&entry_id]);
-            }
-            Ok(())
-        })?;
-    after_state_change(&app, &state);
-    // 携带条目 id 广播：主窗按条目失效查询缓存后由挂载的卡片即时重查
-    // （卡片常挂载，观察者不随页签/窗口显隐消失），悬停面板经
-    // provider-state-changed 回流。不在此处后端补查——前端失效驱动的
-    // 查询与后端补查会并发双查同一平台 API。
-    emit_providers_changed(&app, &entry_id);
+                // 桌面纯展示编辑保留结果、票据和定时器。代理改变仍作废旧路由的票据。
+                let invalidate_ticket = existing
+                    .as_ref()
+                    .is_none_or(|old| source_fingerprint(old) != fingerprint);
+                #[cfg(desktop)]
+                let invalidate_ticket =
+                    invalidate_ticket || planned.is_some_and(|old| *old != fingerprint);
+                let index = cfg
+                    .providers
+                    .iter()
+                    .position(|p| p.id == entry.id)
+                    .unwrap_or(cfg.providers.len());
+                if let Some(slot) = cfg.providers.get_mut(index) {
+                    *slot = entry;
+                } else {
+                    cfg.providers.push(entry);
+                }
+                cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+
+                discard_pending_order(&state);
+                // 查询来源、启用状态或路由变化才拒收在途查询。
+                if invalidate_ticket {
+                    if preserve_pending {
+                        state.commit_guard.tracker.bump_route(&cfg.providers[index]);
+                    } else {
+                        state.commit_guard.tracker.bump_entry_rev(&entry_id, false);
+                    }
+                    state.results.write().unwrap().remove(&entry_id);
+                }
+                if source_changed {
+                    // 查询源/账号凭据发生语义变更时清掉旧源遗留的告警跟踪窗口，避免新源永久沉默或误报恢复（#11）
+                    clear_balance_alerts_for_entries(&state.paths.alert_state(), &[&entry_id]);
+                    state
+                        .message_center
+                        .lock()
+                        .unwrap()
+                        .retain_balance_groups(|id| id != entry_id);
+                }
+                #[cfg(desktop)]
+                crate::poll_sched::sync_entry(
+                    &app,
+                    &state,
+                    &cfg.providers[index],
+                    invalidate_ticket,
+                );
+                Ok((invalidate_ticket, source_changed))
+            })?;
+    #[cfg(desktop)]
+    redispatch_pending_alerts(&app, &state, Some(&entry_id));
+    if source_changed {
+        crate::message_center::changed(&app);
+    }
+    if invalidate_ticket {
+        after_state_change(&app, &state);
+        emit_providers_changed(&app, &entry_id);
+    } else {
+        tray::rebuild(&app, &state);
+        let _ = app.emit(PROVIDERS_METADATA_CHANGED_EVENT, ());
+    }
     Ok(())
 }
 
@@ -864,7 +971,7 @@ pub fn set_provider_avatar(
     let next =
         resolve_avatar_request(&avatar).map_err(|e| lang.err_avatar_invalid(&e.to_string()))?;
     let changed = state.commit_guard.with_config_write(|| {
-        let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
+        let mut cfg = state.load_config()?;
         let entry = cfg
             .providers
             .iter_mut()
@@ -875,6 +982,7 @@ pub fn set_provider_avatar(
         }
         entry.avatar = next;
         cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+        discard_pending_order(&state);
         Ok::<_, String>(true)
     })?;
     if !changed {
@@ -931,7 +1039,7 @@ pub fn set_provider_tray_window(
     let lang = lang_of(&state);
     let next = resolve_tray_window_request(window_key);
     let changed = state.commit_guard.with_config_write(|| {
-        let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
+        let mut cfg = state.load_config()?;
         let entry = cfg
             .providers
             .iter_mut()
@@ -942,6 +1050,7 @@ pub fn set_provider_tray_window(
         }
         entry.tray_window = next;
         cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+        discard_pending_order(&state);
         Ok::<_, String>(true)
     })?;
     if !changed {
@@ -1043,43 +1152,49 @@ pub fn remove_provider(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let lang = lang_of(&state);
-    state
-        .commit_guard
-        .with_config_write(|| -> Result<(), String> {
-            let entry_lock = state.commit_guard.tracker.entry_lock(&id);
-            let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
-            let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
-            let before = cfg.providers.len();
-            cfg.providers.retain(|p| p.id != id);
-            if cfg.providers.len() == before {
-                return Err(lang.err_entry_not_found(&id));
-            }
-            cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
-            state.commit_guard.tracker.bump_entry_rev(&id, false);
-            // 条目已删，历史随删（与快照孤儿过滤语义对齐）；失败仅告警
-            if let Err(e) = state.history.lock().unwrap().clear(Some(&id)) {
-                eprintln!("清除条目历史失败：{e}");
-            }
-            clear_balance_alerts_for_entries(&state.paths.alert_state(), &[&id]);
-            state.results.write().unwrap().remove(&id);
-            let next_series = prune_usage_comparisons_for_provider(
-                state
-                    .settings
-                    .read()
-                    .unwrap()
-                    .usage_comparison_series
-                    .clone(),
-                &id,
-            );
-            if let Err(e) = persist_usage_comparison_settings(&state, next_series) {
-                eprintln!("清理已删除 Provider 的统计比较组合失败：{e}");
-            }
-            Ok(())
-        })?;
+    remove_provider_from_config(&state, &id)?;
+    crate::message_center::changed(&app);
     after_state_change(&app, &state);
     emit_providers_changed(&app, &id);
     Ok(())
+}
+
+fn remove_provider_from_config(state: &AppState, id: &str) -> Result<(), String> {
+    let lang = lang_of(state);
+    state
+        .commit_guard
+        .with_config_write(|| -> Result<(), String> {
+            let entry_lock = state.commit_guard.tracker.entry_lock(id);
+            let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
+            let mut cfg = state.load_config()?;
+            let before = cfg.providers.len();
+            cfg.providers.retain(|p| p.id != id);
+            if cfg.providers.len() == before {
+                return Err(lang.err_entry_not_found(id));
+            }
+            cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+            discard_pending_order(state);
+            state.commit_guard.tracker.bump_entry_rev(id, false);
+            #[cfg(desktop)]
+            state.poll_scheduler.remove(id);
+            // 条目已删，历史随删（与快照孤儿过滤语义对齐）；失败仅告警
+            if let Err(e) = state.history.lock().unwrap().clear(Some(id)) {
+                eprintln!("清除条目历史失败：{e}");
+            }
+            clear_balance_alerts_for_entries(&state.paths.alert_state(), &[id]);
+            state
+                .message_center
+                .lock()
+                .unwrap()
+                .retain_balance_groups(|group| group != id);
+            state.results.write().unwrap().remove(id);
+            if let Err(e) = persist_usage_comparison_settings(state, |disk| {
+                prune_usage_comparisons_for_provider(disk, id)
+            }) {
+                eprintln!("清理已删除 Provider 的统计比较组合失败：{e}");
+            }
+            Ok(())
+        })
 }
 
 fn prune_usage_comparisons_for_provider(
@@ -1099,37 +1214,61 @@ pub(crate) fn clear_all_data_with_barrier(state: &AppState) -> Result<(), String
         .barrier
         .write()
         .unwrap_or_else(|p| p.into_inner());
-    let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
+    let mut cfg = state.load_config()?;
     let mut scoped_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
     for k in state.results.read().unwrap().keys() {
         scoped_ids.push(k.clone());
     }
+    discard_pending_order(state);
     cfg.clear_user_data();
     cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
-    if let Err(e) = persist_usage_comparison_settings(state, Some(Vec::new())) {
-        eprintln!("清空统计比较组合失败：{e}");
+    #[cfg(desktop)]
+    state.poll_scheduler.clear();
+    let mut failures = Vec::new();
+    if let Err(e) = state
+        .settings
+        .write()
+        .unwrap()
+        .replace_comparison_series(&state.paths.settings(), Some(vec![]))
+    {
+        failures.push(format!("清空统计比较组合失败：{e}"));
     }
     // 历史是用户显式要求删除的一部分。直接对磁盘库执行，同时同步清理托管实例以一致覆盖内存退化库
     let history_err = quota_core::HistoryStore::open(&state.paths.history())
         .and_then(|store| store.clear(None))
         .err()
         .map(|e| format!("查询历史清空失败：{e}"));
-    let _ = state.history.lock().unwrap().clear(None);
+    failures.extend(history_err);
+    if let Err(e) = state.history.lock().unwrap().clear(None) {
+        failures.push(format!("本次运行的查询历史清空失败：{e}"));
+    }
     // 同步中止任何在途 GitHub 授权并清空持久化凭据与 ETag 缓存
     state.github_auth.cancel_active();
     let github_auth_err = quota_core::github_auth::clear_github_auth(state.paths.root())
         .err()
         .map(|e| format!("GitHub 授权清空失败：{e}"));
+    failures.extend(github_auth_err);
     if let Err(e) = quota_core::update::clear_update_etag_cache(state.paths.root()) {
-        eprintln!("清空更新 ETag 缓存失败：{e}");
+        failures.push(format!("清空更新 ETag 缓存失败：{e}"));
     }
     state.commit_guard.tracker.bump_all();
-    clear_all_balance_alerts_scoped(&state.paths.alert_state(), &scoped_ids);
+    if let Err(e) = clear_all_balance_alerts_scoped(&state.paths.alert_state(), &scoped_ids) {
+        failures.push(format!("清空提醒状态失败：{e}"));
+    }
     state.results.write().unwrap().clear();
+    state
+        .message_center
+        .lock()
+        .unwrap()
+        .retain_balance_groups(|_| false);
     state.last_peak.write().unwrap().clear();
-    match history_err.or(github_auth_err) {
-        Some(e) => Err(e),
-        None => Ok(()),
+    if let Err(e) = write_snapshots_serialized(state) {
+        failures.push(format!("清空快照失败：{e}"));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("；"))
     }
 }
 
@@ -1139,8 +1278,8 @@ pub(crate) fn clear_all_data_with_barrier(state: &AppState) -> Result<(), String
 #[tauri::command]
 pub fn clear_all_data(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let res = clear_all_data_with_barrier(&state);
-    // 快照过滤后为空、托盘以无数据状态重建
-    after_state_change(&app, &state);
+    crate::message_center::changed(&app);
+    tray::rebuild(&app, &state);
     // 同步广播真实 GitHub 授权状态（若删除失败则如实反映磁盘态，不伪造 SignedOut）
     crate::github_auth_ctl::emit_auth_changed(
         &app,
@@ -1168,6 +1307,164 @@ fn reorder_providers_in_place(providers: &mut [ProviderEntry], ids: &[String]) {
     providers.sort_by_key(|p| ids.iter().position(|id| *id == p.id));
 }
 
+#[derive(Debug)]
+enum ReorderBase {
+    /// 新调用方传入起拖时的顺序；其他元数据取最终写盘时的现值。
+    Drag(Vec<String>),
+    /// 没有起拖基线的旧调用方仍以接单时的完整条目为准。
+    AtAdmission(Vec<ProviderEntry>),
+}
+
+impl ReorderBase {
+    fn matches(&self, providers: &[ProviderEntry]) -> bool {
+        match self {
+            Self::Drag(ids) => providers.iter().map(|p| &p.id).eq(ids),
+            Self::AtAdmission(original) => providers == original,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingReorder {
+    ids: Vec<String>,
+    base: ReorderBase,
+    due: tokio::time::Instant,
+    saved: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+struct ScheduledOrder {
+    due: tokio::time::Instant,
+    saved: tokio::sync::oneshot::Receiver<Result<(), String>>,
+}
+
+fn schedule_order(
+    state: &AppState,
+    ids: Vec<String>,
+    base_ids: Option<Vec<String>>,
+) -> Result<ScheduledOrder, String> {
+    state.commit_guard.with_config_write(|| {
+        let mut pending = state.commit_guard.pending_reorder.lock().unwrap();
+        let due = tokio::time::Instant::now() + std::time::Duration::from_millis(300);
+        let (tx, saved) = tokio::sync::oneshot::channel();
+        if let Some(prev) = pending.as_mut() {
+            // 上一拖的乐观序不是磁盘基线：连续拖动共同验第一拖的基线。
+            if let Some(base) = base_ids
+                && base != prev.ids
+            {
+                prev.base = ReorderBase::Drag(base);
+            }
+            prev.ids = ids;
+            prev.due = due;
+            prev.saved = tx;
+        } else {
+            let base = match base_ids {
+                Some(ids) => ReorderBase::Drag(ids),
+                None => ReorderBase::AtAdmission(state.load_config()?.providers),
+            };
+            *pending = Some(PendingReorder {
+                ids,
+                base,
+                due,
+                saved: tx,
+            });
+        }
+        Ok(ScheduledOrder { due, saved })
+    })
+}
+
+// 调用者持配置写锁或导入/清空的排他屏障。
+fn discard_pending_order(state: &AppState) {
+    state.commit_guard.pending_reorder.lock().unwrap().take();
+}
+
+fn write_order(state: &AppState, mut cfg: AppConfig, ids: &[String]) -> Result<(), String> {
+    let existing: Vec<_> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
+    if !validate_reorder_ids(&existing, ids) {
+        return Err(lang_of(state).err_reorder_mismatch());
+    }
+    reorder_providers_in_place(&mut cfg.providers, ids);
+    cfg.save(&state.paths.config()).map_err(|e| e.to_string())
+}
+
+// 即使定时器已到期，导入与显式退出也不能穿过半次写入。
+fn drain_order(state: &AppState, force: bool) -> Result<bool, String> {
+    // 普通关窗不等导入。检查后释放队列锁，再按配置屏障 → 队列的既有锁序取出。
+    if state.commit_guard.pending_reorder.lock().unwrap().is_none() {
+        return Ok(false);
+    }
+    state.commit_guard.with_config_write(|| {
+        let order = state
+            .commit_guard
+            .pending_reorder
+            .lock()
+            .unwrap()
+            .take_if(|o| force || o.due <= tokio::time::Instant::now());
+        let Some(order) = order else { return Ok(false) };
+        let result = (|| {
+            let cfg = state.load_config()?;
+            if !order.base.matches(&cfg.providers) {
+                return Err(lang_of(state).err_reorder_mismatch());
+            }
+            write_order(state, cfg, &order.ids)
+        })();
+        let _ = order.saved.send(result.clone());
+        result.map(|()| true)
+    })
+}
+
+fn notify_reordered(app: &AppHandle) {
+    if let Err(e) = app.emit(PROVIDERS_REORDERED_EVENT, ()) {
+        log::warn!("Provider 重排事件发送失败：{e}");
+    }
+}
+
+fn finish_pending_order(app: &AppHandle, state: &AppState, force: bool) {
+    match drain_order(state, force) {
+        Ok(false) => return,
+        Ok(true) => after_state_change(app, state),
+        Err(e) => {
+            log::warn!("卡片排序未保存：{e}");
+            emit_provider_list_changed(app);
+            return;
+        }
+    }
+    notify_reordered(app);
+}
+
+#[cfg(desktop)]
+pub(crate) fn flush_pending_reorder(app: &AppHandle, state: &AppState) {
+    finish_pending_order(app, state, true);
+}
+
+#[tauri::command]
+pub fn schedule_reorder_providers(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    base_ids: Option<Vec<String>>,
+    receipt: Option<tauri::ipc::JavaScriptChannelId>,
+) -> Result<(), String> {
+    let app = webview.app_handle().clone();
+    let receipt = receipt.map(|id| id.channel_on(webview));
+    // 必须在同步 IPC 栈内入队：紧随这条命令的关窗或退出才能看见待写顺序。
+    let ScheduledOrder { due, mut saved } = schedule_order(&state, ids, base_ids)?;
+    tauri::async_runtime::spawn(async move {
+        let result = tokio::select! {
+            result = &mut saved => result, // 已被更新的拖动代替，或已在关窗时排空
+            () = tokio::time::sleep_until(due) => {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    finish_pending_order(&app, &app.state::<AppState>(), false)
+                }).await;
+                saved.await
+            }
+        };
+        if let Some(receipt) = receipt {
+            let _ = receipt.send(matches!(result, Ok(Ok(()))));
+        }
+    });
+    Ok(())
+}
+
 /// 按前端给定的完整 id 顺序重排条目（卡片拖拽排序落库）。
 /// 顺序影响托盘图标回退（未指定图标时取第一个启用条目）与图标子菜单序，
 /// 必须走 after_state_change 重建托盘；各条目数据未变，不动 results/历史。
@@ -1179,20 +1476,13 @@ pub fn reorder_providers(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<(), String> {
-    let lang = lang_of(&state);
     state.commit_guard.with_config_write(|| {
-        let mut cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
-        let existing: Vec<&str> = cfg.providers.iter().map(|p| p.id.as_str()).collect();
-        if !validate_reorder_ids(&existing, &ids) {
-            return Err(lang.err_reorder_mismatch());
-        }
-        reorder_providers_in_place(&mut cfg.providers, &ids);
-        cfg.save(&state.paths.config()).map_err(|e| e.to_string())
+        discard_pending_order(&state);
+        let cfg = state.load_config()?;
+        write_order(&state, cfg, &ids)
     })?;
     after_state_change(&app, &state);
-    if let Err(e) = app.emit(PROVIDERS_REORDERED_EVENT, ()) {
-        eprintln!("Provider 重排事件发送失败：{e}");
-    }
+    notify_reordered(&app);
     Ok(())
 }
 
@@ -1245,9 +1535,9 @@ fn native_meta_dtos(cfg: &AppConfig, catalog: &quota_core::Catalog) -> Vec<Nativ
 #[tauri::command]
 pub fn list_native_metas(state: State<'_, AppState>) -> Result<Vec<NativeMetaDto>, String> {
     let catalog = state.catalog_effective().catalog;
-    AppConfig::load(&state.paths.config())
+    state
+        .load_config()
         .map(|cfg| native_meta_dtos(&cfg, &catalog))
-        .map_err(|e| e.to_string())
 }
 
 // ---- 定价目录状态与手动更新（T-05） ------------------------------------------
@@ -2081,11 +2371,12 @@ pub(crate) fn evaluate_and_commit_balance_alert(
 /// 更新本条目尚待送达的余额边沿。无边沿的较新采样不能把已有待发消息吞掉。
 pub(crate) fn remember_balance_alert(
     guard: &DataDirCommitGuard,
-    id: &str,
+    entry: &ProviderEntry,
     ticket: QueryTicket,
     action: BalanceAlertAction,
     at: u64,
 ) -> bool {
+    let id = entry.id.as_str();
     let (kind, remaining_percent) = match action {
         BalanceAlertAction::LowNotify { remaining_percent } => {
             (BalanceNoticeKind::LowBalance, remaining_percent)
@@ -2102,6 +2393,7 @@ pub(crate) fn remember_balance_alert(
     guard.tracker.replace_pending_alert(
         id,
         Some(PendingBalanceAlert {
+            source: std::sync::Arc::new(source_fingerprint(entry)),
             ticket,
             kind,
             remaining_percent,
@@ -2112,7 +2404,7 @@ pub(crate) fn remember_balance_alert(
     true
 }
 
-fn pending_balance_notice(entry: &ProviderEntry, alert: PendingBalanceAlert) -> BalanceNotice {
+fn pending_balance_notice(entry: &ProviderEntry, alert: &PendingBalanceAlert) -> BalanceNotice {
     BalanceNotice {
         kind: alert.kind,
         provider_id: entry.id.clone(),
@@ -2153,7 +2445,22 @@ pub(crate) fn deliver_pending_balance_alert(
     let Some(entry) = cfg.providers.iter().find(|p| p.id == id && p.enabled) else {
         return false;
     };
-    match deliver(&pending_balance_notice(entry, pending)) {
+    if *pending.source != source_fingerprint(entry) {
+        if !pending.source.same_account(entry) {
+            guard.tracker.replace_pending_alert(id, None);
+            clear_balance_alerts_for_entries(&paths.alert_state(), &[id]);
+        }
+        return false;
+    }
+    if pending.kind == BalanceNoticeKind::BalanceRecovered
+        && crate::state::now_ms().saturating_sub(pending.at)
+            >= crate::message_center::RECOVERED_TTL_MS
+    {
+        guard.tracker.replace_pending_alert(id, None);
+        crate::alert_state::discard_pending_recovery(&paths.alert_state(), id, pending.at);
+        return false;
+    }
+    match deliver(&pending_balance_notice(entry, &pending)) {
         BalanceDelivery::NotDelivered => false,
         BalanceDelivery::SystemNotification {
             handoff_to_message_center,
@@ -2209,7 +2516,11 @@ pub(crate) fn take_balance_alerts_locked(
             .collect();
     for (id, pending) in guard.tracker.take_pending_alerts() {
         if let Some(entry) = cfg.providers.iter().find(|p| p.id == id && p.enabled) {
-            notices.insert(id, pending_balance_notice(entry, pending));
+            if *pending.source == source_fingerprint(entry) {
+                notices.insert(id, pending_balance_notice(entry, &pending));
+            } else {
+                notices.remove(&id); // 同一次恢复可能还有无票据的磁盘副本
+            }
         }
     }
     let mut notices: Vec<_> = notices.into_values().collect();
@@ -2230,6 +2541,13 @@ pub(crate) fn balance_notification_text(notice: &BalanceNotice, lang: Lang) -> (
             lang.balance_recovered_notify_title(),
             lang.balance_recovered_notify_body(&notice.name, remaining),
         ),
+    }
+}
+
+/// 配置写入保留下来的边沿可能已换发票据。离开配置锁再派发，沿用逐条验票与一次送达。
+pub(crate) fn redispatch_pending_alerts(app: &AppHandle, state: &AppState, id: Option<&str>) {
+    for (id, ticket) in state.commit_guard.tracker.pending_deliveries(id) {
+        dispatch_foreground_balance_alert(app, &id, ticket);
     }
 }
 
@@ -2259,16 +2577,21 @@ fn dispatch_foreground_balance_alert(app: &AppHandle, id: &str, ticket: QueryTic
                 BalanceNoticeKind::LowBalance => "low-balance",
                 BalanceNoticeKind::BalanceRecovered => "balance-recovered",
             };
-            let emitted = handle.emit(event, notice).is_ok();
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            #[cfg(desktop)]
             {
+                crate::message_center::record_balance(&handle, &state, notice);
+                let _ = handle.emit(event, notice);
                 let (title, body) = balance_notification_text(notice, lang_of(&state));
                 crate::update_ctl::notify_desktop(&handle, &state, &title, &body);
-            }
-            if emitted {
                 BalanceDelivery::MessageCenter
-            } else {
-                BalanceDelivery::NotDelivered
+            }
+            #[cfg(mobile)]
+            {
+                if handle.emit(event, notice).is_ok() {
+                    BalanceDelivery::MessageCenter
+                } else {
+                    BalanceDelivery::NotDelivered
+                }
             }
         });
     }) {
@@ -2276,17 +2599,76 @@ fn dispatch_foreground_balance_alert(app: &AppHandle, id: &str, ticket: QueryTic
     }
 }
 
-/// 判断条目的查询源或账号凭据语义是否发生变化：名称、颜色/度量偏好与代理开关调整保留告警跟踪；
-/// 一旦切换查询形态、预置平台、Antigravity 来源、自定义模板/脚本、`plan_variant`、`base_url` 或轮换凭据密文，
-/// 立即清理该条目持久告警状态以免旧窗口键永久阻断新源（#11）。
+// 告警按账户保留；调度和查询提交还须区分启停与路由。计价模型仅用于展示。
+// 按字段精确比较（含完整模板/脚本），不依赖哈希或展示元数据，不写日志。
+#[derive(PartialEq, Serialize)]
+struct AccountSource {
+    kind: ProviderKind,
+    plan: PlanVariant,
+    prefer_cli: bool,
+    base_url: Option<String>,
+    key: Option<String>,
+    key2: Option<String>,
+}
+
+fn account_source(p: &ProviderEntry) -> AccountSource {
+    AccountSource {
+        kind: p.kind.clone(),
+        plan: p.plan_variant,
+        prefer_cli: p.prefer_antigravity_cli
+            && matches!(&p.kind, ProviderKind::Native { provider } if provider == "antigravity"),
+        base_url: p.base_url.clone(),
+        key: p.api_key_enc.clone(),
+        key2: p.api_key2_enc.clone(),
+    }
+}
+
 pub(crate) fn query_source_changed(old: &ProviderEntry, new: &ProviderEntry) -> bool {
-    old.kind != new.kind
-        || old.plan_variant != new.plan_variant
-        || (old.prefer_antigravity_cli != new.prefer_antigravity_cli
-            && matches!(&old.kind, ProviderKind::Native { provider } if provider == "antigravity"))
-        || old.base_url != new.base_url
-        || old.api_key_enc != new.api_key_enc
-        || old.api_key2_enc != new.api_key2_enc
+    account_source(old) != account_source(new)
+}
+
+#[derive(PartialEq, Serialize)]
+pub(crate) struct SourceFingerprint {
+    account: AccountSource,
+    enabled: bool,
+    use_proxy: bool,
+}
+
+// EntryState 可用于调试，但指纹中的密文字段、模板及脚本不能出现在调试输出。
+impl std::fmt::Debug for SourceFingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SourceFingerprint")
+    }
+}
+
+impl SourceFingerprint {
+    pub(crate) fn digest(&self) -> String {
+        // 模板可能包含 JSON 对象；规范键序避免同源跨进程误判。中间值不输出。
+        let mut value = serde_json::to_value(self).expect("查询源由 JSON 配置构成");
+        value.sort_all_objects();
+        crate::snapshot::sha256_hex(value.to_string().as_bytes())
+    }
+
+    pub(crate) fn same_account(&self, entry: &ProviderEntry) -> bool {
+        self.account == account_source(entry)
+    }
+}
+
+pub(crate) fn source_fingerprint(p: &ProviderEntry) -> SourceFingerprint {
+    SourceFingerprint {
+        account: account_source(p),
+        enabled: p.enabled,
+        use_proxy: p.use_proxy,
+    }
+}
+
+fn query_source_live(state: &AppState, entry: &ProviderEntry) -> bool {
+    state.load_config().is_ok_and(|cfg| {
+        cfg.providers
+            .iter()
+            .find(|p| p.id == entry.id)
+            .is_some_and(|p| p.enabled && source_fingerprint(p) == source_fingerprint(entry))
+    })
 }
 
 /// 清理指定条目在内存与 `alert_state.json` 上的低额登记与跟踪窗口集合（同一事务串行）。
@@ -2308,48 +2690,42 @@ pub(crate) fn clear_balance_alerts_for_entries(alert_state_path: &std::path::Pat
 }
 
 /// 清空全部条目的内存与磁盘提醒登记（全库变更路径按编译模式区分测试并发隔离）。
-#[cfg(not(test))]
-pub(crate) fn clear_all_balance_alerts(alert_state_path: &std::path::Path) {
-    crate::alert_state::transact(|tx| {
-        crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap().clear();
-        crate::state::LOW_BALANCE_WINDOWS.lock().unwrap().clear();
-        tx.clear_all_entries_quietly(alert_state_path, "");
-    });
-}
-
 pub(crate) fn clear_all_balance_alerts_scoped(
     alert_state_path: &std::path::Path,
     scoped_ids: &[String],
-) {
-    #[cfg(not(test))]
-    {
-        let _ = scoped_ids;
-        clear_all_balance_alerts(alert_state_path);
-    }
-    #[cfg(test)]
+) -> std::io::Result<()> {
     crate::alert_state::transact(|tx| {
-        let disk = crate::alert_state::AlertState::load(alert_state_path);
-        let mut to_remove: std::collections::HashSet<&str> =
-            scoped_ids.iter().map(String::as_str).collect();
-        for id in &disk.low_balance {
-            to_remove.insert(id.as_str());
-        }
-        for id in disk.low_windows.keys() {
-            to_remove.insert(id.as_str());
-        }
-        for id in disk.pending_recovery.keys() {
-            to_remove.insert(id.as_str());
-        }
+        #[cfg(not(test))]
         {
-            let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
-            let mut windows = crate::state::LOW_BALANCE_WINDOWS.lock().unwrap();
-            for id in &to_remove {
-                notified.remove(*id);
-                windows.remove(*id);
+            let _ = scoped_ids;
+            crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap().clear();
+            crate::state::LOW_BALANCE_WINDOWS.lock().unwrap().clear();
+        }
+        #[cfg(test)]
+        {
+            let disk = crate::alert_state::AlertState::load(alert_state_path);
+            let mut to_remove: std::collections::HashSet<&str> =
+                scoped_ids.iter().map(String::as_str).collect();
+            for id in &disk.low_balance {
+                to_remove.insert(id.as_str());
+            }
+            for id in disk.low_windows.keys() {
+                to_remove.insert(id.as_str());
+            }
+            for id in disk.pending_recovery.keys() {
+                to_remove.insert(id.as_str());
+            }
+            {
+                let mut notified = crate::state::LOW_BALANCE_NOTIFIED.lock().unwrap();
+                let mut windows = crate::state::LOW_BALANCE_WINDOWS.lock().unwrap();
+                for id in &to_remove {
+                    notified.remove(*id);
+                    windows.remove(*id);
+                }
             }
         }
-        tx.clear_all_entries_quietly(alert_state_path, "");
-    });
+        tx.clear_all_entries(alert_state_path)
+    })
 }
 
 /// 在全库读屏障与条目 `entry_lock` 临界区内按票据校验配置版本与采样序数，原子执行「结果表 + 历史 + 告警边沿」提交（M7）。
@@ -2387,7 +2763,7 @@ where
     let entry_lock = state.commit_guard.tracker.entry_lock(id);
     let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
     if !still_live_fn() {
-        return Err(format!("条目已删除或已禁用，查询结果丢弃：{id}"));
+        return Err(format!("条目已删除、禁用或更换查询源，查询结果丢弃：{id}"));
     }
     if !state
         .commit_guard
@@ -2399,16 +2775,29 @@ where
     after_ticket_hook();
     let (outcome, prev_data) = {
         let mut results = state.results.write().unwrap();
+        let source = std::sync::Arc::new(source_fingerprint(entry));
+        if results
+            .get(id)
+            .and_then(|st| st.source.as_ref())
+            .is_some_and(|old| old != &source)
+        {
+            results.remove(id);
+        }
         let prev_data = results.get(id).and_then(|st| st.data.clone());
         match result {
             Ok(data) => {
-                let sample = EntryState::from_sample(data, now_ms(), Some(&entry.kind));
+                let sample = EntryState {
+                    source_hash: Some(source.digest()),
+                    source: Some(source),
+                    ..EntryState::from_sample(data, now_ms(), Some(&entry.kind))
+                };
                 let outcome = sample.outcome();
                 results.insert(id.to_string(), sample);
                 (outcome, prev_data)
             }
             Err(e) => {
                 let st = results.entry(id.to_string()).or_default();
+                st.source = Some(source);
                 st.error = Some(ErrorInfo::from_query_error(&e));
                 (st.outcome(), prev_data)
             }
@@ -2449,7 +2838,7 @@ where
             recovery_threshold,
         );
         if let Some(at) = outcome.at {
-            remember_balance_alert(&state.commit_guard, id, ticket, action, at);
+            remember_balance_alert(&state.commit_guard, entry, ticket, action, at);
         }
         Some(action)
     } else {
@@ -2461,17 +2850,38 @@ where
 /// 查询单条目并落入共享结果表：成功更新结果与快照并重建托盘；失败按
 /// 双轨分类透出，结果表保留最后一次成功数据（keep-last-good 数据源）。
 /// 完成后广播 provider-state-changed（悬停面板等只读视图回流）。
-async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, String> {
+pub(crate) async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, String> {
+    refetch_for_source(app, id, None).await
+}
+
+pub(crate) async fn refetch_for_source(
+    app: &AppHandle,
+    id: String,
+    expected: Option<&SourceFingerprint>,
+) -> Result<QueryOutcome, String> {
     let state = app.state::<AppState>();
     let lang = lang_of(&state);
-    let ticket = state.commit_guard.tracker.issue_ticket(&id);
-    let cfg = AppConfig::load(&state.paths.config()).map_err(|e| e.to_string())?;
-    let entry = cfg
-        .providers
-        .iter()
-        .find(|p| p.id == id && p.enabled)
-        .ok_or_else(|| lang.err_entry_not_enabled(&id))?
-        .clone();
+    #[cfg(desktop)]
+    let mut manual_plan = None;
+    let (entry, ticket, retired) = prepare_refetch(&state, &id, expected, |_entry| {
+        #[cfg(desktop)]
+        {
+            crate::poll_sched::adopt_manual(app, &state, _entry);
+            manual_plan = state.poll_scheduler.completion(&id);
+        }
+    })?;
+    if retired {
+        crate::message_center::changed(app);
+        after_state_change(app, &state);
+        let _ = app.emit("provider-state-changed", &id);
+    }
+    #[cfg(desktop)]
+    let _activity = state.querying.enter(&id, |id, querying| {
+        let _ = app.emit(
+            "provider-querying-changed",
+            serde_json::json!({ "id": id, "querying": querying }),
+        );
+    });
 
     if let ProviderKind::Native { provider } = &entry.kind
         && mobile_cli_provider_blocked(std::env::consts::OS, provider)
@@ -2489,15 +2899,18 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
         let entry_lock = state.commit_guard.tracker.entry_lock(&id);
         let outcome = {
             let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
-            if !state.commit_guard.tracker.accept_and_commit(
-                &id,
-                ticket,
-                CommitTarget::VisibleResult,
-            ) {
+            if !query_source_live(&state, &entry)
+                || !state.commit_guard.tracker.accept_and_commit(
+                    &id,
+                    ticket,
+                    CommitTarget::VisibleResult,
+                )
+            {
                 return Err(format!("查询结果已过期（配置已变更或被新采样超越）：{id}"));
             }
             let mut results = state.results.write().unwrap();
             let stored = results.entry(id.clone()).or_default();
+            stored.source = Some(std::sync::Arc::new(source_fingerprint(&entry)));
             stored.error = Some(info);
             stored.outcome()
         };
@@ -2513,7 +2926,16 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
         crate::state::reconcile_proxy_from_disk(&state);
     }
 
-    let (outcome, maybe_action) = query_and_commit(&state, &entry, ticket).await?;
+    let result = query_and_commit(&state, &entry, ticket).await;
+    #[cfg(desktop)]
+    if let Some(plan) = manual_plan {
+        plan.finish();
+    }
+    let (outcome, maybe_action) = result?;
+    #[cfg(desktop)]
+    if outcome.ok {
+        crate::message_center::prune(app, &state);
+    }
 
     if matches!(
         maybe_action,
@@ -2524,6 +2946,46 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
     after_state_change(app, &state);
     let _ = app.emit("provider-state-changed", &id);
     Ok(outcome)
+}
+
+/// 在配置屏障内核对身份、退役旧状态，再为当前源领票。网络 I/O 不持锁。
+fn prepare_refetch(
+    state: &AppState,
+    id: &str,
+    expected: Option<&SourceFingerprint>,
+    adopt_manual: impl FnOnce(&ProviderEntry),
+) -> Result<(ProviderEntry, QueryTicket, bool), String> {
+    state.commit_guard.with_config_write(|| {
+        let cfg = state.load_config()?;
+        let entry = cfg
+            .providers
+            .into_iter()
+            .find(|p| p.id == id && p.enabled)
+            .ok_or_else(|| lang_of(state).err_entry_not_enabled(id))?;
+        let source = source_fingerprint(&entry);
+        if expected.is_some_and(|plan| plan != &source) {
+            return Err(format!("查询计划来源已改变：{id}"));
+        }
+        let stored = state
+            .results
+            .read()
+            .unwrap()
+            .get(id)
+            .and_then(|st| st.source.clone());
+        #[cfg(desktop)]
+        let known = [stored, state.poll_scheduler.source(id)];
+        #[cfg(not(desktop))]
+        let known = [stored];
+        let changed = known.iter().flatten().any(|old| **old != source);
+        if changed {
+            let same = known.iter().flatten().all(|old| old.same_account(&entry));
+            retire_poll_source(state, id, same.then_some(&entry));
+        }
+        if expected.is_none() {
+            adopt_manual(&entry);
+        }
+        Ok((entry, state.commit_guard.tracker.issue_ticket(id), changed))
+    })
 }
 
 /// 引擎查询 + 票据校验提交，返回本次查询对调用方的结果与待派发的提醒动作
@@ -2543,24 +3005,10 @@ async fn query_and_commit(
         .commit_guard
         .query_flights
         .acquire(&entry.id, generation);
-    match flight
+    let ((outcome, action), leader) = flight
         .run_or_join(run_query_and_commit(state, entry, ticket))
-        .await?
-    {
-        Some(committed) => Ok(committed),
-        None => {
-            // 并入在途那次：先行者已把结果提交进共享结果表并完成提醒与广播，
-            // 这里只复用其已提交的结果，不再查询、不重复提交
-            let outcome = state
-                .results
-                .read()
-                .unwrap()
-                .get(&entry.id)
-                .map(crate::state::EntryState::outcome)
-                .unwrap_or_default();
-            Ok((outcome, None))
-        }
-    }
+        .await?;
+    Ok((outcome, if leader { action } else { None }))
 }
 
 /// 真正发起一次引擎查询并按票据提交（单飞闸门保护的「查询」段——必须把
@@ -2575,9 +3023,7 @@ async fn run_query_and_commit(
     let result = engine.query(&state.vault, entry).await;
     // 在途查询迟到复核：同时核验条目仍在启用且配置版本/采样序数未被超越（#11）
     commit_refetch_result_with_live_check(state, entry, result, ticket, || {
-        AppConfig::load(&state.paths.config())
-            .map(|cfg| cfg.providers.iter().any(|p| p.id == entry.id && p.enabled))
-            .unwrap_or(true)
+        query_source_live(state, entry)
     })
 }
 
@@ -2587,21 +3033,36 @@ pub async fn query_provider(app: AppHandle, id: String) -> Result<QueryOutcome, 
     refetch_and_store(&app, id).await
 }
 
-/// 读取结果表中全部条目的当前状态（内存读，不发起网络请求）。
+#[tauri::command]
+pub fn get_querying_providers(state: State<'_, AppState>) -> Vec<String> {
+    state.querying.ids()
+}
+
+/// 读取与磁盘配置同源的条目状态，不发起网络请求。
 /// 悬停面板多条目列表一次消费，避免按 id 逐个 IPC。
 #[tauri::command]
 pub fn get_provider_states(
     state: State<'_, AppState>,
 ) -> std::collections::HashMap<String, QueryOutcome> {
-    states_from_results(&state.results.read().unwrap())
+    visible_provider_states(&state)
+}
+
+fn visible_provider_states(state: &AppState) -> std::collections::HashMap<String, QueryOutcome> {
+    let Ok(cfg) = state.load_config() else {
+        return Default::default();
+    };
+    states_from_results(AppState::matching_results(
+        &cfg,
+        &state.results.read().unwrap(),
+    ))
 }
 
 /// 结果表 → 全部条目的 IPC 形状（纯函数，供批量命令与单测共用）。
-fn states_from_results(
-    results: &std::collections::HashMap<String, EntryState>,
+fn states_from_results<'a>(
+    results: impl IntoIterator<Item = (&'a String, &'a EntryState)>,
 ) -> std::collections::HashMap<String, QueryOutcome> {
     results
-        .iter()
+        .into_iter()
         .map(|(id, entry)| (id.clone(), entry.outcome()))
         .collect()
 }
@@ -2610,14 +3071,20 @@ fn states_from_results(
 /// 悬停面板与主窗口共享后端结果，避免两个 WebView 对同一平台重复查询。
 #[tauri::command]
 pub fn get_provider_state(state: State<'_, AppState>, id: String) -> QueryOutcome {
+    let cfg = state.load_config().ok();
     let results = state.results.read().unwrap();
-    match results.get(&id) {
-        Some(entry) => entry.outcome(),
-        None => QueryOutcome {
+    cfg.as_ref()
+        .and_then(|cfg| cfg.providers.iter().find(|p| p.id == id))
+        .and_then(|p| {
+            results
+                .get(&id)
+                .filter(|sample| sample.source.as_deref() == Some(&source_fingerprint(p)))
+        })
+        .map(EntryState::outcome)
+        .unwrap_or_else(|| QueryOutcome {
             ok: true,
             ..Default::default()
-        },
-    }
+        })
 }
 
 fn get_history_from_store(
@@ -2757,32 +3224,68 @@ pub fn apply_settings_patch(base: &mut Settings, patch: &SettingsPatch) {
 
 fn persist_usage_comparison_settings(
     state: &AppState,
-    value: Option<Vec<quota_core::UsageComparisonSeries>>,
+    edit: impl FnOnce(
+        Option<Vec<quota_core::UsageComparisonSeries>>,
+    ) -> Option<Vec<quota_core::UsageComparisonSeries>>,
 ) -> Result<(), String> {
-    let mut settings = state.settings.read().unwrap().clone();
-    settings.usage_comparison_series = value;
-    settings.sanitize();
-    let lang = Lang::parse(&settings.language);
-    settings
-        .save(&state.paths.settings())
-        .map_err(|e| lang.err_settings_save(&e))?;
-    *state.settings.write().unwrap() = settings;
-    Ok(())
+    let mut current = state.settings.write().unwrap();
+    let lang = Lang::parse(&current.language);
+    current
+        .update_comparison_series(&state.paths.settings(), edit)
+        .map_err(|e| lang.err_settings_save(&e))
 }
 
-/// 设置落盘的共用副作用核心（save_settings / patch_settings 共用）。
-/// 顺序约定：磁盘为权威状态——
-/// 1. 先落盘（失败则内存不动，前端展示错误，三方一致）；
-/// 2. 落盘成功后同步内存；
-/// 3. 托盘按新阈值重建（阈值变更即时反映，不受后续自启失败影响）；
-/// 4. 开启自启时每次保存同步注册（可修复丢失执行项）；注册失败时
-///    回滚磁盘与内存的 autostart 意图为旧值（保证
-///    重按「保存」会真正重试注册，而非跳过比较后假成功），其余设置保留。
-fn persist_settings(
-    app: &AppHandle,
+/// 调用者已持配置屏障。账户变更清除身份相关状态；同账户换路由只重绑待发边沿。
+pub(crate) fn retire_poll_source(state: &AppState, id: &str, same_account: Option<&ProviderEntry>) {
+    let lock = state.commit_guard.tracker.entry_lock(id);
+    let _entry = lock.lock().unwrap_or_else(|p| p.into_inner());
+    state.results.write().unwrap().remove(id);
+    if let Some(entry) = same_account {
+        state.commit_guard.tracker.bump_route(entry);
+    } else {
+        state.commit_guard.tracker.bump_entry_rev(id, false);
+        clear_balance_alerts_for_entries(&state.paths.alert_state(), &[id]);
+        state
+            .message_center
+            .lock()
+            .unwrap()
+            .retain_balance_groups(|group| group != id);
+    }
+}
+
+struct SettingsCommit {
+    settings: Settings,
+    old_autostart: bool,
+    routed: Vec<String>,
+    sources_changed: bool,
+}
+
+enum SettingsChange<'a> {
+    Form(&'a Settings),
+    Patch(&'a SettingsPatch),
+}
+
+fn commit_settings(
     state: &AppState,
-    mut settings: Settings,
-) -> Result<(), String> {
+    edit: SettingsChange<'_>,
+    mut refresh: impl FnMut(&ProviderEntry),
+) -> Result<SettingsCommit, String> {
+    // 锁顺序与查询/CLI 对账一致：目录屏障 → 设置。Worker 不可能在换引擎与换票之间领票。
+    let _barrier = state.commit_guard.barrier.write().unwrap();
+    let mut current = state.settings.write().unwrap();
+    let replaces_series =
+        matches!(edit, SettingsChange::Patch(p) if p.usage_comparison_series.is_some());
+    let (mut settings, disk) = current
+        .for_edit(&state.paths.settings(), replaces_series)
+        .map_err(|e| Lang::parse(&current.language).err_settings_save(&e))?;
+    match edit {
+        SettingsChange::Form(form) => {
+            let mut next = form.clone();
+            preserve_non_form_settings(&mut next, &settings);
+            settings = next;
+        }
+        SettingsChange::Patch(patch) => apply_settings_patch(&mut settings, patch),
+    }
     let lang = Lang::parse(&settings.language);
     settings.sanitize();
     // 阈值组合硬门禁（#132）：非法组合阻止落盘（前端已就地拦截，此处
@@ -2795,30 +3298,96 @@ fn persist_settings(
     ) {
         return Err(lang.err_recovery_threshold_conflict());
     }
-    let old_autostart = state.settings.read().unwrap().autostart;
-
-    let (old_proxy_port, old_proxy_host) = {
-        let s = state.settings.read().unwrap();
-        (s.update_proxy_port, s.update_proxy_host.clone())
+    let old_autostart = current.autostart;
+    let candidate = if current.proxy_route() != settings.proxy_route() {
+        let cfg = state.load_config()?;
+        let (host, port) = settings.proxy_route();
+        let engine = crate::state::build_engine(host, port).map_err(|e| e.to_string())?;
+        Some((cfg, engine))
+    } else {
+        None
     };
     settings
-        .save(&state.paths.settings())
+        .save_merged(&state.paths.settings(), disk)
         .map_err(|e| lang.err_settings_save(&e))?;
-    *state.settings.write().unwrap() = settings.clone();
+    #[cfg(desktop)]
+    if current.refresh_interval_minutes != settings.refresh_interval_minutes {
+        state
+            .poll_scheduler
+            .set_interval(settings.refresh_interval_minutes);
+    }
+    let routed_config = candidate.map(|(cfg, engine)| {
+        crate::state::install_engine(state, &settings, engine, "settings_change");
+        cfg
+    });
+    *current = settings.clone();
+    drop(current);
+    let mut routed = Vec::new();
+    let mut sources_changed = false;
+    if let Some(cfg) = routed_config {
+        for entry in cfg.providers.iter().filter(|p| p.enabled && p.use_proxy) {
+            #[cfg(desktop)]
+            let prior = state.poll_scheduler.source(&entry.id);
+            #[cfg(mobile)]
+            let prior = state
+                .results
+                .read()
+                .unwrap()
+                .get(&entry.id)
+                .and_then(|s| s.source.clone());
+            if let Some(old) = prior.filter(|fp| **fp != source_fingerprint(entry)) {
+                retire_poll_source(state, &entry.id, old.same_account(entry).then_some(entry));
+                sources_changed = true;
+            } else {
+                state.commit_guard.tracker.bump_route(entry);
+            }
+            refresh(entry);
+            routed.push(entry.id.clone());
+        }
+    }
+    Ok(SettingsCommit {
+        settings,
+        old_autostart,
+        routed,
+        sources_changed,
+    })
+}
+
+/// 先提交本地设置和查询路由，再同步平台托盘、后台调度与自启动。
+fn persist_settings(
+    app: &AppHandle,
+    state: &AppState,
+    edit: SettingsChange<'_>,
+) -> Result<(), String> {
+    let SettingsCommit {
+        settings,
+        old_autostart,
+        routed,
+        sources_changed,
+    } = commit_settings(state, edit, |_entry| {
+        #[cfg(desktop)]
+        crate::poll_sched::sync_entry(app, state, _entry, true);
+    })?;
+    let lang = Lang::parse(&settings.language);
     // Android：后台刷新调度随设置落盘即时同步（开关/周期变更生效，
     // UPDATE 策略见 background.rs；失败仅日志，不影响保存结果）。
     // 置于 autostart 分支之前——其失败路径 return Err 提前退出，后置
     // 会让已落盘的后台刷新开关等下次保存/冷启动才同步调度
     #[cfg(target_os = "android")]
     crate::background::schedule_background_work(state);
-    tray::rebuild(app, state); // 阈值/语言/主题/每圈单位变化即时反映
-    // 网络代理（主机/端口）变更即时生效：热重建查询引擎（读锁内查询
-    // 继续用旧客户端跑完，写锁仅在换新实例的瞬间持有）
-    if (old_proxy_port != settings.update_proxy_port
-        || old_proxy_host != settings.update_proxy_host)
-        && let Err(e) = crate::state::rebuild_engine(state, "settings_change")
-    {
-        log::warn!("代理变更后重建查询引擎失败：{e}");
+    if !crate::theme_watch::sync_resolved_theme(app, state) {
+        tray::rebuild(app, state); // 主题未变也要应用新的阈值、语言与每圈单位
+    }
+    if sources_changed {
+        save_snapshots_serialized(state);
+        crate::message_center::changed(app);
+        #[cfg(desktop)]
+        let _ = app.emit(PROVIDERS_CHANGED_EVENT, ());
+    }
+    for id in routed {
+        #[cfg(mobile)]
+        emit_providers_changed(app, &id);
+        redispatch_pending_alerts(app, state, Some(&id));
     }
 
     // 便携形态禁止自启动：执行项指向介质路径会在移除后失效。
@@ -2842,24 +3411,21 @@ fn persist_settings(
     };
     if let Err(e) = autostart_result {
         // 回滚 autostart 意图（磁盘 + 内存）：保持「重按保存即重试」语义
-        settings.autostart = old_autostart;
-        if let Err(io) = settings.save(&state.paths.settings()) {
+        let mut current = state.settings.write().unwrap();
+        if let Err(io) = current.rollback_autostart(&state.paths.settings(), old_autostart) {
             eprintln!("自启失败后回滚 settings.json 失败：{io}");
         }
-        *state.settings.write().unwrap() = settings;
         return Err(lang.err_autostart_apply(&e));
     }
     Ok(())
 }
 
-/// GUI 全量设置表单不编辑 CLI 可旁路写入的字段；保存前以磁盘值覆盖陈旧前端值，
-/// 避免常驻 GUI 在 CLI 导入后把比较组合或更新节流时间戳写回旧状态。
-/// `tray_icon_entry_id` 同属表单不拥有的字段：设置对话框打开期间，托盘菜单
-/// 或悬停面板的 on/off 环可能已改写显示目标，全量保存不得把旧值写回。
-fn merge_cli_owned_settings(incoming: &mut Settings, disk: &Settings) {
+/// 表单不拥有这些字段：CLI、托盘、主窗生命周期均可独立更新。
+fn preserve_non_form_settings(incoming: &mut Settings, disk: &Settings) {
     incoming.update_last_check = disk.update_last_check;
     incoming.usage_comparison_series = disk.usage_comparison_series.clone();
     incoming.tray_icon_entry_id = disk.tray_icon_entry_id.clone();
+    incoming.main_window_state = disk.main_window_state.clone();
 }
 
 /// 全量保存设置（设置对话框「保存」按钮）。
@@ -2867,11 +3433,9 @@ fn merge_cli_owned_settings(incoming: &mut Settings, disk: &Settings) {
 pub fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
-    mut settings: Settings,
+    settings: Settings,
 ) -> Result<(), String> {
-    let disk = Settings::load(&state.paths.settings());
-    merge_cli_owned_settings(&mut settings, &disk);
-    persist_settings(&app, &state, settings)
+    persist_settings(&app, &state, SettingsChange::Form(&settings))
 }
 
 /// 局部更新设置：后端读现值 → 应用 patch → 走统一的落盘副作用。
@@ -2882,38 +3446,41 @@ pub fn patch_settings(
     patch: SettingsPatch,
 ) -> Result<(), String> {
     // 磁盘是跨进程权威状态：CLI 可能在 GUI 常驻期间更新比较组合或节流时间戳。
-    let mut current = Settings::load(&state.paths.settings());
-    apply_settings_patch(&mut current, &patch);
-    persist_settings(&app, &state, current)
+    persist_settings(&app, &state, SettingsChange::Patch(&patch))
 }
 
 /// 前端推送解析后的实际主题（theme context 解析三态的结果）。
 ///
-/// 为什么走前端推送而非 Rust 侧监听 `WindowEvent::ThemeChanged`：
-/// 该事件反映窗口当前主题，在前端 `setTheme` 强制 light/dark 后不再随
-/// 系统变化，语义与「托盘圆环该用什么配色」不完全一致；前端 matchMedia
-/// 是 system 跟随的统一真源（主动设置与系统变化都汇入同一路径），
-/// 实现成本与跨平台一致性均更优。主题推送若缺失，托盘停留浅色
-/// （`AppState::resolved_theme` 初始 false），影响仅限图标配色。
+/// Windows 以保存的设置和原生主题为准，迟到的窗口推送不能覆盖它；
+/// 其他平台沿用 matchMedia 的解析值。
 #[tauri::command]
 pub fn set_resolved_theme(
     app: AppHandle,
     state: State<'_, AppState>,
     theme: String,
 ) -> Result<(), String> {
-    let dark = match theme.as_str() {
-        "dark" => true,
-        "light" => false,
-        _ => return Ok(()), // 未知值忽略（前端契约内不出现）
-    };
-    let changed = {
-        let mut guard = state.resolved_theme.write().unwrap();
-        let changed = *guard != dark;
-        *guard = dark;
-        changed
-    }; // 写锁先释放——rebuild 内部要读同字段
-    if changed {
-        tray::rebuild(&app, &state);
+    #[cfg(windows)]
+    {
+        if matches!(theme.as_str(), "dark" | "light") {
+            crate::theme_watch::sync_with_fallback(&app, &state, theme == "dark");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let dark = match theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => return Ok(()), // 未知值忽略（前端契约内不出现）
+        };
+        let changed = {
+            let mut guard = state.resolved_theme.write().unwrap();
+            let changed = *guard != dark;
+            *guard = dark;
+            changed
+        }; // 写锁先释放——rebuild 内部要读同字段
+        if changed {
+            tray::rebuild(&app, &state);
+        }
     }
     Ok(())
 }
@@ -2941,21 +3508,24 @@ pub struct SnapshotView {
 
 #[tauri::command]
 pub fn get_snapshots(state: State<'_, AppState>) -> Result<BTreeMap<String, SnapshotView>, String> {
+    let cfg = state.load_config()?;
     let results = state.results.read().unwrap();
-    Ok(snapshots_from_results(&results)
-        .entries
-        .into_iter()
-        .map(|(id, snapshot)| {
-            let tray_window_ids = results[&id].tray_window_ids.clone();
-            (
-                id,
-                SnapshotView {
-                    snapshot,
-                    tray_window_ids,
-                },
-            )
-        })
-        .collect())
+    Ok(
+        snapshots_from_results(AppState::matching_results(&cfg, &results))
+            .entries
+            .into_iter()
+            .map(|(id, snapshot)| {
+                let tray_window_ids = results[&id].tray_window_ids.clone();
+                (
+                    id,
+                    SnapshotView {
+                        snapshot,
+                        tray_window_ids,
+                    },
+                )
+            })
+            .collect(),
+    )
 }
 
 // ---- 便携启动门控（BootGate） ----------------------------------------------
@@ -2965,8 +3535,10 @@ pub fn get_snapshots(state: State<'_, AppState>) -> Result<BTreeMap<String, Snap
 #[serde(rename_all = "camelCase")]
 pub struct BootStateDto {
     pub ready: bool,
-    /// 便携首启待确认（ready=false 时的唯一成因）。
+    pub instance_already_running: bool,
+    /// 待用户确认与已认领初始化互斥。
     pub pending_portable_init: bool,
+    pub portable_init_in_progress: bool,
     /// 前端壳层平台；Android 必须使用触摸优先交互，不能依赖 hover。
     pub platform: &'static str,
 }
@@ -3025,16 +3597,45 @@ fn ensure_desktop_only(lang: Lang) -> Result<(), String> {
 
 #[tauri::command]
 pub fn get_boot_state(app: AppHandle) -> BootStateDto {
-    // AppState 已托管 = 启动完成；BootGate.pending 有值 = 待确认
-    let ready = app.try_state::<crate::state::AppState>().is_some();
-    let pending = app
-        .try_state::<crate::state::BootGate>()
-        .is_some_and(|g| g.pending.lock().unwrap().is_some());
+    boot_snapshot(
+        app.try_state::<crate::state::BootGate>().as_deref(),
+        app.try_state::<AppState>().is_some(),
+    )
+}
+
+fn boot_snapshot(gate: Option<&crate::state::BootGate>, backend_ready: bool) -> BootStateDto {
+    let (pending, initializing) = gate.map(|g| g.portable_flags()).unwrap_or_default();
+    let ready = !pending && !initializing && backend_ready;
     BootStateDto {
         ready,
+        instance_already_running: false, // 兼容旧字段；提示只由监听就绪后的专用命令读清。
         pending_portable_init: pending,
+        portable_init_in_progress: initializing,
         platform: runtime_platform_for(std::env::consts::OS),
     }
+}
+
+#[tauri::command]
+pub fn take_pending_instance_notice(app: AppHandle) -> bool {
+    #[cfg(desktop)]
+    {
+        app.state::<crate::main_window::MainWindowLifecycle>()
+            .take_pending_instance_notice()
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        false
+    }
+}
+
+#[tauri::command]
+pub fn set_main_window_tab(app: AppHandle, tab: String) {
+    #[cfg(desktop)]
+    app.state::<crate::main_window::MainWindowLifecycle>()
+        .set_tab(tab);
+    #[cfg(mobile)]
+    let _ = (app, tab);
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -3043,20 +3644,9 @@ fn apply_autostart(_app: &AppHandle, _enable: bool, lang: Lang) -> Result<(), St
 }
 
 /// 便携首启确认：创建主密钥（用户已在 Web 确认页显式接受固定安全
-/// 提示）→ 补齐 AppState/托盘/悬停窗/调度器。
+/// 提示）→ 补齐 AppState、托盘与后台调度器。
 ///
-/// 并发契约：`BootGate.pending` 以锁内 take 作一次性认领——并发的
-/// 第二个调用拿不到 mode 且 AppState 未就绪时静默 Ok（跟随第一个
-/// 调用的结果，杜绝双装配：setup_surfaces 二次执行会因固定窗口
-/// label 冲突弹「初始化失败」误伤成功初始化）；认领后中途失败则
-/// 回填 pending 允许重试。
-///
-/// 必须 async：Windows 上 WebView2 IPC 回调在主线程触发，同步命令
-/// 即在主线程 IPC 调用栈内执行，且 run_on_main_thread 对主线程调用方
-/// 是**同步直执**而非异步入队（tauri-runtime-wry send_user_message 的
-/// 主线程分支）——栈内同步建 WebView2 会等一个需要主线程泵消息才能
-/// 完成的初始化，自等待死锁（P0：确认后按钮灰死）。async 命令跑在
-/// 线程池，run_on_main_thread 变为真正异步入队，主线程退栈后执行。
+/// 只有认领门控的调用负责初始化；待托盘装配完成才报告就绪。
 #[tauri::command]
 pub async fn confirm_portable_init(app: AppHandle) -> Result<(), String> {
     if app.try_state::<crate::state::AppState>().is_some() {
@@ -3065,28 +3655,46 @@ pub async fn confirm_portable_init(app: AppHandle) -> Result<(), String> {
     let gate = app
         .try_state::<crate::state::BootGate>()
         .ok_or("启动门控不存在：非便携首启场景")?;
-    let mode = match gate.pending.lock().unwrap().take() {
-        Some(mode) => mode,
-        None => {
-            // 认领失败：pending=None 且 AppState 未就绪（开头幂等分支
-            // 未命中）只可能是另一并发确认 in-flight——静默跟随其结果。
-            // 成功则 AppState 随后可见；失败则 pending 已回填可重试
-            return Ok(());
-        }
+    let Some(mode) = gate.claim() else {
+        return Ok(());
     };
-    let result = confirm_portable_init_claimed(&app, &mode);
-    if result.is_err() {
-        // 回填门控：失败可重试（重试走完整流程，幂等分支此时不命中）
-        *gate.pending.lock().unwrap() = Some(mode);
+    let result = confirm_portable_init_claimed(&app, &mode).await;
+    let exit = finish_portable_gate(&gate, mode, result.is_ok(), |event| {
+        let _ = app.emit_to("main", event, ());
+    });
+    if exit {
+        crate::request_app_exit(&app);
+    } else if let Err(e) = &result
+        && app.try_state::<AppState>().is_some()
+    {
+        // 密钥和状态已建立，原生托盘装配失败不可原地重试。保留诊断，退出后可正常重启。
+        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+        let handle = app.clone();
+        app.dialog()
+            .message(format!("QuotaTray 初始化失败：\n{e}"))
+            .kind(MessageDialogKind::Error)
+            .title("QuotaTray")
+            .show(move |_| crate::request_app_exit(&handle));
     }
     result
 }
 
-/// 认领后的确认主体（同步；被 async 命令在线程池调用）。失败路径
+fn finish_portable_gate(
+    gate: &crate::state::BootGate,
+    mode: quota_core::RuntimeMode,
+    success: bool,
+    notify_main: impl FnOnce(&'static str),
+) -> bool {
+    let exit = gate.finish(mode, success);
+    notify_main("portable-init-finished");
+    exit
+}
+
+/// 认领后的确认主体（命令线程池初始化，在主线程装配托盘）。失败路径
 /// 回滚本次新建的 key 与 marker——门控期 key 必然不存在，删除安全；
 /// marker 仅回滚本次新建的（便携 zip 自带的 marker 不动）——维持
 /// 「确认失败不残留敏感/形态文件」，用户重试或取消都回到干净态。
-fn confirm_portable_init_claimed(
+async fn confirm_portable_init_claimed(
     app: &AppHandle,
     mode: &quota_core::RuntimeMode,
 ) -> Result<(), String> {
@@ -3123,37 +3731,13 @@ fn confirm_portable_init_claimed(
         }
         return init;
     }
-    // 窗口/托盘创建经主线程任务队列异步执行（setup_surfaces 的线程
-    // 亲和性注释）：命令立即返回，前端 refetch 即见 ready 进入主界面
     let handle = app.clone();
-    let scheduled = app.run_on_main_thread(move || {
-        if let Err(e) = crate::setup_surfaces(&handle) {
-            use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-            // 非阻塞 show + 回调退出：blocking_show 禁止在主线程调用
-            // （插件文档：会冻结事件循环直至对话框关闭）
-            let for_exit = handle.clone();
-            handle
-                .dialog()
-                .message(format!("QuotaTray 初始化失败：\n{e}"))
-                .kind(MessageDialogKind::Error)
-                .title("QuotaTray")
-                .show(move |_| {
-                    for_exit.exit(1);
-                });
-        }
-    });
-    if let Err(e) = scheduled {
-        // 调度失败 ≈ 事件循环已死（进程正在退出），本会话无托盘/调度器
-        // 的半态无可救药：弹窗后终止（key 已建，重启即正常启动）
-        use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-        app.dialog()
-            .message(format!("QuotaTray 初始化失败：\n主线程调度失败：{e}"))
-            .kind(MessageDialogKind::Error)
-            .title("QuotaTray")
-            .blocking_show();
-        app.exit(1);
-    }
-    Ok(())
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(crate::setup_surfaces(&handle));
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
 }
 
 /// 便携首启取消：只清理本会话产生的 WebView2 缓存并退出。**不删整个
@@ -3168,13 +3752,12 @@ fn confirm_portable_init_claimed(
 #[tauri::command]
 pub fn cancel_portable_init(app: AppHandle) -> Result<(), String> {
     if let Some(gate) = app.try_state::<crate::state::BootGate>()
-        && let Some(quota_core::RuntimeMode::Portable { root }) =
-            gate.pending.lock().unwrap().clone()
+        && let Some(quota_core::RuntimeMode::Portable { root }) = gate.pending_mode()
     {
         // WebView2 进程存活期间句柄锁定，删除尽力而为
         let _ = std::fs::remove_dir_all(root.join("WebView2"));
     }
-    app.exit(0);
+    crate::request_app_exit(&app);
     Ok(())
 }
 
@@ -3374,7 +3957,7 @@ pub fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
     crate::update_ctl::run_installer(&state, lang)?;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(400));
-        app.exit(0);
+        crate::request_app_exit(&app);
     });
     Ok(())
 }
@@ -3594,11 +4177,16 @@ pub fn set_app_foreground(
             .unwrap_or_else(|p| p.into_inner());
         crate::state::APP_FOREGROUND.store(foreground, std::sync::atomic::Ordering::Relaxed);
         crate::state::APP_FOREGROUND_CALIBRATED.store(true, std::sync::atomic::Ordering::Relaxed);
-        if foreground {
+        // 桌面实时边沿由派发者交给会话中心和系统通知，窗口唤起不抢先取走。
+        #[cfg(desktop)]
+        let notices = Vec::new();
+        #[cfg(mobile)]
+        let notices = if foreground {
             take_balance_alerts_locked(&state.commit_guard, &state.paths)
         } else {
             Vec::new()
-        }
+        };
+        notices
     };
     // 回前台补检（T-06）：磁盘重载（接收 CLI 写入）+ 到期网络检查；
     // 后台任务不阻塞命令返回。退后台不触发。
@@ -3639,7 +4227,7 @@ mod tests {
         );
         assert!(remember_balance_alert(
             &guard,
-            id,
+            &original,
             ticket,
             BalanceAlertAction::LowNotify {
                 remaining_percent: 8.0
@@ -3660,6 +4248,14 @@ mod tests {
             guard.tracker.pending_alert(id, ticket).is_none(),
             "旧的送达票据必须失效"
         );
+        #[cfg(desktop)]
+        {
+            let rebound = guard.tracker.pending_deliveries(Some(id));
+            assert_eq!(rebound.len(), 1, "桌面调度器应能在无窗口时补送重绑的边沿");
+            assert_ne!(rebound[0].1, ticket);
+            assert_eq!(rebound[0].1.seq, ticket.seq);
+            assert!(guard.tracker.pending_alert(id, rebound[0].1).is_some());
+        }
         let _barrier = guard.barrier.write().unwrap();
         let notices = take_balance_alerts_locked(&guard, &paths);
         assert_eq!(notices.len(), 1, "同源改名不得吞掉待发低额");
@@ -3693,7 +4289,7 @@ mod tests {
         );
         assert!(remember_balance_alert(
             &guard,
-            id,
+            &entry(id),
             low_ticket,
             BalanceAlertAction::LowNotify {
                 remaining_percent: 8.0
@@ -3811,6 +4407,24 @@ mod tests {
             "C:\\Users\\demo\\backup.qtray-export"
         ));
         assert!(!is_android_document_uri("/tmp/backup.qtray-export"));
+    }
+
+    #[test]
+    fn round2_portable_finished_reports_committed_phase_on_success_and_failure() {
+        let gate = crate::state::BootGate::new(quota_core::RuntimeMode::Portable {
+            root: "unused".into(),
+        });
+        for success in [false, true] {
+            let mode = gate.claim().unwrap();
+            let mut received = None;
+            assert!(!finish_portable_gate(&gate, mode, success, |event| {
+                received = Some((event, gate.portable_flags()));
+            }));
+            assert_eq!(
+                received,
+                Some(("portable-init-finished", (!success, false)))
+            );
+        }
     }
 
     #[test]
@@ -4633,7 +5247,110 @@ mod tests {
         assert_eq!(order, ["a", "b", "c"]);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn pending_order_coalesces_300ms_and_close_or_exit_drains_once() {
+        let path = transfer_path("trailing-order", "backup.qtray-export");
+        let _sandbox = SandboxDir(path.parent().unwrap().to_owned());
+        let state = make_sandbox_state(path.parent().unwrap());
+        let cfg = AppConfig {
+            providers: vec![entry("a"), entry("b"), entry("c")],
+            ..Default::default()
+        };
+        cfg.save(&state.paths.config()).unwrap();
+        let schedule = |order: [&str; 3]| {
+            schedule_order(&state, order.map(str::to_owned).to_vec(), None).unwrap()
+        };
+        let ids = || {
+            AppConfig::load(&state.paths.config())
+                .unwrap()
+                .providers
+                .into_iter()
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+        };
+        schedule(["b", "a", "c"]);
+        tokio::time::advance(std::time::Duration::from_millis(299)).await;
+        schedule(["b", "c", "a"]);
+        tokio::time::advance(std::time::Duration::from_millis(299)).await;
+        assert!(!drain_order(&state, false).unwrap());
+        assert_eq!(ids(), ["a", "b", "c"]);
+        tokio::time::advance(std::time::Duration::from_millis(1)).await;
+        assert!(drain_order(&state, false).unwrap());
+        assert_eq!(ids(), ["b", "c", "a"]);
+        schedule(["c", "a", "b"]);
+        assert!(
+            drain_order(&state, true).unwrap(),
+            "关窗或显式退出不等待定时器"
+        );
+        assert!(!drain_order(&state, true).unwrap(), "退出跟随关窗时不重写");
+        assert_eq!(ids(), ["c", "a", "b"]);
+
+        quota_core::export_config_to_path_with_options(
+            &cfg,
+            &state.vault,
+            None,
+            None,
+            &quota_core::ExportOptions::Convenient,
+            &path,
+        )
+        .unwrap();
+        schedule(["b", "a", "c"]);
+        apply_import_at_with_barrier(
+            &state,
+            &path,
+            &quota_core::ImportOptions {
+                strategy: quota_core::ImportStrategy::Overwrite,
+                password: None,
+            },
+        )
+        .unwrap();
+        assert!(!drain_order(&state, true).unwrap());
+        assert_eq!(ids(), ["a", "b", "c"], "同 ID 的覆盖导入也废弃旧序");
+        schedule(["c", "b", "a"]);
+        let mut edited = cfg;
+        edited.providers.swap(0, 1);
+        edited.save(&state.paths.config()).unwrap();
+        assert!(drain_order(&state, true).is_err());
+        assert_eq!(ids(), ["b", "a", "c"], "不覆盖外部 CLI 的改动");
+        // 未提供起拖基线的旧调用方：保留接单时的配置快照校验，同 ID 换账户也拒写。
+        schedule(["a", "c", "b"]);
+        edited.providers[0].base_url = Some("https://new-source.invalid".into());
+        edited.save(&state.paths.config()).unwrap();
+        assert!(
+            drain_order(&state, true).is_err(),
+            "旧调用不能重排已换源条目"
+        );
+        assert_eq!(
+            AppConfig::load(&state.paths.config()).unwrap().providers,
+            edited.providers
+        );
+    }
+
     /// 单条目重排为恒等操作（卡片数为 1 时前端不会发起，防御性契约）。
+    #[test]
+    fn round2_empty_order_skips_barrier_and_drag_base_precedes_ipc() {
+        let path = transfer_path("round2-order", "config.json");
+        let _dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&_dir.0);
+        let held = state.commit_guard.barrier.write().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = state.clone();
+        let thread = std::thread::spawn(move || tx.send(drain_order(&other, true)).ok());
+        let drained = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        thread.join().unwrap();
+        assert_eq!(drained.unwrap(), Ok(false));
+        let cfg = AppConfig {
+            providers: ["b", "a", "c"].map(entry).to_vec(),
+            ..Default::default()
+        };
+        cfg.save(&path).unwrap();
+        let ids = |a: [&str; 3]| a.map(str::to_owned).to_vec();
+        let scheduled = schedule_order(&state, ids(["c", "b", "a"]), Some(ids(["a", "b", "c"])));
+        assert!(scheduled.is_err() || drain_order(&state, true).is_err());
+        assert_eq!(AppConfig::load(&path).unwrap().providers, cfg.providers);
+    }
+
     #[test]
     fn reorder_providers_in_place_single_entry_is_noop() {
         let mut providers = vec![entry("only")];
@@ -6111,11 +6828,19 @@ mod tests {
             }]),
             // 设置对话框打开期间由托盘/on-off 环改写的显示目标
             tray_icon_entry_id: Some("TARGET".into()),
+            main_window_state: Some(crate::settings::MainWindowState {
+                last_tab: "usage".into(),
+                ..Default::default()
+            }),
             ..Settings::default()
         };
 
-        merge_cli_owned_settings(&mut incoming, &disk);
+        preserve_non_form_settings(&mut incoming, &disk);
 
+        assert_eq!(
+            incoming.main_window_state, disk.main_window_state,
+            "旧表单不能覆盖本机窗口记忆"
+        );
         assert_eq!(incoming.update_last_check, Some(20));
         assert_eq!(
             incoming.usage_comparison_series,
@@ -6127,6 +6852,87 @@ mod tests {
             "显示目标以磁盘为准，全量保存不回滚"
         );
         assert_eq!(incoming.theme, "dark", "GUI 表单拥有的字段保持提交值");
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn main_window_close_merges_disk_fields_and_keeps_session_state_on_io_error() {
+        let path = transfer_path("main-window-merge", "settings.json");
+        let mut stale = Settings::default();
+        let saved = crate::settings::MainWindowState {
+            last_tab: "usage".into(),
+            ..Default::default()
+        };
+        std::fs::write(
+            &path,
+            r#"{"update_last_check":12345,"theme":"dark","other_version":17}"#,
+        )
+        .unwrap();
+        stale.remember_main_window(&path, saved.clone()).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["main_window_state"]["last_tab"], "usage");
+        assert_eq!(disk["update_last_check"], 12345);
+        assert_eq!(disk["theme"], "dark");
+        assert_eq!(disk["other_version"], 17);
+
+        std::fs::write(&path, b"{broken").unwrap();
+        let latest = crate::settings::MainWindowState::default();
+        assert!(stale.remember_main_window(&path, latest.clone()).is_err());
+        assert_eq!(stale.main_window_state, Some(latest));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn configuration_export_excludes_local_main_window_state() {
+        let config = transfer_path("local-window", "config.json");
+        let dir = config.parent().unwrap();
+        let bundle = dir.join("backup.qtray-export");
+        let settings_path = dir.join("settings.json");
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+        AppConfig::default().save(&config).unwrap();
+        let mut settings = Settings {
+            usage_comparison_series: Some(Vec::new()),
+            ..Settings::default()
+        };
+        let export = |settings: &Settings| {
+            settings.save(&settings_path).unwrap();
+            export_configuration_at(
+                &config,
+                &bundle,
+                &vault,
+                None,
+                settings.usage_comparison_series.as_deref(),
+                &quota_core::ExportOptions::Convenient,
+            )
+            .unwrap();
+            std::fs::metadata(&bundle).unwrap().len()
+        };
+        let without_window = export(&settings);
+        settings.main_window_state = Some(crate::settings::MainWindowState {
+            x: Some(-1200),
+            y: Some(48),
+            width: Some(900),
+            height: Some(640),
+            maximized: true,
+            last_tab: "usage".into(),
+        });
+        // 密文内容随机，长度不随机：不能在密文里 grep 字段名来断言未导出。
+        assert_eq!(export(&settings), without_window);
+        assert_eq!(
+            Settings::load(&settings_path).main_window_state,
+            settings.main_window_state
+        );
+        let imported = import_configuration_at(
+            &bundle,
+            &dir.join("imported.json"),
+            &vault,
+            &legacy_overwrite_options(),
+        )
+        .unwrap();
+        assert_eq!(imported.usage_comparison_series, Some(Vec::new()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -6244,7 +7050,7 @@ mod tests {
         diff_key2.api_key2_enc = Some("v1:bbb".into());
         assert!(query_source_changed(&base, &diff_key2));
 
-        // 2) clear_balance_alerts_for_entries 仅清理指定条目，clear_all_entries_quietly 清空磁盘全局状态
+        // 2) clear_balance_alerts_for_entries 仅清理指定条目，clear_all_entries 清空磁盘全局状态
         let dir = std::env::temp_dir().join(format!("qt-r5-m11-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6320,7 +7126,7 @@ mod tests {
             .or_default()
             .insert("w0".into());
         seeded_all.save(&all_alert_path).unwrap();
-        crate::alert_state::transact(|tx| tx.clear_all_entries_quietly(&all_alert_path, ""));
+        crate::alert_state::transact(|tx| tx.clear_all_entries(&all_alert_path)).unwrap();
         let wiped = crate::alert_state::AlertState::load(&all_alert_path);
         assert!(wiped.low_balance.is_empty());
         assert!(wiped.low_windows.is_empty());
@@ -6342,7 +7148,12 @@ mod tests {
             paths,
             settings: std::sync::RwLock::new(crate::settings::Settings::default()),
             results: std::sync::RwLock::new(std::collections::HashMap::new()),
+            snapshots_pending: false.into(),
             commit_guard,
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Default::default(),
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
@@ -6514,7 +7325,12 @@ mod tests {
             paths,
             settings: std::sync::RwLock::new(crate::settings::Settings::default()),
             results: std::sync::RwLock::new(std::collections::HashMap::new()),
+            snapshots_pending: false.into(),
             commit_guard,
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Default::default(),
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
@@ -6613,6 +7429,202 @@ mod tests {
         (state, http, e, SandboxDir(root))
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn round4_join_delivers_the_committed_sample_even_after_deletion() {
+        let (state, http, entry, _dir) =
+            sandbox_with_slow_http("r4-join", std::time::Duration::from_secs(1), false);
+        let ticket = || state.commit_guard.tracker.issue_ticket(&entry.id);
+        let (leader, joined) = tokio::join!(biased;
+            async {
+                let result = query_and_commit(&state, &entry, ticket()).await.unwrap();
+                remove_provider_from_config(&state, &entry.id).unwrap();
+                result
+            },
+            query_and_commit(&state, &entry, ticket()),
+        );
+        let (outcome, alert) = joined.unwrap();
+        assert_eq!(http.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(outcome.ok);
+        assert_eq!(outcome.at, leader.0.at);
+        assert_eq!(outcome.data, leader.0.data);
+        assert_eq!(alert, None);
+    }
+
+    #[test]
+    fn round4_read_and_manual_admission_reject_a_cli_replaced_source() {
+        let path = transfer_path("r4-source", "config.json");
+        let dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&dir.0);
+        let id = "r4-manual";
+        let old = entry(id);
+        let source = std::sync::Arc::new(source_fingerprint(&old));
+        state.results.write().unwrap().insert(
+            id.into(),
+            EntryState {
+                source: Some(source),
+                ..EntryState::from_sample(vec![UsageData::default()], 17, Some(&old.kind))
+            },
+        );
+        let cfg = |p: ProviderEntry| {
+            AppConfig {
+                providers: vec![p],
+                ..Default::default()
+            }
+            .save(&path)
+            .unwrap()
+        };
+        cfg(old.clone());
+        assert_eq!(visible_provider_states(&state)[id].at, Some(17));
+        let ticket = state.commit_guard.tracker.issue_ticket(id);
+        crate::alert_state::commit_low_edge(&state.paths.alert_state(), &[id], &[], None).unwrap();
+        crate::alert_state::hydrate_low_balance_notified(&state.paths.alert_state());
+        let notice = BalanceNotice {
+            kind: BalanceNoticeKind::LowBalance,
+            provider_id: id.into(),
+            name: id.into(),
+            remaining_percent: 1.,
+            at: 1,
+            seq: Some(9),
+        };
+        state
+            .message_center
+            .lock()
+            .unwrap()
+            .accept_balance_notices([&notice], 1);
+        cfg(ProviderEntry {
+            base_url: Some("https://changed.invalid".into()),
+            ..old
+        });
+        assert!(!visible_provider_states(&state).contains_key(id));
+        let (_, next, _) = prepare_refetch(&state, id, None, |_| {}).unwrap();
+        assert_ne!(next.rev, ticket.rev);
+        assert!(!state.results.read().unwrap().contains_key(id));
+        assert!(
+            !crate::alert_state::AlertState::load(&state.paths.alert_state())
+                .low_balance
+                .contains(id)
+        );
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(id)
+        );
+        assert!(state.message_center.lock().unwrap().accept_balance_notices(
+            [&BalanceNotice {
+                seq: Some(1),
+                ..notice
+            }],
+            2
+        ));
+    }
+
+    #[test]
+    fn round4_snapshot_waits_for_config_recovery_before_first_write() {
+        for original in [Some("{broken"), None] {
+            let path = transfer_path("r4-boot-cache", "config.json");
+            let dir = SandboxDir(path.parent().unwrap().into());
+            quota_core::Vault::open(&quota_core::FileStore::new(quota_core::portable_key_path(
+                &dir.0,
+            )))
+            .unwrap();
+            let keep = entry("r4-keep");
+            let swap = entry("r4-swap");
+            let snapshot = |p: &ProviderEntry| SnapshotEntry {
+                data: vec![UsageData::default()],
+                at: 42,
+                source_hash: Some(source_fingerprint(p).digest()),
+            };
+            let cache = dir.0.join("cache.json");
+            Snapshots {
+                entries: [
+                    (keep.id.clone(), snapshot(&keep)),
+                    (swap.id.clone(), snapshot(&swap)),
+                ]
+                .into(),
+            }
+            .save(&cache)
+            .unwrap();
+            if let Some(text) = original {
+                std::fs::write(&path, text).unwrap();
+            }
+            let state = AppState::init(quota_core::RuntimeMode::Portable {
+                root: dir.0.clone(),
+            })
+            .unwrap();
+            save_snapshots_serialized(&state);
+            assert_eq!(
+                Snapshots::load(&cache).entries.len(),
+                2,
+                "尚未读到配置文件，不能清空缓存"
+            );
+            let cfg = AppConfig {
+                providers: vec![
+                    keep.clone(),
+                    ProviderEntry {
+                        base_url: Some("https://changed.invalid".into()),
+                        ..swap
+                    },
+                ],
+                ..Default::default()
+            };
+            cfg.save(&path).unwrap();
+            save_snapshots_serialized(&state);
+            assert_eq!(Snapshots::load(&cache).entries.len(), 1);
+            assert_eq!(state.results.read().unwrap()[&keep.id].at, Some(42));
+            assert!(!state.results.read().unwrap().contains_key("r4-swap"));
+        }
+    }
+
+    #[test]
+    fn round4_patch_replaces_bad_series_without_resetting_neighbours() {
+        let path = transfer_path("r4-series-patch", "settings.json");
+        let dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&dir.0);
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","future":7,"usage_comparison_series":"bad"}"#,
+        )
+        .unwrap();
+        let patch = SettingsPatch {
+            usage_comparison_series: Some(vec![]),
+            ..Default::default()
+        };
+        commit_settings(&state, SettingsChange::Patch(&patch), |_| {}).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["theme"], "dark");
+        assert_eq!(disk["future"], 7);
+        assert_eq!(disk["usage_comparison_series"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn round4_clear_reports_blocked_alert_file() {
+        let path = transfer_path("r4-alert-clear", "alert_state.json");
+        let dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&dir.0);
+        std::fs::create_dir(&path).unwrap();
+        assert!(clear_all_data_with_barrier(&state).is_err());
+    }
+
+    #[test]
+    fn round4_clear_replaces_bad_series_but_reports_an_unwritable_settings_file() {
+        let path = transfer_path("r4-clear", "settings.json");
+        let dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&dir.0);
+        std::fs::write(&path, r#"{"usage_comparison_series":"invalid","future":9}"#).unwrap();
+        clear_all_data_with_barrier(&state).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            disk,
+            serde_json::json!({"usage_comparison_series":[],"future":9})
+        );
+        std::fs::write(&path, "not JSON").unwrap();
+        assert!(clear_all_data_with_barrier(&state).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not JSON");
+    }
+
     /// 契约：同一条目任一时刻至多一个在途查询——在途期间到达的触发（轮询
     /// 到点、手动刷新、悬停面板刷新）并入在途那次、拿到同一份结果，不叠加
     /// 第二个在途请求；上一次查询结束后到点的触发才发起新查询。
@@ -6652,6 +7664,103 @@ mod tests {
         let (next, _) = query_and_commit(&state, &entry, ticket()).await.unwrap();
         assert!(next.ok);
         assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disk_key_change_rejects_inflight_sample_even_before_scheduler_sync() {
+        let (state, _http, entry, _sandbox) =
+            sandbox_with_slow_http("disk-key-change", std::time::Duration::from_secs(5), false);
+        let ticket = state.commit_guard.tracker.issue_ticket(&entry.id);
+        let request = {
+            let state = state.clone();
+            let entry = entry.clone();
+            tokio::spawn(async move { query_and_commit(&state, &entry, ticket).await })
+        };
+        tokio::task::yield_now().await;
+        let mut cfg = AppConfig::load(&state.paths.config()).unwrap();
+        cfg.providers[0]
+            .set_api_key(&state.vault, "test-replacement")
+            .unwrap();
+        cfg.save(&state.paths.config()).unwrap();
+        assert!(
+            request.await.unwrap().is_err(),
+            "磁盘换源后，旧票据即使尚未递增也不能提交"
+        );
+        assert!(state.results.read().unwrap().is_empty());
+        assert!(
+            state
+                .history
+                .lock()
+                .unwrap()
+                .export_rows()
+                .unwrap()
+                .is_empty()
+        );
+        save_snapshots_serialized(&state);
+        assert!(Snapshots::load(&state.paths.snapshot()).entries.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn round2_snapshot_restart_checks_hash_keeps_legacy_and_never_serializes_keys() {
+        let (state, _, entry, dir) =
+            sandbox_with_slow_http("round2-cache", std::time::Duration::from_secs(1), false);
+        let ticket = state.commit_guard.tracker.issue_ticket(&entry.id);
+        query_and_commit(&state, &entry, ticket).await.unwrap();
+        save_snapshots_serialized(&state);
+        let raw = std::fs::read_to_string(state.paths.snapshot()).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(json[&entry.id]["source_hash"].as_str().unwrap().len(), 64);
+        assert!(!raw.contains(entry.api_key_enc.as_ref().unwrap()));
+        assert!(!raw.contains("sk-k"), "测试查询使用的明文凭据不得进入缓存");
+        let load = || {
+            crate::state::restore_snapshots(
+                &state.paths,
+                &AppConfig::load(&state.paths.config()).unwrap(),
+            )
+        };
+        let mut cfg = AppConfig::load(&state.paths.config()).unwrap();
+        cfg.providers[0].pricing = Some(quota_core::PricingConfig {
+            model: Some("other-price".into()),
+            ..Default::default()
+        });
+        cfg.save(&state.paths.config()).unwrap();
+        assert!(load().contains_key(&entry.id), "换计价展示仍是同一来源");
+        cfg.providers[0]
+            .set_api_key(&state.vault, "new-test-account")
+            .unwrap();
+        cfg.save(&state.paths.config()).unwrap();
+        assert!(!load().contains_key(&entry.id));
+        json[&entry.id]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_hash");
+        std::fs::write(state.paths.snapshot(), json.to_string()).unwrap();
+        assert!(load()[&entry.id].from_snapshot);
+        drop(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_writer_rechecks_source_after_result_commit() {
+        let (state, _, entry, _sandbox) =
+            sandbox_with_slow_http("snapshot-origin", std::time::Duration::from_secs(1), false);
+        let ticket = state.commit_guard.tracker.issue_ticket(&entry.id);
+        query_and_commit(&state, &entry, ticket).await.unwrap();
+        let mut cfg = AppConfig::load(&state.paths.config()).unwrap();
+        cfg.providers[0].name = "改名".into();
+        cfg.save(&state.paths.config()).unwrap();
+        save_snapshots_serialized(&state);
+        assert!(
+            Snapshots::load(&state.paths.snapshot())
+                .entries
+                .contains_key(&entry.id)
+        );
+        cfg.providers[0].use_proxy = true;
+        cfg.save(&state.paths.config()).unwrap();
+        save_snapshots_serialized(&state);
+        assert!(
+            Snapshots::load(&state.paths.snapshot()).entries.is_empty(),
+            "不把上个来源的成功值写成新来源快照"
+        );
     }
 
     /// 契约：在途查询失败（含超时）同样算「走完」——并入者拿到同一份失败
@@ -6768,6 +7877,446 @@ mod tests {
             "被拒收的结果谁都不得提交"
         );
         assert_eq!(http.calls.load(Ordering::SeqCst), 1, "并入者不追加查询");
+    }
+
+    #[test]
+    fn round2_config_commits_retire_only_affected_balance_groups() {
+        let path = transfer_path("round2-cards", "accounts.qtray-export");
+        let _dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&_dir.0);
+        let cfg = AppConfig {
+            providers: ["keep", "drop", "swap"].map(entry).to_vec(),
+            ..Default::default()
+        };
+        cfg.save(&state.paths.config()).unwrap();
+        let notice = |id: &str, seq| BalanceNotice {
+            kind: if id == "drop" {
+                BalanceNoticeKind::BalanceRecovered
+            } else {
+                BalanceNoticeKind::LowBalance
+            },
+            provider_id: id.into(),
+            name: id.into(),
+            remaining_percent: 10.0,
+            at: 100,
+            seq: Some(seq),
+        };
+        let seed = |id, seq| {
+            state
+                .message_center
+                .lock()
+                .unwrap()
+                .accept_balance_notices([&notice(id, seq)], 100)
+        };
+        for id in ["keep", "drop", "swap"] {
+            assert!(seed(id, 42));
+        }
+        remove_provider_from_config(&state, "drop").unwrap();
+        assert!(seed("drop", 1), "删除须连同旧卡和序号一起清理");
+        let replacement = ProviderEntry {
+            base_url: Some("https://other.invalid".into()),
+            ..entry("swap")
+        };
+        quota_core::export_config_to_path_with_options(
+            &AppConfig {
+                providers: vec![entry("keep"), replacement],
+                ..Default::default()
+            },
+            &state.vault,
+            None,
+            None,
+            &quota_core::ExportOptions::Convenient,
+            &path,
+        )
+        .unwrap();
+        apply_import_at_with_barrier(&state, &path, &quota_core::ImportOptions::default()).unwrap();
+        assert!(!seed("swap", 1), "合并冲突跳过导入项，不能清掉保留账户的卡");
+        apply_import_at_with_barrier(&state, &path, &legacy_overwrite_options()).unwrap();
+        assert!(seed("swap", 1));
+        assert!(seed("drop", 1), "新配置不再包含该账户");
+        assert!(!seed("keep", 1));
+        clear_all_data_with_barrier(&state).unwrap();
+        assert!(seed("keep", 1));
+    }
+
+    #[test]
+    fn round3_boot_refetch_is_read_only_across_portable_initialization() {
+        let gate = crate::state::BootGate::new(quota_core::RuntimeMode::Portable {
+            root: "unused".into(),
+        });
+        for _ in 0..2 {
+            let boot = boot_snapshot(Some(&gate), false);
+            assert!(boot.pending_portable_init && !boot.ready && !boot.instance_already_running);
+        }
+        let mode = gate.claim().unwrap();
+        assert!(boot_snapshot(Some(&gate), true).portable_init_in_progress);
+        gate.finish(mode, true);
+        for snapshot in [boot_snapshot(Some(&gate), true), boot_snapshot(None, true)] {
+            assert!(snapshot.ready && !snapshot.instance_already_running);
+        }
+    }
+
+    #[test]
+    fn round3_series_operations_use_disk_and_remove_uninitialized_key() {
+        let archive = transfer_path("round3-series", "backup.qtray-export");
+        let dir = SandboxDir(archive.parent().unwrap().into());
+        let state = make_sandbox_state(&dir.0);
+        let cfg = AppConfig {
+            providers: vec![entry("local"), entry("imported")],
+            ..Default::default()
+        };
+        cfg.save(&state.paths.config()).unwrap();
+        let row = |id: &str| quota_core::UsageComparisonSeries {
+            provider_id: id.into(),
+            window_key: "daily".into(),
+            color_slot: 0,
+            metric: None,
+        };
+        let settings = state.paths.settings();
+        let write_disk = |rows| {
+            std::fs::write(
+                &settings,
+                serde_json::json!({
+                    "future": 42, "usage_comparison_series": rows,
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let read_disk = || {
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&settings).unwrap()).unwrap()
+        };
+        let export = |rows: Option<&[quota_core::UsageComparisonSeries]>| {
+            export_configuration_at(
+                &state.paths.config(),
+                &archive,
+                &state.vault,
+                None,
+                rows,
+                &quota_core::ExportOptions::Convenient,
+            )
+            .unwrap();
+        };
+        write_disk(vec![row("local")]);
+        export(Some(&[row("local"), row("imported")]));
+        let merged =
+            apply_import_at_with_barrier(&state, &archive, &quota_core::ImportOptions::default())
+                .unwrap();
+        assert!(merged.degraded.is_empty());
+        assert_eq!(
+            (merged.counts.series_added, merged.counts.series_skipped),
+            (1, 1)
+        );
+        assert_eq!(
+            read_disk()["usage_comparison_series"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        write_disk(vec![row("cli-later"), row("imported")]);
+        remove_provider_from_config(&state, "imported").unwrap();
+        assert_eq!(
+            read_disk()["usage_comparison_series"],
+            serde_json::json!([row("cli-later")])
+        );
+        assert_eq!(
+            state.settings.read().unwrap().usage_comparison_series,
+            Some(vec![row("cli-later")])
+        );
+        let corrupt_series = || {
+            std::fs::write(
+                &settings,
+                r#"{"future":42,"usage_comparison_series":"bad"}"#,
+            )
+            .unwrap()
+        };
+        corrupt_series();
+        export(Some(&[row("imported")]));
+        let replaced =
+            apply_import_at_with_barrier(&state, &archive, &legacy_overwrite_options()).unwrap();
+        assert!(replaced.degraded.is_empty());
+        assert_eq!(
+            read_disk()["usage_comparison_series"],
+            serde_json::json!([row("imported")])
+        );
+        corrupt_series();
+        export(None);
+        let overwritten =
+            apply_import_at_with_barrier(&state, &archive, &legacy_overwrite_options()).unwrap();
+        assert!(overwritten.degraded.is_empty());
+        assert!(read_disk().get("usage_comparison_series").is_none());
+        assert_eq!(read_disk()["future"], 42);
+    }
+
+    #[test]
+    fn round3_expired_recovery_is_consumed_without_calling_delivery_sink() {
+        let path = transfer_path("round3-ttl", "config.json");
+        let dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&dir.0);
+        let p = entry("round3-ttl");
+        AppConfig {
+            providers: vec![p.clone()],
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
+        let guard = &state.commit_guard;
+        for (action, at, expected) in [
+            (
+                BalanceAlertAction::Recovered {
+                    remaining_percent: 98.,
+                },
+                1,
+                false,
+            ),
+            (
+                BalanceAlertAction::Recovered {
+                    remaining_percent: 98.,
+                },
+                crate::state::now_ms(),
+                true,
+            ),
+            (
+                BalanceAlertAction::LowNotify {
+                    remaining_percent: 2.,
+                },
+                1,
+                true,
+            ),
+        ] {
+            let ticket = guard.tracker.issue_ticket(&p.id);
+            remember_balance_alert(guard, &p, ticket, action, at);
+            let mut sent = false;
+            deliver_pending_balance_alert(guard, &state.paths, &p.id, ticket, |_| {
+                sent = true;
+                BalanceDelivery::MessageCenter
+            });
+            assert_eq!(sent, expected);
+            assert!(guard.tracker.pending_alert(&p.id, ticket).is_none());
+        }
+    }
+
+    #[test]
+    fn round2_comparison_write_preserves_local_json_and_rejects_unreadable_input() {
+        let path = transfer_path("round2-series", "settings.json");
+        let _dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&_dir.0);
+        let disk = serde_json::json!({"theme":"dark","future":1,"main_window_state":{"width":900,"height":700,"last_tab":"usage"}});
+        std::fs::write(&path, disk.to_string()).unwrap();
+        persist_usage_comparison_settings(&state, |_| Some(vec![])).unwrap();
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for key in ["theme", "future", "main_window_state"] {
+            assert_eq!(after[key], disk[key]);
+        }
+        assert_eq!(after["usage_comparison_series"], serde_json::json!([]));
+        for bytes in ["{broken", "null"] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(persist_usage_comparison_settings(&state, |_| None).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+            assert_eq!(
+                state.settings.read().unwrap().usage_comparison_series,
+                Some(vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn round3_proxy_config_error_leaves_disk_and_live_route_retryable() {
+        let path = transfer_path("round3-proxy-commit", "config.json");
+        let dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&dir.0);
+        state
+            .settings
+            .read()
+            .unwrap()
+            .save(&state.paths.settings())
+            .unwrap();
+        let disk = std::fs::read(state.paths.settings()).unwrap();
+        let mut p = entry("route");
+        p.use_proxy = true;
+        let ticket = state.commit_guard.tracker.issue_ticket(&p.id);
+        let switch = SettingsPatch {
+            update_proxy_port: Some(Some(8111)),
+            ..Default::default()
+        };
+        std::fs::write(&path, "{broken").unwrap();
+        assert!(
+            commit_settings(&state, SettingsChange::Patch(&switch), |_| panic!(
+                "坏配置不能换计划"
+            ))
+            .is_err()
+        );
+        assert_eq!(std::fs::read(state.paths.settings()).unwrap(), disk);
+        assert!(state.settings.read().unwrap().update_proxy_port.is_none());
+        assert!(state.commit_guard.tracker.is_config_current(&p.id, ticket));
+        AppConfig {
+            providers: vec![p.clone()],
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
+        let saved = commit_settings(&state, SettingsChange::Patch(&switch), |_| {}).unwrap();
+        assert_eq!(saved.routed, [p.id.clone()]);
+        assert_eq!(
+            Settings::load(&state.paths.settings()).update_proxy_port,
+            Some(8111)
+        );
+        assert!(!state.commit_guard.tracker.is_config_current(&p.id, ticket));
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn round3_proxy_change_retires_all_state_of_cli_replaced_account() {
+        let path = transfer_path("round3-proxy-source", "config.json");
+        let dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&dir.0);
+        let id = "round3-replaced";
+        let mut p = entry(id);
+        p.use_proxy = true;
+        state.poll_scheduler.seed_plan(&p);
+        let ticket = state.commit_guard.tracker.issue_ticket(id);
+        state
+            .results
+            .write()
+            .unwrap()
+            .insert(id.into(), EntryState::default());
+        crate::alert_state::commit_low_edge(&state.paths.alert_state(), &[id], &[], None).unwrap();
+        crate::alert_state::hydrate_low_balance_notified(&state.paths.alert_state());
+        remember_balance_alert(
+            &state.commit_guard,
+            &p,
+            ticket,
+            BalanceAlertAction::LowNotify {
+                remaining_percent: 4.,
+            },
+            1,
+        );
+        let mut notice = BalanceNotice {
+            kind: BalanceNoticeKind::LowBalance,
+            provider_id: id.into(),
+            name: p.name.clone(),
+            remaining_percent: 4.,
+            at: 1,
+            seq: Some(42),
+        };
+        state
+            .message_center
+            .lock()
+            .unwrap()
+            .accept_balance_notices([&notice], 1);
+        p.api_key_enc = Some("changed-fixture".into());
+        AppConfig {
+            providers: vec![p],
+            ..Default::default()
+        }
+        .save(&path)
+        .unwrap();
+        commit_settings(
+            &state,
+            SettingsChange::Patch(&SettingsPatch {
+                update_proxy_port: Some(Some(8112)),
+                ..Default::default()
+            }),
+            |_| {
+                assert!(
+                    !state.results.read().unwrap().contains_key(id),
+                    "先清旧结果，再启用新计划"
+                );
+            },
+        )
+        .unwrap();
+        assert!(
+            state
+                .commit_guard
+                .tracker
+                .pending_deliveries(Some(id))
+                .is_empty()
+        );
+        assert!(
+            !crate::state::LOW_BALANCE_NOTIFIED
+                .lock()
+                .unwrap()
+                .contains(id)
+        );
+        assert!(
+            !crate::alert_state::AlertState::load(&state.paths.alert_state())
+                .low_balance
+                .contains(id)
+        );
+        notice.seq = Some(1);
+        assert!(
+            state
+                .message_center
+                .lock()
+                .unwrap()
+                .accept_balance_notices([&notice], 2)
+        );
+    }
+
+    #[test]
+    fn round2_proxy_rebuild_retires_only_enabled_routed_tickets_and_rechecks_alert_source() {
+        let path = transfer_path("round2-proxy", "config.json");
+        let _dir = SandboxDir(path.parent().unwrap().into());
+        let state = make_sandbox_state(&_dir.0);
+        let mut cfg = AppConfig {
+            providers: ["route", "direct", "off"].map(entry).to_vec(),
+            ..Default::default()
+        };
+        cfg.providers[0].use_proxy = true;
+        cfg.providers[2].use_proxy = true;
+        cfg.providers[2].enabled = false;
+        cfg.save(&path).unwrap();
+        let old = cfg
+            .providers
+            .iter()
+            .map(|p| state.commit_guard.tracker.issue_ticket(&p.id))
+            .collect::<Vec<_>>();
+        let alert = BalanceAlertAction::LowNotify {
+            remaining_percent: 5.,
+        };
+        remember_balance_alert(&state.commit_guard, &cfg.providers[0], old[0], alert, 12);
+        let mut refreshed = Vec::new();
+        commit_settings(
+            &state,
+            SettingsChange::Patch(&SettingsPatch {
+                update_proxy_port: Some(Some(8113)),
+                ..Default::default()
+            }),
+            |p| refreshed.push(p.id.clone()),
+        )
+        .unwrap();
+        assert_eq!(refreshed, ["route"]);
+        for (i, p) in cfg.providers.iter().enumerate() {
+            assert_eq!(
+                state.commit_guard.tracker.is_config_current(&p.id, old[i]),
+                i != 0
+            );
+        }
+        let rebound = QueryTicket {
+            rev: old[0].rev + 1,
+            ..old[0]
+        };
+        assert!(deliver_pending_balance_alert(
+            &state.commit_guard,
+            &state.paths,
+            "route",
+            rebound,
+            |_| BalanceDelivery::MessageCenter
+        ));
+        let ticket = state.commit_guard.tracker.issue_ticket("route");
+        remember_balance_alert(&state.commit_guard, &cfg.providers[0], ticket, alert, 13);
+        cfg.providers[0].api_key_enc = Some("different-account".into());
+        cfg.save(&path).unwrap();
+        assert!(!deliver_pending_balance_alert(
+            &state.commit_guard,
+            &state.paths,
+            "route",
+            ticket,
+            |_| panic!("不同源不能送达")
+        ));
+        assert!(take_balance_alerts_locked(&state.commit_guard, &state.paths).is_empty());
     }
 
     #[test]
@@ -7112,6 +8661,7 @@ mod tests {
                 res.insert(
                     pid_snap.into(),
                     EntryState {
+                        source: Some(Arc::new(source_fingerprint(&entry(pid_snap)))),
                         data: Some(vec![UsageData {
                             used: Some(10.0),
                             unit: Some("%".into()),
@@ -7142,6 +8692,7 @@ mod tests {
                 state_c.results.write().unwrap().insert(
                     pid_snap.into(),
                     EntryState {
+                        source: Some(Arc::new(source_fingerprint(&entry(pid_snap)))),
                         data: Some(vec![UsageData {
                             used: Some(20.0),
                             unit: Some("%".into()),

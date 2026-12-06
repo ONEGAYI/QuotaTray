@@ -18,6 +18,7 @@ import {
   useNativeMetas,
   usePeakFlipTick,
   useProviderStateEvents,
+  useQueryingProviders,
   useProviderStates,
   useProviders,
   useRefreshNow,
@@ -40,11 +41,13 @@ import {
   resolveHoverProvider,
   resolveTrayWindow,
   resolveValidWindows,
+  shouldShowHoverSkeleton,
   type HoverBatchFailure,
   type HoverRow,
   type ValidWindowItem,
 } from "./hoverPanelView";
 import { BrandMark } from "./BrandMark";
+import { HoverPanelSkeleton, parseBootSurfaceHints } from "./Skeleton";
 import {
   primaryValue,
   type ProviderCardKind,
@@ -62,6 +65,21 @@ import { formatPrice } from "./pricingDraft";
 import { Badge } from "./ui";
 
 const hoverQueryClient = new QueryClient();
+// 同一文档的重挂载共享在途刷新；整页重载才开始新的租期。
+const busyLease = { count: 0, nativeBusy: false, edge: Promise.resolve() };
+function setRefreshBusy(busy: boolean) {
+  busyLease.edge = busyLease.edge.catch(() => {}).then(async () => {
+    if (busy) busyLease.nativeBusy = true;
+    await api.setHoverPanelBusy(busy);
+    busyLease.nativeBusy = busy;
+  });
+  return busyLease.edge;
+}
+
+const panelPointerEvents = {
+  onPointerEnter: () => void api.setHoverPanelPointerInside(true),
+  onPointerLeave: () => void api.setHoverPanelPointerInside(false),
+};
 
 /** 列表行按钮的 DOM id：抽屉关闭后把焦点还给触发它的那一行。 */
 function rowDomId(id: string): string {
@@ -88,16 +106,19 @@ class RefreshBatchError extends Error {
 const DRAWER_EXIT_MS = 340;
 
 /** 倒计时刷新的时钟粒度：reset_at 按分钟显示，30s 一跳保证跨分钟边界
- *  最多迟到半分钟，同时不给常驻面板增加明显负担。 */
+ *  最多迟到半分钟，只在面板可见时运行。 */
 const CLOCK_TICK_MS = 30_000;
 
-/** 面板存活期间的时钟锚点：倒计时与「N 分钟前」都依赖它。 */
-function useClockTick(intervalMs = CLOCK_TICK_MS): number {
+/** 倒计时与相对时刻只在面板可见时走时，重新显示时先校时。 */
+function useClockTick(visible: boolean): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    if (!visible) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, CLOCK_TICK_MS);
     return () => window.clearInterval(timer);
-  }, [intervalMs]);
+  }, [visible]);
   return now;
 }
 
@@ -505,14 +526,21 @@ function DrawerError({
 }
 
 function HoverPanelInner() {
-  useProviderStateEvents();
-  useRefreshNow();
+  const [visible, setVisible] = useState(() => typeof document === "undefined" || document.visibilityState === "visible");
+  useEffect(() => {
+    const sync = () => setVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", sync);
+    return () => document.removeEventListener("visibilitychange", sync);
+  }, []);
+  const subscribed = useProviderStateEvents(visible);
+  useRefreshNow(true);
+  const querying = useQueryingProviders(visible);
   const qc = useQueryClient();
   const { lang, t } = useLang();
   const providers = useProviders();
   const settings = useSettings();
   const snapshots = useSnapshots();
-  const states = useProviderStates();
+  const states = useProviderStates(subscribed);
   const nativeMetas = useNativeMetas();
   // 单次操作错误（切换目标/模型、抽屉刷新）：只属于当前抽屉动作
   const [actionError, setActionError] = useState<string | null>(null);
@@ -541,15 +569,16 @@ function HoverPanelInner() {
   const lastRowRef = useRef<HoverRow | null>(null);
   // 压缩布局：后端在垂直空间不足时把窗口缩到压缩高度，前端随之裁剪区块
   const [compact, setCompact] = useState(() => isCompactViewport(window.innerHeight));
-  // 面板常驻：时间派生（倒计时、「N 分钟前」）不能只靠数据引用变化驱动，
+  // 面板可见期间，时间派生（倒计时、「N 分钟前」）不能只靠数据引用变化驱动，
   // 否则数据被 React Query 结构共享时数字会一直停在旧值。
-  const nowMs = useClockTick();
-  // 峰谷标签锚点：常驻面板无重渲染时以翻转事件驱动重算（#15）
+  const nowMs = useClockTick(visible);
+  // 峰谷标签锚点：数据未变时以翻转事件驱动重算（#15）
   const peakTick = usePeakFlipTick();
 
-  // 唤起时补取状态整表与设置：面板窗口常驻且非激活显示，不会触发
+  // 唤起时补取状态整表与设置：复用未回收的面板时为非激活显示，不会触发
   // React Query 的 focus 重取，只能靠事件补新鲜度（#151 双模式/显示目标）。
   useHoverPanelShown(() => {
+    setVisible(true);
     setOpenId(null);
     setExiting(false);
     setDrawerSnapshot(null);
@@ -560,6 +589,7 @@ function HoverPanelInner() {
   });
   // 隐藏即清抽屉：下次 show 的首帧就是列表，不闪旧抽屉
   useHoverPanelHidden(() => {
+    setVisible(false);
     setOpenId(null);
     setExiting(false);
     setDrawerSnapshot(null);
@@ -634,6 +664,7 @@ function HoverPanelInner() {
 
   const mode = hoverPanelMode(settings.data?.hover_panel_mode);
   const switchTrayWindow = useMutation({
+    networkMode: "always",
     mutationFn: ({ id, windowKey }: { id: string; windowKey: string }) =>
       api.setProviderTrayWindow(id, windowKey),
     onError: (error, { id }) => setTrayWindowError({ id, message: errorText(error) }),
@@ -668,12 +699,13 @@ function HoverPanelInner() {
       hoverRows({
         providers: panelProviders,
         states: states.data,
+        querying,
         snapshots: snapshots.data,
         settings: settings.data,
         lang,
         nowMs,
       }),
-    [panelProviders, states.data, snapshots.data, settings.data, lang, nowMs],
+    [panelProviders, states.data, querying, snapshots.data, settings.data, lang, nowMs],
   );
   // 行集合提交后同步一份：关闭抽屉时据此留存退场内容（行已消失也有快照）。
   // 只在 effect 里写 ref，不触发渲染，也不违反并发渲染的纯函数约束。
@@ -692,6 +724,19 @@ function HoverPanelInner() {
     panelProviders,
     settings.data?.tray_icon_entry_id ?? null,
   );
+  const hasLiveData = mode === "single"
+    ? entry !== null && states.data?.[entry.id] != null
+    : enabledProviders.some((p) => states.data?.[p.id] != null);
+  const waitingForBootData = shouldShowHoverSkeleton(providers, settings, snapshots, hasLiveData);
+  const [bootHints, setBootHints] = useState(() =>
+    waitingForBootData ? parseBootSurfaceHints(window.location.search) : null,
+  );
+  // 只给真正展示过骨架的面板淡入。首轮结束即丢弃提示，后续重取不再回到骨架。
+  const [revealContent] = useState(bootHints !== null);
+  useEffect(() => {
+    if (!waitingForBootData) setBootHints(null);
+  }, [waitingForBootData]);
+  const showSkeleton = bootHints !== null && waitingForBootData;
   // 单次刷新失败的归属：只有失败请求就是当前抽屉账户时才进详情，
   // 否则挂到该账户名下的列表错误。单账户模式下详情即当前账户。
   const applyRefreshFailure = useCallback(
@@ -706,8 +751,28 @@ function HoverPanelInner() {
     [mode, openId, enabledProviders],
   );
 
+  // 忙态是查询的前置条件。重叠刷新共享同一份回执，释放后的新认领也按 IPC 顺序执行。
+  useEffect(() => {
+    if (busyLease.count === 0) void setRefreshBusy(false).catch(console.warn);
+    const release = () => {
+      // 文档可能来不及跑完 Promise 队列；现在发送，下一份文档挂载时再兜底。
+      if (busyLease.count || busyLease.nativeBusy) void api.setHoverPanelBusy(false).catch(console.warn);
+    };
+    window.addEventListener("beforeunload", release);
+    return () => window.removeEventListener("beforeunload", release);
+  }, []);
+  async function whileRefreshing<T>(work: () => Promise<T>): Promise<T> {
+    if (busyLease.count++ === 0) void setRefreshBusy(true);
+    try {
+      await busyLease.edge;
+      return await work();
+    } finally {
+      if (--busyLease.count === 0) await setRefreshBusy(false);
+    }
+  }
+
   const refreshOne = useMutation({
-    mutationFn: (id: string) => api.queryProvider(id),
+    mutationFn: (id: string) => whileRefreshing(() => api.queryProvider(id)),
     // 新一次尝试立即清掉上次错误：成功后不能残留「刷新失败」
     onMutate: () => setActionError(null),
     onSuccess: (outcome, id) => {
@@ -725,7 +790,7 @@ function HoverPanelInner() {
     outcome: entry ? states.data?.[entry.id] : undefined,
     snapshot: entry ? snapshots.data?.[entry.id] : undefined,
     // 与升级前一致：首次取数/单条刷新在途时显示「查询中」而非「暂无数据」
-    isFetching: states.isFetching || refreshOne.isPending,
+    isFetching: states.isFetching || refreshOne.isPending || (entry != null && querying.has(entry.id)),
     nowMs,
   });
 
@@ -733,7 +798,7 @@ function HoverPanelInner() {
   // 单条失败不中断后续。平台查询失败以 QueryOutcome.ok=false 正常返回，
   // 必须按业务失败计入汇总，否则最常见的失败路径不会出现在横幅里。
   const refreshAll = useMutation({
-    mutationFn: async (ids: string[]) => {
+    mutationFn: (ids: string[]) => whileRefreshing(async () => {
       const { failed } = await refreshSequentially(
         ids,
         (id) => api.queryProvider(id),
@@ -751,7 +816,7 @@ function HoverPanelInner() {
           byId,
         );
       }
-    },
+    }),
     onError: (error) =>
       setBatchFailure({
         message: errorText(error),
@@ -761,6 +826,7 @@ function HoverPanelInner() {
   });
 
   const switchTarget = useMutation({
+    networkMode: "always",
     mutationFn: (id: string) => api.patchSettings({ tray_icon_entry_id: id }),
     onMutate: async (id) => {
       setActionError(null);
@@ -777,6 +843,7 @@ function HoverPanelInner() {
   });
 
   const switchModel = useMutation({
+    networkMode: "always",
     mutationFn: async ({
       entry: target,
       choiceValue,
@@ -814,6 +881,7 @@ function HoverPanelInner() {
   });
 
   const refreshBusy = refreshAll.isPending || refreshOne.isPending;
+
   const refresh = () => {
     setActionError(null);
     setBatchFailure(null);
@@ -902,7 +970,7 @@ function HoverPanelInner() {
   // 关闭态立即 inert：滑出动画期间不可聚焦/点击（visibility 延迟只是视觉）
   useEffect(() => {
     if (drawerRef.current) drawerRef.current.inert = !drawerOpen;
-  }, [drawerOpen]);
+  }, [drawerOpen, showSkeleton]);
 
   // 打开抽屉后把焦点交给返回键：键盘用户不必穿过被抽屉遮住的行。
   // preventScroll 必须显式关闭：此刻抽屉还在面板右外侧滑入，浏览器默认
@@ -911,6 +979,15 @@ function HoverPanelInner() {
   useEffect(() => {
     if (drawerOpen) drawerBackRef.current?.focus({ preventScroll: true });
   }, [drawerOpen]);
+
+  if (showSkeleton) {
+    // 骨架禁用指针命中；保留同一个根 div 接收进出事件，不叠加两层面板边框。
+    return (
+      <div {...panelPointerEvents}>
+        <HoverPanelSkeleton mode={bootHints.mode} compact={compact || bootHints.compact} />
+      </div>
+    );
+  }
 
   // ---- 单账户视图派生（支持多窗口选窗与托盘圆环同源） ----
   const unitsPerCircle = settings.data?.ring_units_per_circle ?? 100;
@@ -970,30 +1047,42 @@ function HoverPanelInner() {
   const overThreshold = singleValidWindows.some(
     ({ item }) => (remainingPercent(item) ?? Infinity) <= (settings.data?.low_balance_remaining_percent ?? 20),
   );
-  const renderedStatus = overThreshold ? t("settings.thresholdTitle") : t(statusKey(view.kind));
+  const sourceStatus = t(statusKey(view.kind));
+  const renderedStatus = overThreshold
+    ? [t("settings.thresholdTitle"), view.kind === "snapshot" && sourceStatus].filter(Boolean).join(" · ")
+    : sourceStatus;
   const renderedTone = overThreshold ? "danger" : statusTone(view.kind);
   const singleError = actionError ?? (trayWindowError?.id === entry?.id ? trayWindowError?.message : null)
     ?? view.errorMessage;
 
+  const bootError = (providers.isLoadingError ? providers.error : null)
+    ?? (settings.isLoadingError ? settings.error : null);
+  const bootAlert = bootError ? (
+    <p role="alert" className="qt-hover-error qt-hover-error-banner">{errorText(bootError)}</p>
+  ) : null;
   const emptyState = (
     <main className="qt-hover-empty">
-      <strong>{t("hover.noEnabled")}</strong>
-      <span>{t("app.emptyHint")}</span>
+      {bootAlert ?? (
+        <>
+          <strong>{t("hover.noEnabled")}</strong>
+          <span>{t("app.emptyHint")}</span>
+        </>
+      )}
     </main>
   );
 
   return (
     <div
-      className="qt-hover-panel"
-      onPointerEnter={() => void api.setHoverPanelPointerInside(true)}
-      onPointerLeave={() => void api.setHoverPanelPointerInside(false)}
+      className={revealContent ? "qt-hover-panel qt-skeleton-reveal" : "qt-hover-panel"}
+      {...panelPointerEvents}
     >
       <header className="qt-hover-header">
         <div className="qt-hover-brand">
           <BrandMark className="qt-hover-mark" />
           <div>
             <strong>QuotaTray</strong>
-            <small><i />{headerAt ? relativeTime(headerAt, lang, nowMs) : t("card.neverSucceeded")}</small>
+            <small><i />{headerAt ? relativeTime(headerAt, lang, nowMs) : t("card.neverSucceeded")}
+              {compact && mode === "single" && view.kind === "snapshot" && ` · ${sourceStatus}`}</small>
           </div>
         </div>
         <div className="qt-hover-actions">
@@ -1017,6 +1106,7 @@ function HoverPanelInner() {
         </div>
       </header>
 
+      {entry && bootAlert}
       {/* 批次失败横幅：绑定本次全量刷新，不随行导航消失。
           抽屉打开时只让位「抽屉确实承接了这条错误」的情形——即该失败属于
           当前账户或为无归属的全局失败。别家账户的失败抽屉不会显示，
@@ -1053,7 +1143,8 @@ function HoverPanelInner() {
                   peakTick,
                   row.windows[0]?.item.unit,
                 )?.modelLabel;
-                const subtitle = [rowPlatform, rowModel].filter(Boolean).join(" · ");
+                const refreshing = row.metrics.length > 0 && querying.has(row.id);
+                const subtitle = [refreshing && t("card.refreshing"), rowPlatform, rowModel].filter(Boolean).join(" · ");
                 return (
                   <button
                     key={row.id}

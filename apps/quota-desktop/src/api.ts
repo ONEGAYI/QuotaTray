@@ -1,5 +1,7 @@
 // IPC 封装：全部后端交互收敛于此，组件不直接触碰 invoke。
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type { MainPanel } from "./mainPanelView";
+import type { CenterMessage } from "./components/messageCenterView";
 import type {
   BootStateDto,
   ExportOptions,
@@ -27,9 +29,15 @@ export type BalanceNotice = RecoveryNotice & {
   seq?: number;
 };
 
+export interface MessageCenterSnapshot {
+  messages: CenterMessage[];
+  seen: string[];
+}
+
 export const api = {
   /** 启动状态：pendingPortableInit=true 时前端渲染便携首启确认页。 */
   getBootState: (): Promise<BootStateDto> => invoke("get_boot_state"),
+  setMainWindowTab: (tab: MainPanel): Promise<void> => invoke("set_main_window_tab", { tab }),
   /** 便携首启确认：创建主密钥并补齐后端启动（用户已显式确认）。 */
   confirmPortableInit: (): Promise<void> => invoke("confirm_portable_init"),
   /** 便携首启取消：清理 Data（仅 WebView2 缓存）并退出应用。 */
@@ -76,6 +84,13 @@ export const api = {
   clearAllData: (): Promise<void> => invoke("clear_all_data"),
   /** 按完整 id 顺序重排条目（卡片拖拽排序落库；集合不一致时后端拒绝）。 */
   reorderProviders: (ids: string[]): Promise<void> => invoke("reorder_providers", { ids }),
+  takePendingInstanceNotice: (): Promise<boolean> => invoke("take_pending_instance_notice"),
+  /** 同步送入 Rust 队列，Promise 等待实际落盘；关窗不依赖 JS 继续运行。 */
+  scheduleReorderProviders: (ids: string[], baseIds?: string[]): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const receipt = new Channel<boolean>(saved => saved ? resolve() : reject(new Error("reorder-not-saved")));
+      void invoke("schedule_reorder_providers", { ids, baseIds, receipt }).catch(reject);
+    }),
   listNativeMetas: (): Promise<NativeMeta[]> => invoke("list_native_metas"),
   catalogStatus: (): Promise<CatalogStatus> => invoke("catalog_status"),
   catalogUpdate: (): Promise<CatalogUpdateResult> => invoke("catalog_update"),
@@ -108,6 +123,10 @@ export const api = {
       apiKey2: apiKey2 ?? undefined,
     }),
   queryProvider: (id: string): Promise<QueryOutcome> => invoke("query_provider", { id }),
+  getQueryingProviders: (): Promise<string[]> => invoke("get_querying_providers"),
+  getMessageCenterState: (): Promise<MessageCenterSnapshot> => invoke("get_message_center_state"),
+  markMessageCenterSeen: (): Promise<MessageCenterSnapshot> => invoke("mark_message_center_seen"),
+  dismissMessageCenterItem: (id: string): Promise<MessageCenterSnapshot> => invoke("dismiss_message_center_item", { id }),
   /** 一次读取结果表全部条目（多条目列表消费，避免 N 次 IPC；
    *  单条 `get_provider_state` 命令保留在后端，前端不再各自轮询）。 */
   getProviderStates: (): Promise<Record<string, QueryOutcome>> => invoke("get_provider_states"),
@@ -171,6 +190,7 @@ export const api = {
   installUpdate: (): Promise<void> => invoke("install_update"),
   setHoverPanelPointerInside: (inside: boolean): Promise<void> =>
     invoke("set_hover_panel_pointer_inside", { inside }),
+  setHoverPanelBusy: (busy: boolean): Promise<void> => invoke("set_hover_panel_busy", { busy }),
   hideHoverPanel: (): Promise<void> => invoke("hide_hover_panel"),
   openMainWindow: (): Promise<void> => invoke("open_main_window"),
 };

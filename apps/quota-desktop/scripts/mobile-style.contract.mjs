@@ -31,10 +31,10 @@ test("Android 宽视口仍以显式详情按钮控制卡片展开", () => {
   );
 });
 
-test("Android 通用文字按钮与图标按钮具有按压反馈", () => {
+test("Android 可用按钮有按压反馈，保留焦点的忙态按钮不反馈", () => {
   assert.match(
     css,
-    /body\.qt-mobile-runtime \.qt-btn:not\(:disabled\):active,[\s\S]*body\.qt-mobile-runtime \.qt-icon-btn:not\(:disabled\):active\s*\{[^}]*opacity:/,
+    /body\.qt-mobile-runtime \.qt-btn:not\(:disabled, \[aria-disabled="true"\]\):active,[\s\S]*body\.qt-mobile-runtime \.qt-icon-btn:not\(:disabled\):active\s*\{[^}]*opacity:/,
   );
 });
 
@@ -57,6 +57,14 @@ test("Android 控制台直达为 trailing 文字按钮且满足 44px 命中区�
     css,
     /body\.qt-mobile-runtime \.qt-provider-route-label[^{]*\{[^}]*flex:\s*1;[^}]*min-width:\s*0;/s,
   );
+});
+
+test("分块失败的重试与重载按钮均满足 44×44px（T-010）", async () => {
+  const boundary = await readFile(new URL("../src/components/ChunkErrorBoundary.tsx", import.meta.url), "utf8");
+  assert.match(boundary, /qt-chunk-error/);
+  const rule = css.match(/body\.qt-mobile-runtime \.qt-chunk-error button\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(rule, /min-width:\s*44px;/);
+  assert.match(rule, /min-height:\s*44px;/);
 });
 
 test("Android 更新页主行动按钮满足 44px 命中区（T-010）", () => {

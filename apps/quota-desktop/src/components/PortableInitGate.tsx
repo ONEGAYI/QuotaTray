@@ -58,10 +58,12 @@ function InfoDisclosure({
   );
 }
 
-export function PortableInitGate({ onDone }: { onDone: () => void }) {
+export function PortableInitGate({ inProgress, onDone }: { inProgress: boolean; onDone: () => void }) {
   const { t } = useLang();
   const [remaining, setRemaining] = useState(CLEAR_CONFIG_COUNTDOWN_SECONDS);
-  const [busy, setBusy] = useState(false);
+  const [action, setAction] = useState<"confirm" | "cancel" | null>(null);
+  const initializing = inProgress || action === "confirm";
+  const busy = inProgress || action !== null;
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -71,19 +73,20 @@ export function PortableInitGate({ onDone }: { onDone: () => void }) {
   }, [remaining]);
 
   const confirm = async () => {
-    setBusy(true);
+    setAction("confirm");
     setError(null);
     try {
       await api.confirmPortableInit();
       onDone();
     } catch (e) {
       setError(String(e));
-      setBusy(false);
+    } finally {
+      setAction(null);
     }
   };
 
   const cancel = async () => {
-    setBusy(true);
+    setAction("cancel");
     setError(null);
     try {
       // 后端清理 WebView2 缓存后退出应用；invoke 层失败时恢复按钮
@@ -91,7 +94,7 @@ export function PortableInitGate({ onDone }: { onDone: () => void }) {
       await api.cancelPortableInit();
     } catch (e) {
       setError(String(e));
-      setBusy(false);
+      setAction(null);
     }
   };
 
@@ -101,7 +104,7 @@ export function PortableInitGate({ onDone }: { onDone: () => void }) {
     // 根容器即拖拽区：确认页无标题栏，点击卡片外空白可拖动窗口；
     // Tauri 仅在事件目标本身带属性时拖拽，卡片内交互不受影响
     <div className="qt-portable-gate" data-tauri-drag-region>
-      <section className="qt-portable-gate-card" role="alertdialog" aria-modal="true">
+      <section className="qt-portable-gate-card" role="alertdialog" aria-modal="true" aria-busy={initializing}>
         <header>
           <span className="qt-portable-gate-icon">
             <ShieldAlert size={26} aria-hidden="true" />
@@ -134,7 +137,7 @@ export function PortableInitGate({ onDone }: { onDone: () => void }) {
             disabled={button.locked || busy}
             onClick={() => void confirm()}
           >
-            {button.locked
+            {initializing ? t("portable.initializing") : button.locked
               ? t("portable.confirmCountdown", { seconds: String(button.seconds) })
               : t("portable.confirm")}
           </Button>

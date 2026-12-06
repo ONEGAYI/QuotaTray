@@ -140,7 +140,7 @@ button, input, select, textarea { font: inherit; }
 }
 ::-webkit-scrollbar-thumb:hover { background: var(--qt-scrollbar-thumb-hover); background-clip: padding-box; }
 button { cursor: pointer; }
-button:disabled { cursor: not-allowed; }
+button:disabled, .qt-btn[aria-disabled="true"] { cursor: not-allowed; }
 
 .qt-app-shell {
   display: flex;
@@ -473,6 +473,7 @@ body.qt-mobile-runtime .qt-usage-marker-readout { min-height: 112px; }
 .qt-loading-card, .qt-empty-state { border: 1px dashed var(--qt-border-strong); border-radius: var(--qt-radius-lg); padding: 34px; background: color-mix(in srgb, var(--qt-surface) 78%, transparent); color: var(--qt-text-soft); text-align: center; }
 .qt-empty-state p { margin: 0; color: var(--qt-text); font-weight: 600; }
 .qt-empty-state span { display: block; margin-top: 5px; font-size: 12px; }
+.qt-chunk-error { display: grid; justify-items: start; gap: 8px; }
 .qt-inline-error { border-radius: var(--qt-radius-md); padding: 11px 13px; background: var(--qt-danger-soft); color: var(--qt-danger); }
 .qt-error-detail-icon { position: relative; display: inline-flex; align-items: center; vertical-align: -2px; padding: 4px; margin-left: 2px; cursor: help; opacity: .85; }
 /* 更新错误详情 disclosure（移动端，T-010）：悬停气泡被 body.qt-mobile-runtime
@@ -620,7 +621,7 @@ button:focus-visible {
 .qt-btn-ghost { background: transparent; color: var(--qt-text-soft); }
 .qt-btn-ghost:hover { background: var(--qt-surface-soft); color: var(--qt-text); }
 .qt-btn-danger { background: var(--qt-danger); color: var(--qt-on-accent); }
-.qt-btn:disabled, .qt-icon-btn:disabled { opacity: .45; }
+.qt-btn:disabled, .qt-btn[aria-disabled="true"], .qt-icon-btn:disabled { opacity: .45; }
 
 .qt-icon-btn {
   position: relative; display: inline-grid; width: 34px; height: 34px; place-items: center;
@@ -1317,7 +1318,7 @@ ol.qt-guide-list { list-style: decimal; }
 }
 
 .qt-field { display: block; }
-.qt-field > span { display: block; margin-bottom: 5px; color: var(--qt-text-soft); font-size: 13px; }
+.qt-field > span, .qt-field > label { display: block; margin-bottom: 5px; color: var(--qt-text-soft); font-size: 13px; }
 .qt-input, .qt-select { width: 100%; min-width: 0; min-height: 36px; border: 1px solid var(--qt-border-strong); border-radius: var(--qt-radius-sm); padding: 7px 10px; background: var(--qt-surface); color: var(--qt-text); }
 .qt-input::placeholder { color: var(--qt-text-faint); }
 .qt-input:focus, .qt-select:focus { border-color: var(--qt-accent); outline: 2px solid color-mix(in srgb, var(--qt-accent) 20%, transparent); outline-offset: 0; }
@@ -1600,7 +1601,7 @@ body.qt-mobile-runtime .qt-menu-item { min-height: 44px; }
 /* route 行转 flex：控制台文字按钮 trailing 靠右；label 弹性占位保持省略号 */
 body.qt-mobile-runtime .qt-provider-route { display: flex; align-items: center; }
 body.qt-mobile-runtime .qt-provider-route-label { flex: 1; min-width: 0; }
-body.qt-mobile-runtime .qt-btn:not(:disabled):active,
+body.qt-mobile-runtime .qt-btn:not(:disabled, [aria-disabled="true"]):active,
 body.qt-mobile-runtime .qt-icon-btn:not(:disabled):active { opacity: .72; }
 
 body.qt-mobile-runtime .qt-dialog-backdrop { place-items: stretch; padding: 0; background: var(--qt-shell); backdrop-filter: none; }
@@ -1619,6 +1620,11 @@ body.qt-mobile-runtime .qt-dialog-footer { min-height: calc(60px + env(safe-area
 body.qt-mobile-runtime .qt-dialog-footer .qt-btn { min-height: 44px; }
 /* 更新页主行动（检测/下载/安装）移动端首次可达（2026-08-29 更新链），
    命中区按 T-010 补 44px（对话框内除 footer 外唯一主按钮） */
+body.qt-mobile-runtime .qt-chunk-error button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 body.qt-mobile-runtime .qt-update-status .qt-btn { min-height: 44px; }
 body.qt-mobile-runtime .qt-dialog-settings { height: 100dvh; }
 body.qt-mobile-runtime .qt-dialog-edit { height: 100dvh; }
@@ -1887,3 +1893,76 @@ body.qt-mobile-runtime .qt-avatar-choice { min-width: 52px; min-height: 52px; }
 body.qt-mobile-runtime .qt-avatar-preview { flex-wrap: wrap; }
 body.qt-mobile-runtime .qt-avatar-preview-actions { width: 100%; justify-content: flex-end; }
 body.qt-mobile-runtime .qt-avatar-preview-actions .qt-btn { min-height: 44px; }
+
+/* ---- T-019 首帧骨架：复用对应表面的网格，只在装饰块内部扫光 ---- */
+.qt-skeleton-hover, .qt-skeleton-main { pointer-events: none; user-select: none; }
+.qt-skeleton-block {
+  position: relative;
+  display: block;
+  max-width: 100%;
+  flex: none;
+  overflow: hidden;
+  border-radius: 999px;
+  background-color: color-mix(in srgb, var(--qt-text-faint) 24%, transparent);
+}
+.qt-skeleton-block::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+  background: linear-gradient(105deg, transparent 18%, color-mix(in srgb, var(--qt-accent) 15%, transparent) 50%, transparent 82%);
+  animation: qt-skeleton-shimmer 1.35s linear infinite;
+}
+@keyframes qt-skeleton-shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+/* 接到真实内容，而非等待中的骨架，以免首帧从透明开始。 */
+.qt-skeleton-reveal { animation: qt-skeleton-reveal var(--qt-dur-2) ease-out; }
+@keyframes qt-skeleton-reveal {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.qt-skeleton-stack { display: flex; min-width: 0; flex-direction: column; gap: 6px; }
+.qt-skeleton-line { width: 108px; height: 12px; }
+.qt-skeleton-caption { width: 68px; height: 8px; background-color: color-mix(in srgb, var(--qt-text-faint) 16%, transparent); }
+.qt-skeleton-metric { width: 52px; height: 11px; }
+.qt-skeleton-mark { width: 32px; height: 32px; border-radius: var(--qt-radius-sm); }
+.qt-skeleton-icon { width: 18px; height: 18px; margin-inline: 6px; border-radius: var(--qt-radius-xs); }
+.qt-skeleton-avatar { width: 38px; height: 38px; border-radius: var(--qt-radius-md); }
+.qt-skeleton-hover .qt-hover-row:nth-child(even) .qt-skeleton-line,
+.qt-skeleton-card:nth-child(even) .qt-skeleton-line { width: 84px; }
+.qt-skeleton-selector { width: 100%; height: 32px; border-radius: var(--qt-radius-sm); }
+.qt-skeleton-value { width: 116px; height: 28px; border-radius: var(--qt-radius-xs); }
+.qt-skeleton-ring {
+  width: 48px;
+  height: 48px;
+  mask-image: radial-gradient(closest-side, transparent calc(100% - 5px), var(--qt-text) calc(100% - 4px));
+}
+.qt-skeleton-progress { width: 100%; height: 5px; }
+
+.qt-skeleton-main .qt-titlebar-drag .qt-skeleton-mark { width: 24px; height: 24px; }
+.qt-skeleton-main .qt-titlebar-actions .qt-skeleton-icon { margin-inline: 12px; }
+.qt-skeleton-main .qt-mobile-bottom-nav { place-items: center; }
+.qt-skeleton-main .qt-page-heading { min-height: 54px; flex-wrap: wrap; }
+.qt-skeleton-tab, .qt-skeleton-tab-active { width: 54px; height: 21px; border-radius: var(--qt-radius-xs); }
+.qt-skeleton-tab-active { background-color: color-mix(in srgb, var(--qt-text-soft) 28%, transparent); }
+.qt-skeleton-main .qt-page-tabs > :last-child { width: 98px; }
+.qt-skeleton-button { width: 68px; height: 32px; border-radius: var(--qt-radius-sm); }
+.qt-skeleton-main .qt-page-actions > :last-child { width: 92px; }
+.qt-skeleton-card { border: 1px solid var(--qt-border); border-radius: var(--qt-radius-lg); background: var(--qt-surface); }
+.qt-skeleton-card .qt-skeleton-avatar { width: 42px; height: 42px; border-radius: var(--qt-radius-lg); }
+.qt-skeleton-card .qt-provider-balance { gap: 6px; }
+.qt-skeleton-amount { width: 82px; height: 18px; border-radius: var(--qt-radius-xs); }
+.qt-skeleton-plot {
+  height: clamp(145px, 30vw, 260px);
+  margin: 12px 22px 18px 40px;
+  border-inline-start: 1px solid var(--qt-chart-axis);
+  border-block-end: 1px solid var(--qt-chart-axis);
+  background: repeating-linear-gradient(to top, transparent 0 calc(25% - 1px), color-mix(in srgb, var(--qt-chart-grid) 42%, transparent) calc(25% - 1px) 25%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qt-skeleton-block::after { content: none; animation: none; }
+  .qt-skeleton-reveal { animation: none; }
+}

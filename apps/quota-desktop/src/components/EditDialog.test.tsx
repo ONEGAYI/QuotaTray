@@ -5,7 +5,6 @@
 // 顶层 import 于 Node 环境安全）；useLang/api/queries/theme 按先例 mock。
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { zh } from "../i18n/zh";
 import type { NativeMeta, ProviderEntry } from "../types";
@@ -45,20 +44,6 @@ vi.mock("../queries", () => ({
   useNativeMetas: () => ({ data: mockNativesState.pending ? undefined : [meta, agMeta] }),
 }));
 vi.mock("../theme", () => ({ useTheme: () => "light" }));
-// DialogShell 经 createPortal 挂 document.body（Node 环境无 document），
-// 替换为透传容器；SegmentedControl 走真实实现（aria-pressed 是被测契约）。
-vi.mock("./ui", async () => {
-  const actual = await vi.importActual<typeof import("./ui")>("./ui");
-  return {
-    ...actual,
-    DialogShell: ({ children, footer }: { children: ReactNode; footer?: ReactNode }) => (
-      <div>
-        {children}
-        {footer}
-      </div>
-    ),
-  };
-});
 
 const meta: NativeMeta = {
   id: "deepseek",

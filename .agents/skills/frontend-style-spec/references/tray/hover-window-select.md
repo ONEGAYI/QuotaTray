@@ -20,6 +20,7 @@
   - **待命态（`.is-selected.is-standby`，条目非托盘目标 `off`）**：柔和底 `--qt-surface-soft`、边框 `--qt-border-strong`；迷你圆环取 `--qt-text-soft`，进度条 `color-mix(in srgb, var(--qt-accent) 72%, var(--qt-text-soft))`。
   - **未选态（`.is-dimmed`）**：透明底、进度条 `opacity: .38`（hover 时回升 `.72`）；左侧迷你圆环平时 `opacity: 0; transform: scale(.82)`，hover / focus-visible 淡入为 `opacity: .55; transform: scale(1)` 提示可点选。
 - **多条目列表指标行（`.qt-hover-metric`）**：仅当该行窗口数 `> 1` 时，在默认窗口标签左侧渲染 8×8 同心迷你圆环（`on` 用 `--qt-accent`，`off` 用 `--qt-text-soft`），其余行挂 `.is-secondary` 柔和降权（保留 `.is-alert` 警示色可读性）。
+- 已有读数的列表行正在刷新时，在副标题前显示「刷新中…」，保留金额、选窗与原状态徽章。
 - **因果动效**：
   - `.qt-hover-ring-value` 与 `.qt-hover-target-value` 弧长变更走 `--qt-dur-3` 缓动过渡。
   - 抽屉内切窗同时触发 `TargetRing` 外扩描边脉冲 `.qt-hover-target-pulse`（`--qt-dur-4`）。

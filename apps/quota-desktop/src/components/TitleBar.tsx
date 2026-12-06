@@ -38,7 +38,7 @@ export function TitleBar({
   messages: CenterMessage[];
   messageSeen: ReadonlySet<string>;
   onMessagesSeen: () => void;
-  /** 卡片级关闭回调（App 层 removeMessage + 已读剔除，见 App.tsx）。 */
+  /** 按消息 ID 关闭会话中的卡片。 */
   onDismissMessage: (id: string) => void;
 }) {
   const { t } = useLang();
@@ -59,6 +59,7 @@ export function TitleBar({
   // 快切入口走后端 patch 合并（读现值→覆盖单字段），不基于前端缓存
   // 全量提交——缓存陈旧时会把手未提交的设置整体抹回默认
   const save = useMutation({
+    networkMode: "always",
     mutationFn: (patch: SettingsPatch) => api.patchSettings(patch),
     onSuccess: () => invalidateDisplaySettingsCache(qc),
   });

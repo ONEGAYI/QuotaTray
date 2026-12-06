@@ -32,9 +32,10 @@ import {
 import { useLang } from "../i18n";
 import { usePeakFlipTick, useProviderQuery } from "../queries";
 import type { DragHandleProps } from "../useCardDragSort";
-import type { NativeMeta, ProviderEntry, SnapshotEntry } from "../types";
+import type { NativeMeta, ProviderEntry, QueryOutcome, SnapshotEntry } from "../types";
 import {
   canCopyError,
+  cardSamples,
   antigravityCliPath,
   antigravityQuerySource,
   deriveProviderCardState,
@@ -45,8 +46,7 @@ import {
   resolveConsoleUrl,
   type UsagePoolItem,
 } from "./providerCardView";
-import { resolveGuideDoc } from "./guideDocs";
-import { GuideViewer } from "./GuideViewer";
+import { resolveGuideDoc } from "./guideIndex";
 import { ProviderAvatar } from "./ProviderAvatar";
 import {
   pricingModelChoices,
@@ -66,6 +66,8 @@ import {
   Tooltip,
 } from "./ui";
 
+import { GuideDialog } from "./GuideDialog";
+
 interface Props {
   entry: ProviderEntry;
   intervalMinutes: number;
@@ -78,6 +80,9 @@ interface Props {
   /** 移动端形态分流：Android 用 route 行 trailing 文字按钮（所有者
    *  定案），桌面保持名称行内迷你图标钮。 */
   mobile?: boolean;
+  backendPolling?: boolean;
+  outcome?: QueryOutcome;
+  backendFetching?: boolean;
   onEdit: (entry: ProviderEntry, usageCurrency?: string) => void;
   /** 打开头像设置弹窗（头像悬浮齿轮 / Android 长按触发）。 */
   onEditAvatar?: (entry: ProviderEntry) => void;
@@ -115,6 +120,9 @@ export const ProviderCard = memo(function ProviderCard({
   nativeMeta,
   consoleLink,
   mobile,
+  backendPolling = !mobile,
+  outcome,
+  backendFetching = false,
   onEdit,
   onEditAvatar,
   dragHandleProps,
@@ -133,7 +141,7 @@ export const ProviderCard = memo(function ProviderCard({
       void api.openConsoleUrl(consoleUrl).catch(() => setFeedback(t("card.consoleOpenFailed")));
     }
   };
-  const query = useProviderQuery(entry.id, entry.enabled, intervalMinutes);
+  const query = useProviderQuery(entry.id, !backendPolling && entry.enabled, intervalMinutes);
   // 峰谷标签锚点：主窗开着跨过翻转点时以翻转事件驱动重算（#15）
   const peakTick = usePeakFlipTick();
   const [expanded, setExpanded] = useState(false);
@@ -142,6 +150,11 @@ export const ProviderCard = memo(function ProviderCard({
   const [guideOpen, setGuideOpen] = useState(false);
   const [selectedPoolId, setSelectedPoolId] = useState("");
   const [feedback, setFeedback] = useState<string | null>(null);
+  const refresh = useMutation({
+    mutationFn: () => api.queryProvider(entry.id),
+    onError: (error) => setFeedback(String(error)),
+  });
+  const fetching = backendPolling ? backendFetching || refresh.isPending : query.isFetching;
   useEffect(() => {
     if (!feedback) return;
     const timer = window.setTimeout(() => setFeedback(null), 4_000);
@@ -149,9 +162,8 @@ export const ProviderCard = memo(function ProviderCard({
   }, [feedback]);
   const view = deriveProviderCardState({
     enabled: entry.enabled,
-    outcome: query.data,
-    snapshot,
-    isFetching: query.isFetching,
+    ...cardSamples(backendPolling ? outcome : query.data, snapshot),
+    isFetching: fetching,
   });
   const configured = Boolean(entry.api_key_enc);
   const isAntigravity =
@@ -259,10 +271,12 @@ export const ProviderCard = memo(function ProviderCard({
 
   const invalidate = () => {
     setFeedback(null);
-    void qc.invalidateQueries({ queryKey: ["provider", entry.id] });
+    if (backendPolling) refresh.mutate();
+    else void qc.invalidateQueries({ queryKey: ["provider", entry.id] });
   };
 
   const toggleEnabled = useMutation({
+    networkMode: "always",
     mutationFn: () => api.upsertProvider({ ...entry, enabled: !entry.enabled }, null),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
@@ -273,6 +287,7 @@ export const ProviderCard = memo(function ProviderCard({
 
   // 条目级查询代理开关（chatgpt.com 等被墙站点用；端口在设置中统一配置）
   const toggleProxy = useMutation({
+    networkMode: "always",
     mutationFn: () => api.upsertProvider({ ...entry, use_proxy: !entry.use_proxy }, null),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
@@ -281,7 +296,9 @@ export const ProviderCard = memo(function ProviderCard({
     onError: (error) => setFeedback(String(error)),
   });
 
+  const refreshBusy = !entry.enabled || toggleEnabled.isPending || toggleProxy.isPending || fetching;
   const switchModel = useMutation({
+    networkMode: "always",
     mutationFn: (choiceValue: string) => {
       const choice = modelChoices.find((item) => item.value === choiceValue);
       const modelId = choiceValue === "default"
@@ -298,6 +315,7 @@ export const ProviderCard = memo(function ProviderCard({
   });
 
   const remove = useMutation({
+    networkMode: "always",
     mutationFn: () => api.removeProvider(entry.id),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
@@ -667,8 +685,8 @@ export const ProviderCard = memo(function ProviderCard({
           <Button
             variant="ghost"
             icon={RefreshCw}
-            disabled={!entry.enabled || toggleEnabled.isPending || toggleProxy.isPending}
-            onClick={invalidate}
+            aria-disabled={refreshBusy}
+            onClick={() => { if (!refreshBusy) invalidate(); }}
           >
             {view.kind === "transient" ? t("card.retry") : t("card.refresh")}
           </Button>
@@ -723,11 +741,11 @@ export const ProviderCard = memo(function ProviderCard({
         </div>
       </div>
 
-      {(feedback || switchModel.isPending || query.isFetching) && (
+      {(feedback || switchModel.isPending || fetching) && (
         <div className="qt-provider-feedback" role="status" aria-live="polite">
           {switchModel.isPending
             ? t("card.modelChanging")
-            : query.isFetching
+            : fetching
               ? t("card.refreshing")
               : feedback}
         </div>
@@ -744,11 +762,7 @@ export const ProviderCard = memo(function ProviderCard({
         onConfirm={() => remove.mutate()}
       />
       {guideOpen && guideDoc && (
-        <GuideViewer
-          lang={guideDoc.lang}
-          docKey={guideDoc.key}
-          onClose={() => setGuideOpen(false)}
-        />
+        <GuideDialog lang={guideDoc.lang} docKey={guideDoc.key} onClose={() => setGuideOpen(false)} />
       )}
     </article>
   );

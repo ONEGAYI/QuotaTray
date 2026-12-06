@@ -153,7 +153,8 @@ fn live_background_entry<'a>(
     cfg.providers.iter().find(|live| {
         live.id == baseline.id
             && live.enabled
-            && !crate::commands::query_source_changed(baseline, live)
+            && crate::commands::source_fingerprint(baseline)
+                == crate::commands::source_fingerprint(live)
     })
 }
 
@@ -217,7 +218,7 @@ where
             recovery_threshold: live_settings.balance_recovery_threshold_percent,
             at,
         });
-        if remember_balance_alert(guard, &live_entry.id, ticket, action, at) {
+        if remember_balance_alert(guard, baseline_entry, ticket, action, at) {
             fresh.push(NotificationCandidate {
                 id: live_entry.id.clone(),
                 ticket,
@@ -246,13 +247,18 @@ fn background_query_gate(
     paths: &DataPaths,
     guard: &DataDirCommitGuard,
     baseline: &ProviderEntry,
+    engine_route: (Option<&str>, Option<u16>),
     retry: Option<QueryTicket>,
 ) -> BackgroundQueryGate {
     let _barrier = guard.barrier.read().unwrap_or_else(|p| p.into_inner());
     let entry_lock = guard.tracker.entry_lock(&baseline.id);
     let _entry_guard = entry_lock.lock().unwrap_or_else(|p| p.into_inner());
-    if !crate::settings::Settings::load(&paths.settings()).background_refresh_enabled {
+    let live_settings = crate::settings::Settings::load(&paths.settings());
+    if !live_settings.background_refresh_enabled {
         return BackgroundQueryGate::Disabled;
+    }
+    if baseline.use_proxy && live_settings.proxy_route() != engine_route {
+        return BackgroundQueryGate::Stale;
     }
     let Ok(cfg) = AppConfig::load(&paths.config()) else {
         return BackgroundQueryGate::Stale;
@@ -278,6 +284,7 @@ async fn refresh_background_entries(
     guard: &DataDirCommitGuard,
     vault: &quota_core::Vault,
     engine: &quota_core::QueryEngine,
+    engine_route: (Option<&str>, Option<u16>),
     history: &quota_core::HistoryStore,
     entries: &[ProviderEntry],
 ) -> Vec<NotificationCandidate> {
@@ -288,7 +295,7 @@ async fn refresh_background_entries(
             && !matches!(&entry.kind, quota_core::ProviderKind::Native { provider }
                 if crate::commands::mobile_cli_provider_blocked("android", provider))
     }) {
-        let ticket = match background_query_gate(paths, guard, entry, None) {
+        let ticket = match background_query_gate(paths, guard, entry, engine_route, None) {
             BackgroundQueryGate::Disabled => break,
             BackgroundQueryGate::Stale => continue,
             BackgroundQueryGate::Ready(ticket) => ticket,
@@ -297,7 +304,7 @@ async fn refresh_background_entries(
         if let Ok(data) = engine
             .query_with_retry_if(vault, entry, || {
                 matches!(
-                    background_query_gate(paths, guard, entry, Some(ticket)),
+                    background_query_gate(paths, guard, entry, engine_route, Some(ticket)),
                     BackgroundQueryGate::Ready(_)
                 )
             })
@@ -395,6 +402,7 @@ mod android {
             &guard,
             &vault,
             &engine,
+            settings.proxy_route(),
             &history,
             &cfg.providers,
         ));
@@ -651,7 +659,16 @@ mod tests {
             })),
             quota_core::DEFAULT_TIMEOUT,
         );
-        refresh_background_entries(&paths, &guard, &vault, &engine, &history, &entries).await;
+        refresh_background_entries(
+            &paths,
+            &guard,
+            &vault,
+            &engine,
+            (None, None),
+            &history,
+            &entries,
+        )
+        .await;
         assert_eq!(
             *requests.lock().unwrap(),
             [
@@ -661,6 +678,34 @@ mod tests {
         );
         assert_eq!(history.export_rows().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn round3_worker_refuses_new_ticket_and_retry_on_obsolete_proxy() {
+        let root = std::env::temp_dir().join(format!("qt-worker-route-{}", uuid::Uuid::new_v4()));
+        let paths = DataPaths::new(Some(root.clone())).unwrap();
+        let guard = DataDirCommitGuard::default();
+        let mut routed = test_entry("routed");
+        routed.use_proxy = true;
+        let direct = test_entry("direct");
+        worker_config(&paths, &[routed.clone(), direct.clone()]);
+        worker_settings(&paths, true);
+        let gate = |entry: &ProviderEntry, ticket| {
+            background_query_gate(&paths, &guard, entry, (None, None), ticket)
+        };
+        let BackgroundQueryGate::Ready(old) = gate(&routed, None) else {
+            panic!("初始路由相符")
+        };
+        let mut settings = crate::settings::Settings::load(&paths.settings());
+        settings.update_proxy_port = Some(8123);
+        settings.save(&paths.settings()).unwrap();
+        assert!(matches!(gate(&routed, None), BackgroundQueryGate::Stale));
+        assert!(matches!(
+            gate(&routed, Some(old)),
+            BackgroundQueryGate::Stale
+        ));
+        assert!(matches!(gate(&direct, None), BackgroundQueryGate::Ready(_)));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -693,7 +738,15 @@ mod tests {
             quota_core::DEFAULT_TIMEOUT,
         );
         tokio::join!(
-            refresh_background_entries(&paths, &guard, &vault, &engine, &history, &entries),
+            refresh_background_entries(
+                &paths,
+                &guard,
+                &vault,
+                &engine,
+                (None, None),
+                &history,
+                &entries
+            ),
             async {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 assert_eq!(requests.load(Ordering::SeqCst), 1, "只在退避中关闭");
@@ -1107,7 +1160,8 @@ mod tests {
                     baseline_entry: &base_entry,
                     ticket: t_recovered,
                     data: std::slice::from_ref(&recovered),
-                    at: 1_760_000_007_000,
+                    // 本例验证关闭通知后重开仍能送达；恢复边沿须在 24h 有效期内。
+                    at: crate::state::now_ms(),
                 },
                 || false,
                 &mut later,
@@ -1172,7 +1226,7 @@ mod tests {
         let to_invalidate = guard.tracker.issue_ticket(pid);
         assert!(remember_balance_alert(
             &guard,
-            pid,
+            &base_entry,
             to_invalidate,
             BalanceAlertAction::LowNotify {
                 remaining_percent: 8.0

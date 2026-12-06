@@ -280,6 +280,16 @@ export interface CustomModelDef {
   currency?: string;
 }
 
+/** 正常态外框的位置与尺寸，单位均为物理像素；仅记页签时可不含几何。 */
+export interface MainWindowState {
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+  maximized: boolean;
+  last_tab: "accounts" | "usage";
+}
+
 /** GUI 设置（settings.json，桌面/Android 共用字段，与 Rust Settings 一一对应）。 */
 export interface Settings {
   refresh_interval_minutes: number;
@@ -320,6 +330,8 @@ export interface Settings {
   /** 使用统计定位线时刻（epoch 毫秒，最多 2 条，按写入顺序——拖动交叉后
    *  不保证时间有序）；null = 无。 */
   usage_marker_lines: number[] | null;
+  /** 仅存桌面本机；尚无窗口记忆时省略。 */
+  main_window_state?: MainWindowState;
   auto_update_pricing_catalog: boolean;
 }
 
@@ -372,6 +384,9 @@ export interface BootStateDto {
   ready: boolean;
   /** 便携首启待确认（ready=false 时的唯一成因）。 */
   pendingPortableInit: boolean;
+  portableInitInProgress: boolean;
+  /** 重建主窗的单实例提示；后端只交付一次。 */
+  instanceAlreadyRunning?: boolean;
   /** UI 壳层平台：Android 使用触摸优先布局，其余目标沿用桌面布局。 */
   platform: "desktop" | "android";
 }
@@ -419,6 +434,8 @@ export interface DownloadProgress {
 
 /** 查询结果（含 keep-last-good 保留的旧值）。 */
 export interface QueryOutcome {
+  /** 仅冷启动恢复、尚未取得本会话首次查询结果的行携带。 */
+  from_snapshot?: boolean;
   ok: boolean;
   data: UsageData[] | null;
   error: ErrorInfo | null;

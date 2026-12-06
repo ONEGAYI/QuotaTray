@@ -141,19 +141,10 @@ impl AlertTx {
         }
     }
 
-    pub fn clear_all_entries_quietly(&self, path: &Path, log_source: &str) {
-        let mut state = AlertState::load(path);
-        if state.low_balance.is_empty()
-            && state.low_windows.is_empty()
-            && state.pending_recovery.is_empty()
-        {
-            return;
-        }
-        state.low_balance.clear();
-        state.low_windows.clear();
-        state.pending_recovery.clear();
-        if let Err(e) = state.save(path) {
-            log::warn!("{log_source}清空提醒状态失败：{e}");
+    pub fn clear_all_entries(&self, path: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
         }
     }
 }
@@ -219,6 +210,23 @@ fn commit_low_edge_with_windows_unlocked(
             .insert(notice.provider_id.clone(), notice);
     }
     state.save(path)
+}
+
+/// 只消费这一条过期边沿的磁盘副本，不动更新的恢复或低额登记。
+pub(crate) fn discard_pending_recovery(path: &Path, id: &str, at: u64) {
+    transact(|_| {
+        let mut state = AlertState::load(path);
+        if state
+            .pending_recovery
+            .get(id)
+            .is_some_and(|notice| notice.at == at)
+        {
+            state.pending_recovery.remove(id);
+            if let Err(e) = state.save(path) {
+                log::warn!("清理过期恢复消息失败：{e}");
+            }
+        }
+    });
 }
 
 /// 读取并清空待展示恢复消息（读取即清：消息已交前台会话内存接管，

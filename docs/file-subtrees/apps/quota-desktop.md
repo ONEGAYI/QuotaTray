@@ -20,19 +20,21 @@ QuotaTray/
         │   ├── avatar-style.contract.mjs      # 头像样式契约测试
         │   ├── build-hook.contract.mjs        # 构建钩子契约测试
         │   ├── build-hook.mjs                 # 跨目标Tauri构建钩子
+        │   ├── code-splitting.contract.mjs    # 生产拆包契约测试
         │   ├── dev.contract.mjs               # dev端口探测避让契约测试
         │   ├── dev.mjs                        # dev端口探测避让入口
         │   ├── edit-dialog-style.contract.mjs # 编辑弹窗样式契约测试
         │   ├── hover-style.contract.mjs       # 悬停面板样式契约测试
         │   ├── mobile-style.contract.mjs      # 移动样式契约测试
-        │   └── settings-style.contract.mjs    # 设置页结构契约测试
+        │   ├── settings-style.contract.mjs    # 设置页结构契约测试
+        │   └── skeleton-style.contract.mjs    # 闪光骨架样式契约测试
         ├── src/                # React 前端源码
-        │   ├── api.ts                  # invoke 封装
-        │   ├── App.tsx                 # 跨端主界面壳层
-        │   ├── assets/                 # 静态资源
+        │   ├── api.ts                    # invoke 封装
+        │   ├── App.tsx                   # 跨端主界面壳层
+        │   ├── assets/                   # 静态资源
         │   │   ├── brand-mark.png # 透明品牌主图
         │   │   └── providers/     # Provider SVG 图标集
-        │   ├── components/             # 前端组件
+        │   ├── components/               # 前端组件
         │   │   ├── aiAssistPack.test.ts                   # AI 求助包测试
         │   │   ├── aiAssistPack.ts                        # AI 求助包纯逻辑
         │   │   ├── AiAssistPanel.tsx                      # AI 调试求助面板
@@ -41,6 +43,7 @@ QuotaTray/
         │   │   ├── avatarView.test.ts                     # 头像解析契约测试
         │   │   ├── avatarView.ts                          # 头像取值解析与展示决策
         │   │   ├── BrandMark.tsx                          # 品牌标志薄组件
+        │   │   ├── ChunkErrorBoundary.tsx                 # 可重试的局部分包错误边界
         │   │   ├── ClearConfigDialog.tsx                  # 清空配置二级确认弹窗
         │   │   ├── clearConfigView.test.ts                # 清空确认逻辑测试
         │   │   ├── clearConfigView.ts                     # 清空确认纯逻辑
@@ -54,11 +57,13 @@ QuotaTray/
         │   │   ├── editDialogView.ts                      # 编辑弹窗保存键策略纯函数
         │   │   ├── GithubAuthSection.interaction.test.tsx # GitHub 认证区块交互测试
         │   │   ├── GithubAuthSection.tsx                  # GitHub 更新认证设置区块
+        │   │   ├── GuideDialog.tsx                        # 配置指引轻量弹窗壳
         │   │   ├── guideDocs.test.ts                      # 指引资产收集与语言选档测试
         │   │   ├── guideDocs.ts                           # 指引文档与图片资产收集（双语）
+        │   │   ├── guideIndex.ts                          # 双语配置指引入口索引
         │   │   ├── guideMd.test.ts                        # 指引解析器契约测试
         │   │   ├── guideMd.ts                             # 指引 Markdown 子集解析器
-        │   │   ├── GuideViewer.tsx                        # 配置指引渲染组件
+        │   │   ├── GuideViewer.tsx                        # 配置指引正文渲染组件
         │   │   ├── HoverPanel.interaction.test.tsx        # 悬停面板交互回归（jsdom）
         │   │   ├── HoverPanel.test.tsx                    # 悬停浮窗渲染契约测试
         │   │   ├── HoverPanel.tsx                         # 托盘悬停浮窗
@@ -100,6 +105,8 @@ QuotaTray/
         │   │   ├── SettingsDialog.tsx                     # 跨端设置页
         │   │   ├── settingsView.test.ts                   # 设置视图测试
         │   │   ├── settingsView.ts                        # 设置视图纯逻辑
+        │   │   ├── Skeleton.test.tsx                      # 首帧提示与骨架渲染测试
+        │   │   ├── Skeleton.tsx                           # 启动主题与双窗共享骨架
         │   │   ├── TemplateHelpCard.tsx                   # 模板说明折叠卡
         │   │   ├── TitleBar.tsx                           # 自定义标题栏
         │   │   ├── TransferExportDialog.tsx               # 双档导出模态窗
@@ -119,26 +126,29 @@ QuotaTray/
         │   │   ├── UsageStatsPage.refresh.test.tsx        # 统计页刷新同步集成测试
         │   │   ├── UsageStatsPage.test.ts                 # 使用统计窗口名契约测试
         │   │   └── UsageStatsPage.tsx                     # 跨端使用统计页
-        │   ├── display.test.ts         # display 文案测试
-        │   ├── display.ts              # 时间与百分比文案
-        │   ├── i18n/                   # 轻量自写 i18n
+        │   ├── display.test.ts           # display 文案测试
+        │   ├── display.ts                # 时间与百分比文案
+        │   ├── i18n/                     # 轻量自写 i18n
         │   │   ├── en.ts     # 英文字典（编译锁键）
         │   │   ├── index.tsx # LangProvider 与 t()
         │   │   └── zh.ts     # 中文字典（类型基准）
-        │   ├── index.css               # 跨端令牌与全局样式
-        │   ├── main.tsx                # React 入口
-        │   ├── mainPanelView.test.ts   # 面板切换测试
-        │   ├── mainPanelView.ts        # 面板切换状态机
-        │   ├── queries.test.ts         # queries hooks 测试
-        │   ├── queries.ts              # React Query hooks
-        │   ├── runtimeView.test.ts     # 跨端界面策略测试
-        │   ├── runtimeView.ts          # 跨端界面能力策略
-        │   ├── theme.tsx               # ThemeProvider 三态
-        │   ├── themeTransition.test.ts # 扩散动效测试
-        │   ├── themeTransition.ts      # 主题扩散动效
-        │   ├── types.ts                # 跨端IPC类型镜像
-        │   ├── useCardDragSort.ts      # 卡片拖拽排序状态机
-        │   └── vite-env.d.ts           # Vite 资源类型声明
+        │   ├── index.css                 # 跨端令牌与全局样式
+        │   ├── main.tsx                  # React 入口
+        │   ├── mainPanelView.test.ts     # 面板切换测试
+        │   ├── mainPanelView.ts          # 面板切换状态机
+        │   ├── mainWindowBoot.test.tsx   # 主窗重建首帧与页签契约
+        │   ├── queries.test.ts           # queries hooks 测试
+        │   ├── queries.ts                # React Query hooks
+        │   ├── runtimeView.test.ts       # 跨端界面策略测试
+        │   ├── runtimeView.ts            # 跨端界面能力策略
+        │   ├── theme.tsx                 # ThemeProvider 三态
+        │   ├── themeTransition.test.ts   # 扩散动效测试
+        │   ├── themeTransition.ts        # 主题扩散动效
+        │   ├── types.ts                  # 跨端IPC类型镜像
+        │   ├── useCardDragSort.ts        # 卡片拖拽排序状态机
+        │   ├── useSessionMessages.ts     # 跨端消息订阅与会话读写
+        │   ├── vite-env.d.ts             # Vite 资源类型声明
+        │   └── windowVisibility.test.tsx # 双窗口显隐与轮询契约
         ├── src-tauri/          # Tauri Rust 后端
         │   ├── assets/                 # 原生桌面嵌入资源
         │   │   └── tray-font/ # 托盘数字字体资源
@@ -168,16 +178,22 @@ QuotaTray/
         │   │   ├── i18n.rs                 # 托盘/命令双语文案
         │   │   ├── lib.rs                  # 跨端Tauri装配
         │   │   ├── main.rs                 # 薄壳入口
+        │   │   ├── main_window.rs          # 按需主窗与本机状态恢复
+        │   │   ├── message_center.rs       # 后端会话消息中心
         │   │   ├── notification_android.rs # Android通知JNI桥
+        │   │   ├── poll_sched.rs           # 桌面条目周期轮询与在途计数
         │   │   ├── ring.rs                 # 托盘细环大字渲染
         │   │   ├── settings.rs             # settings.json 读写
         │   │   ├── snapshot.rs             # cache.json 快照
         │   │   ├── startup.rs              # 静默自启与注册恢复
         │   │   ├── startup_builder.rs      # 启动交互状态提前托管
         │   │   ├── state.rs                # AppState
+        │   │   ├── theme_watch.rs          # Windows 原生应用主题监听
         │   │   ├── tray.rs                 # 托盘菜单与图标
         │   │   ├── tray_mobile.rs          # 移动托盘空实现
-        │   │   └── update_ctl.rs           # 更新检测控制
+        │   │   ├── update_ctl.rs           # 更新检测控制
+        │   │   ├── webview_memory.rs       # 悬停窗显隐与内存策略
+        │   │   └── window_geometry.rs      # 主窗本机几何与多屏恢复纯函数
         │   ├── tauri.android.conf.json # Android Tauri配置
         │   ├── tauri.conf.json         # Tauri配置
         │   ├── tauri.windows.conf.json # Windows Tauri 覆盖配置

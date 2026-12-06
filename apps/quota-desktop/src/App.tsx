@@ -1,187 +1,105 @@
 // 主窗口：供应商列表 + 添加/设置入口。
-// 关闭窗口 = 隐藏收托盘（Rust 侧处理），React 不参与退出逻辑。
+// 桌面主窗关闭即销毁，后台会话由 Rust 托管。
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { Plus, Settings as SettingsIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { api, type BalanceNotice } from "./api";
-import { AvatarDialog } from "./components/AvatarDialog";
+import { type ReactNode, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { api } from "./api";
 import { kindLabel } from "./display";
-import { EditDialog } from "./components/EditDialog";
 import { PortableInitGate } from "./components/PortableInitGate";
+import { AccountCardsSkeleton, MainWindowSkeleton, parseBootSurfaceHints, PanelPage, type PanelReveals, UsageChartSkeleton } from "./components/Skeleton";
 import { MainPanelTabs } from "./components/MainPanelTabs";
 import { MobileBottomNavigation, MobileTopBar } from "./components/MobileChrome";
 import { ProviderCard } from "./components/ProviderCard";
-import { SettingsDialog } from "./components/SettingsDialog";
 import type { SettingsTab } from "./components/settingsView";
 import { TitleBar } from "./components/TitleBar";
-import { UsageStatsPage } from "./components/UsageStatsPage";
-import type { CenterMessage } from "./components/messageCenterView";
-import {
-  acceptBalanceNotices,
-  mergeMessage,
-  messageId,
-  pruneRecovered,
-  removeMessage,
-} from "./components/messageCenterView";
+import { useSessionMessages } from "./useSessionMessages";
 import { LangProvider, useLang } from "./i18n";
 import { ThemeProvider } from "./theme";
 import {
   useBootState,
   useNativeMetas,
   useProviders,
+  useProviderStates,
+  useProviderStateEvents,
+  useQueryingProviders,
   useRefreshNow,
   useSettings,
   useSnapshots,
 } from "./queries";
 import type { ProviderEntry } from "./types";
-import { Button } from "./components/ui";
-import { initialMainPanelState, reduceMainPanelTransition } from "./mainPanelView";
+import { Button, DialogBody, DialogFrame } from "./components/ui";
+import { lazyChunk } from "./components/ChunkErrorBoundary";
+import { initialMainPanelState, reduceMainPanelTransition, type MainPanel } from "./mainPanelView";
 import { useCardDragSort } from "./useCardDragSort";
 import { runtimeUiPolicy, type RuntimePlatform } from "./runtimeView";
 
 const queryClient = new QueryClient();
+const UsageStatsPage = lazyChunk(async () => (await import("./components/UsageStatsPage")).UsageStatsPage);
+const EditDialog = lazyChunk(async () => (await import("./components/EditDialog")).EditDialog);
+const SettingsDialog = lazyChunk(async () => (await import("./components/SettingsDialog")).SettingsDialog);
+const AvatarDialog = lazyChunk(async () => (await import("./components/AvatarDialog")).AvatarDialog);
 
-function AppInner({ platform }: { platform: RuntimePlatform }) {
-  useRefreshNow();
+function inOrder(rows: ProviderEntry[] | undefined, ids: string[] | null): ProviderEntry[] | undefined {
+  if (!rows || !ids || rows.length !== ids.length) return rows;
+  const byId = new Map(rows.map(p => [p.id, p]));
+  const sorted = ids.map(id => byId.get(id));
+  return sorted.every((p): p is ProviderEntry => p !== undefined) ? sorted : rows;
+}
+
+function AppInner({ platform, initialTab, reveals }: {
+  platform: RuntimePlatform; initialTab: MainPanel; reveals: PanelReveals;
+}) {
   const { t, lang } = useLang();
   const runtime = runtimeUiPolicy(platform);
+  useRefreshNow(runtime.backendPolling);
   useEffect(() => {
     document.body.classList.toggle("qt-mobile-runtime", runtime.mobile);
     return () => document.body.classList.remove("qt-mobile-runtime");
   }, [runtime.mobile]);
   // 同机互斥提示：第二实例启动被 single-instance 拦截后聚焦本窗，
   // 顶部短暂 toast 让用户明白「为什么新点的没有打开」
-  const [instanceToast, setInstanceToast] = useState(false);
-  // 连续触发（用户连点 exe）时从最后一次起算 3 秒：重设计时器
-  const toastTimer = useRef<number | null>(null);
+  const [instanceToast, setInstanceToast] = useState(0);
   useEffect(() => {
-    const unlisten = listen("instance-already-running", () => {
-      setInstanceToast(true);
-      if (toastTimer.current != null) window.clearTimeout(toastTimer.current);
-      toastTimer.current = window.setTimeout(() => setInstanceToast(false), 3000);
-    });
-    return () => {
-      if (toastTimer.current != null) window.clearTimeout(toastTimer.current);
-      void unlisten.then((fn) => fn());
+    if (runtime.mobile) return;
+    let active = true;
+    // 启动状态只读。监听注册后的补取与事件共用一枚原生读清标志。
+    const consume = async () => {
+      if (active && await api.takePendingInstanceNotice() && active) setInstanceToast((n) => n + 1);
     };
-  }, []);
-  // 消息中心保存会话内卡片。余额边沿来自实时事件或回前台的待发移交；
-  // 跨重启恢复消息作为移交的历史部分读取一次（#132）。
-  const [messages, setMessages] = useState<CenterMessage[]>([]);
-  const [messageSeen, setMessageSeen] = useState<ReadonlySet<string>>(() => new Set());
-  // 退场 tick 在函数式更新内消费已读现值：闭包捕获的 state 会滞留
-  // 旧值，经 ref 取最新（欠修剪最坏延迟一拍，下一 tick 自愈）
-  const messageSeenRef = useRef(messageSeen);
+    const unlisten = listen("instance-already-running", () => { void consume().catch(console.error); });
+    void unlisten.then(consume).catch(console.error);
+    return () => { active = false; void unlisten.then((off) => off(), () => {}); };
+  }, [runtime.mobile]);
   useEffect(() => {
-    messageSeenRef.current = messageSeen;
-  }, [messageSeen]);
-  // 已读集合收敛：已读标记随现存消息派生——消息被移除（手动关闭/
-  // 自动退场/同组替换）后剔除对应标记，同 id 重播作为新消息重新点亮
-  // 红点。与移除来源解耦；无变化返回原引用不触发重渲。
-  useEffect(() => {
-    const alive = new Set(messages.map(messageId));
-    setMessageSeen((seen) => {
-      let changed = false;
-      const kept = new Set<string>();
-      for (const id of seen) {
-        if (alive.has(id)) kept.add(id);
-        else changed = true;
-      }
-      return changed ? kept : seen;
-    });
-  }, [messages]);
-  const newestBalanceNotice = useRef(new Map<string, number>());
-  const enqueueBalanceNotices = useCallback((items: BalanceNotice[]) => {
-    const fresh = acceptBalanceNotices(items, newestBalanceNotice.current, Date.now());
-    if (fresh.length > 0) setMessages((prev) => fresh.reduce(mergeMessage, prev));
-  }, []);
-  useEffect(() => {
-    const ready = listen<{ version: string }>("update-ready", (event) => {
-      setMessages((prev) =>
-        mergeMessage(prev, { kind: "update-ready", version: event.payload.version }),
-      );
-    });
-    const available = listen<{ version: string }>("update-available", (event) => {
-      setMessages((prev) =>
-        mergeMessage(prev, { kind: "update-available", version: event.payload.version }),
-      );
-    });
-    const lowBalance = listen<BalanceNotice>("low-balance", (event) =>
-      enqueueBalanceNotices([event.payload]),
-    );
-    const balanceRecovered = listen<BalanceNotice>("balance-recovered", (event) =>
-      enqueueBalanceNotices([event.payload]),
-    );
-    return () => {
-      for (const unlisten of [ready, available, lowBalance, balanceRecovered]) {
-        void unlisten.then((fn) => fn());
-      }
-    };
-  }, [enqueueBalanceNotices]);
-  const onMessagesSeen = useCallback(() => {
-    setMessageSeen((prev) => {
-      const next = new Set(prev);
-      for (const message of messages) next.add(messageId(message));
-      return next;
-    });
-  }, [messages]);
-  // 卡片级关闭（A）：移除单张卡片（已读标记由收敛 effect 同步剔除，
-  // 同 id 消息重播重新点亮红点）
-  const dismissMessage = useCallback((id: string) => {
-    setMessages((prev) => removeMessage(prev, id));
-  }, []);
-  // 前后台状态同步（Android 消息通知发射条件：后台才补发系统通知）。
-  // 两端统一挂载：回前台接收待发余额边沿；Android 退后台 WebView
-  // 定时器冻结前 visibilitychange 先行触发（时机属真机验收项）。
-  // 回前台时顺带失效通知权限缓存——「去系统设置」手动改权限后返回，
-  // 设置页权限行必须能取到新值（否则恒显未授权）。
+    if (!instanceToast) return;
+    const timer = window.setTimeout(() => setInstanceToast(0), 3000);
+    return () => window.clearTimeout(timer);
+  }, [instanceToast]);
   const qc = useQueryClient();
-  useEffect(() => {
-    const sync = () => {
-      const visible = document.visibilityState === "visible";
-      void api.setAppForeground(visible).then(enqueueBalanceNotices);
-      if (visible) void qc.invalidateQueries({ queryKey: ["notification-permission"] });
-    };
-    sync();
-    document.addEventListener("visibilitychange", sync);
-    return () => document.removeEventListener("visibilitychange", sync);
-  }, [qc, enqueueBalanceNotices]);
-  // 恢复消息自动退场 tick（C-2/C-3）：直接向后端取共享结果表现值
-  // （get_snapshots 为内存读，60s 一次成本可忽略）——不走 ["snapshots"]
-  // 查询缓存：那是启动首屏快照（spec §5，staleTime Infinity、仅条目
-  // 变更时失效），at 恒为启动时刻，C-2 判据（快照 at 晚于卡片 at）
-  // 在广播路径会恒不成立。共享结果表仅在成功查询时更新 at。函数式
-  // 更新保证与广播入列等并发更新按序合并（直接值写回会覆盖同批入队
-  // 的消息；丢失的是不重播的边沿事件消息，无自愈）。无移除时
-  // pruneRecovered 返回原引用，React bail out 不重渲；IPC 失败静默，
-  // 退场推迟到下一 tick。
-  useEffect(() => {
-    const tick = async () => {
-      let snapshotAt: ReadonlyMap<string, number>;
-      try {
-        const snapshots = await api.getSnapshots();
-        snapshotAt = new Map(
-          Object.entries(snapshots).map(([id, entry]) => [id, entry.at]),
-        );
-      } catch {
-        return;
-      }
-      setMessages((prev) =>
-        pruneRecovered(prev, messageSeenRef.current, snapshotAt, Date.now()),
-      );
-    };
-    const timer = window.setInterval(() => void tick(), 60_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const providers = useProviders();
+  const { isPageVisible, messages, messageSeen, onMessagesSeen, dismissMessage } = useSessionMessages(!runtime.mobile);
+  const observe = runtime.backendPolling && isPageVisible;
+  const subscribed = useProviderStateEvents(observe);
+  const states = useProviderStates(subscribed);
+  const querying = useQueryingProviders(observe);
+  const order = useRef({ submitted: 0, confirmed: 0, dragging: false, reread: false, failed: false });
+  const invalidateList = useCallback(() => {
+    if (order.current.dragging) order.current.reread = true;
+    else void qc.invalidateQueries({ queryKey: ["providers"] });
+  }, [qc]);
+  const providers = useProviders(invalidateList);
   const settings = useSettings();
-  const snapshots = useSnapshots();
+  const hasAccounts = Boolean(providers.data?.length);
+  const snapshots = useSnapshots(!runtime.backendPolling || (observe && hasAccounts && states.isPending));
+  const waitingForSamples = runtime.backendPolling && hasAccounts
+    && states.isPending && states.data == null && snapshots.isPending && snapshots.data == null;
+  const loadingAccounts = (providers.isLoading && providers.data == null) || waitingForSamples;
   const nativeMetas = useNativeMetas();
   const [editOpen, setEditOpen] = useState(false);
   const [editing, setEditing] = useState<ProviderEntry | null>(null);
   const [editingCurrency, setEditingCurrency] = useState<string | undefined>();
   // 头像设置弹窗目标：非 null 即打开（与编辑弹窗互相独立，可各自开关）
+  const [avatarBusy, setAvatarBusy] = useState(false);
   const [avatarTarget, setAvatarTarget] = useState<ProviderEntry | null>(null);
   // 头像弹窗的平台文案与品牌 id：一处算好再下发，避免在 JSX 里嵌套窄化
   const avatarNativeId =
@@ -195,7 +113,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
         lang,
       )
     : undefined;
-  // 每次打开/关闭都递增：新增与编辑共用，取消后重开不残留上次中间态
+  // 每次打开都递增：新增与编辑共用，取消后重开不残留上次中间态
   // （含 key 输入框——残留会导致"只想改名"的保存把放弃的 key 一并写入）
   const [dialogSeq, setDialogSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -208,59 +126,70 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
   };
   const [mainPanel, dispatchMainPanel] = useReducer(
     reduceMainPanelTransition,
+    runtime.mobile ? "accounts" : initialTab,
     initialMainPanelState,
   );
+  const selectPanel = (panel: MainPanel) => {
+    if (panel === mainPanel.target) return;
+    dispatchMainPanel({ type: "select", panel });
+    if (!runtime.mobile) void api.setMainWindowTab(panel).catch((e) => console.warn("记录主窗口页签失败：", e));
+  };
 
   const intervalMinutes = settings.data?.refresh_interval_minutes ?? 5;
   // T-21 起为剩余语义阈值（默认 20）；高亮方向翻转属 T-22，此处仅同步取值。
   const threshold = settings.data?.low_balance_remaining_percent ?? 20;
 
   const listRef = useRef<HTMLDivElement>(null);
-  const providerIds = useMemo(
-    () => (providers.data ?? []).map((entry) => entry.id),
-    [providers.data],
-  );
-  // 落库尾随合并：乐观更新即时生效，后端写盘按 300ms 合并——键盘长按
-  // 调序（系统按键重复 ~30 次/秒）不再每次 keydown 都触发全量 config
-  // 保存 + 托盘重建；快速连续拖拽同理。最后一次的顺序即最终落库序。
-  const persistReorderRef = useRef(0);
-  useEffect(() => () => window.clearTimeout(persistReorderRef.current), []);
-  const commitDragOrder = useCallback(
-    (orderedIds: string[]) => {
-      const current = providers.data;
-      // 与当前列表对不上（拖拽中并发增删）：放弃乐观更新并跳过落库，
-      // 等待变更来源自身的刷新给出正确状态（后端集合校验保留作纵深防御）
-      if (!current || current.length !== orderedIds.length) return;
-      const byId = new Map(current.map((entry) => [entry.id, entry]));
-      const reordered = orderedIds
-        .map((id) => byId.get(id))
-        .filter((entry): entry is ProviderEntry => entry != null);
-      if (reordered.length !== orderedIds.length) return;
-      qc.setQueryData(["providers"], reordered);
-      window.clearTimeout(persistReorderRef.current);
-      persistReorderRef.current = window.setTimeout(() => {
-        // 落库前核对乐观序仍是当前序：debounce 窗口内列表若被外部替换
-        // （GUI/CLI 导入配置等），闭包里的旧序会覆盖新状态——后端集合
-        // 校验拦不住「集合相同、顺序不同」（典型：重导本机备份包），
-        // 只有此处按序比对才能挡住静默回滚
-        const current = qc.getQueryData<ProviderEntry[]>(["providers"]);
-        const stillCurrent =
-          current != null &&
-          current.length === orderedIds.length &&
-          current.every((entry, index) => entry.id === orderedIds[index]);
-        if (!stillCurrent) return;
-        void api.reorderProviders(orderedIds).catch(() => {
-          // 后端集合失配（如 CLI 同时删卡）：拉取真实状态恢复
-          void qc.invalidateQueries({ queryKey: ["providers"] });
-        });
-      }, 300);
-    },
-    [providers.data, qc],
-  );
+  // providers 缓存只存已经读盘或写盘确认的顺序；拖动的乐观序是独立叠层。
+  const [previewOrder, setPreviewOrder] = useState<string[] | null>(null);
+  const [reorderFailed, setReorderFailed] = useState(false);
+  const displayed = useMemo(() => inOrder(providers.data, previewOrder), [providers.data, previewOrder]);
+  const providerIds = useMemo(() => displayed?.map(p => p.id) ?? [], [displayed]);
+  const commitDragOrder = useCallback((orderedIds: string[], baseIds: string[]) => {
+    const seq = ++order.current.submitted;
+    order.current.failed = false;
+    // 新提交接管乐观序；之前失败触发的在途读取不再有权覆盖其回执。
+    void qc.cancelQueries({ queryKey: ["providers"] });
+    setReorderFailed(false);
+    setPreviewOrder(orderedIds);
+    const save = runtime.mobile ? api.reorderProviders(orderedIds) : api.scheduleReorderProviders(orderedIds, baseIds);
+    void save.then(() => {
+      if (seq > order.current.confirmed) {
+        order.current.confirmed = seq;
+        qc.setQueryData<ProviderEntry[]>(["providers"], rows => inOrder(rows, orderedIds));
+      }
+      if (seq === order.current.submitted) setPreviewOrder(null);
+    }, () => {
+      if (seq !== order.current.submitted) return;
+      if (order.current.dragging) order.current.failed = true;
+      else {
+        setPreviewOrder(null);
+        setReorderFailed(true);
+      }
+      invalidateList();
+    });
+  }, [qc, runtime.mobile, invalidateList]);
   const dragSort = useCardDragSort({
     containerRef: listRef,
     ids: providerIds,
     onCommit: commitDragOrder,
+    onDragChange: (active) => {
+      order.current.dragging = active;
+      if (active && qc.isFetching({ queryKey: ["providers"] })) {
+        order.current.reread = true;
+        void qc.cancelQueries({ queryKey: ["providers"] });
+      } else if (!active) {
+        if (order.current.failed) {
+          order.current.failed = false;
+          setPreviewOrder(null);
+          setReorderFailed(true);
+        }
+        if (order.current.reread) {
+          order.current.reread = false;
+          invalidateList();
+        }
+      }
+    },
   });
   const handleEdit = useCallback((provider: ProviderEntry, usageCurrency?: string) => {
     setEditing(provider);
@@ -281,9 +210,15 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
     setEditOpen(true);
   };
 
+  const loadingDialog = <DialogBody><p role="status" aria-busy="true">{t("app.loading")}</p></DialogBody>;
+  const dialogError = (feedback: ReactNode) => <DialogBody>{feedback}</DialogBody>;
+  const closeEdit = () => setEditOpen(false);
+  const closeAvatar = () => setAvatarTarget(null);
+  const closeSettings = () => { setSettingsOpen(false); setSettingsTab("general"); };
+
   return (
     <div className={`qt-app-shell ${runtime.mobile ? "is-mobile" : "is-desktop"}`}>
-      {instanceToast && (
+      {instanceToast > 0 && (
         <div className="qt-toast" role="status">{t("app.instanceRunning")}</div>
       )}
       {runtime.titleBar ? (
@@ -316,7 +251,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
                 accountsLabel={t("app.accounts")}
                 usageLabel={t("app.usageStats")}
                 ariaLabel={t("app.viewTabs")}
-                onSelect={(panel) => dispatchMainPanel({ type: "select", panel })}
+                onSelect={selectPanel}
               />
             )}
             <p>
@@ -349,16 +284,12 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
             }
           }}
         >
-          {/*
-           * 两面板常挂载、hidden 切换可见性：卸载重挂载会让全部卡片重走
-           * useProviderQuery 并丢失展开/菜单等本地状态，而换页只是显示
-           * 操作，不应触发查询。hidden 的翻转时点沿用 visible 契约
-           * （最大模糊点替换内容），动画作用于容器不受影响。
-           */}
-          <div className="qt-panel-page" hidden={mainPanel.visible !== "accounts"}>
-            {providers.isLoading && (
-              <div className="qt-loading-card">{t("app.loading")}</div>
+          {/* 切页保留卡片展开状态；Android 卡片同时持有前台轮询。 */}
+          <PanelPage panel="accounts" reveals={reveals} loading={loadingAccounts} visible={mainPanel.visible === "accounts"}>
+            {loadingAccounts && (
+              <div role="status" aria-label={t("app.loading")} aria-busy="true"><AccountCardsSkeleton /></div>
             )}
+            {reorderFailed && <p className="qt-inline-error" role="alert">{t("app.reorderFailed")}</p>}
             {providers.isError && (
               <p className="qt-inline-error">
                 {t("app.configError", { msg: String(providers.error) })}
@@ -374,7 +305,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
               ref={listRef}
               className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
             >
-              {(providers.data ?? []).map((entry) => {
+              {!waitingForSamples && (inOrder(displayed, dragSort.settlingOrder) ?? []).map((entry) => {
                 const nativeProviderId =
                   entry.kind.type === "native" ? entry.kind.provider : undefined;
                 return (
@@ -382,8 +313,11 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
                     key={entry.id}
                     entry={entry}
                     intervalMinutes={intervalMinutes}
+                    backendPolling={runtime.backendPolling}
+                    outcome={states.data?.[entry.id]}
+                    backendFetching={querying.has(entry.id)}
                     thresholdPercent={threshold}
-                    snapshot={snapshots.data?.[entry.id]}
+                    snapshot={!runtime.backendPolling || states.data == null ? snapshots.data?.[entry.id] : undefined}
                     nativeMeta={
                       nativeProviderId
                         ? nativeMetas.data?.find((meta) => meta.id === nativeProviderId)
@@ -404,15 +338,21 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
                 );
               })}
             </div>
-          </div>
-          <div className="qt-panel-page" hidden={mainPanel.visible === "accounts"}>
-            <UsageStatsPage
-              providers={providers.data ?? []}
-              providersLoading={providers.isLoading}
-              providersError={providers.error}
-              mobile={runtime.mobile}
-            />
-          </div>
+          </PanelPage>
+          {mainPanel.visible === "usage" && (runtime.mobile || isPageVisible) && (
+            <Suspense fallback={<PanelPage panel="usage" reveals={reveals} loading>
+              <div role="status" aria-label={t("app.loading")} aria-busy="true"><UsageChartSkeleton /></div>
+            </PanelPage>}>
+              <PanelPage panel="usage" reveals={reveals}>
+                <UsageStatsPage
+                  providers={providers.data ?? []}
+                  providersLoading={providers.isLoading}
+                  providersError={providers.error}
+                  mobile={runtime.mobile}
+                />
+              </PanelPage>
+            </Suspense>
+          )}
         </div>
       </main>
 
@@ -422,43 +362,38 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
           accountsLabel={t("app.accounts")}
           usageLabel={t("app.usageStats")}
           ariaLabel={t("app.viewTabs")}
-          onSelect={(panel) => dispatchMainPanel({ type: "select", panel })}
+          onSelect={selectPanel}
         />
       )}
 
-      <EditDialog
-        open={editOpen}
-        initial={editing}
-        usageCurrency={editingCurrency}
-        mobile={runtime.mobile}
-        onClose={() => {
-          setEditOpen(false);
-          setDialogSeq((s) => s + 1); // 关闭即作废当前表单态，重开从 initial 重建
-        }}
-        key={`${editing?.id ?? "new"}-${dialogSeq}`}
-      />
-      <AvatarDialog
-        open={avatarTarget !== null}
-        entryId={avatarTarget?.id ?? ""}
-        entryName={avatarTarget?.name ?? ""}
-        platformName={avatarPlatformName}
-        nativeId={avatarNativeId}
-        currentAvatar={avatarTarget?.avatar}
-        mobile={runtime.mobile}
-        onClose={() => setAvatarTarget(null)}
-        key={avatarTarget?.id ?? "none"}
-      />
-      <SettingsDialog
-        open={settingsOpen}
-        mobile={runtime.mobile}
-        onClose={() => {
-          setSettingsOpen(false);
-          // 关闭即重置页签：下次任何入口打开都从默认「通用」开始，
-          // 不继承消息卡片「查看更新」的直达残留
-          setSettingsTab("general");
-        }}
-        initialTab={settingsTab}
-      />
+      {editOpen && (
+        <DialogFrame key={`${editing?.id ?? "new"}-${dialogSeq}`} title={editing ? t("edit.titleEdit") : t("edit.titleAdd")}
+          description={editing?.name ?? t("edit.descriptionAdd")} onClose={closeEdit} closeLabel={t("titlebar.close")}
+          size="lg" className="qt-dialog-edit">
+          <Suspense fallback={loadingDialog}>
+            <EditDialog chunkErrorFrame={dialogError} open initial={editing} usageCurrency={editingCurrency}
+              mobile={runtime.mobile} onClose={closeEdit} />
+          </Suspense>
+        </DialogFrame>
+      )}
+      {avatarTarget !== null && (
+        <DialogFrame key={avatarTarget.id} title={t("avatar.title")} description={t("avatar.description", { name: avatarTarget.name })}
+          onClose={() => { if (!avatarBusy) closeAvatar(); }} closeLabel={t("common.cancel")} className="qt-dialog-avatar">
+          <Suspense fallback={loadingDialog}>
+            <AvatarDialog chunkErrorFrame={dialogError} open entryId={avatarTarget.id} entryName={avatarTarget.name}
+              platformName={avatarPlatformName} nativeId={avatarNativeId} currentAvatar={avatarTarget.avatar}
+              mobile={runtime.mobile} busy={avatarBusy} setBusy={setAvatarBusy} onClose={closeAvatar} />
+          </Suspense>
+        </DialogFrame>
+      )}
+      {settingsOpen && (
+        <DialogFrame title={t("settings.title")} description={t("settings.description")} onClose={closeSettings}
+          closeLabel={t("titlebar.close")} className="qt-dialog-settings">
+          <Suspense fallback={loadingDialog}>
+            <SettingsDialog chunkErrorFrame={dialogError} open mobile={runtime.mobile} onClose={closeSettings} initialTab={settingsTab} />
+          </Suspense>
+        </DialogFrame>
+      )}
     </div>
   );
 }
@@ -466,21 +401,34 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
 /** 启动分支层：便携首启（portable.key 缺失）先渲染安全确认页，
  * 确认补齐后端后再挂载主界面（期间主界面 hooks 依赖 AppState，
  * 提前挂载只会得到整屏错误）。 */
-function BootLayer() {
+function BootLayer({ reveals }: { reveals: PanelReveals }) {
+  const [bootHints] = useState(() => parseBootSurfaceHints(window.location.search));
   const boot = useBootState();
-  if (boot.isLoading) return null;
-  if (boot.data?.pendingPortableInit) {
-    return <PortableInitGate onDone={() => void boot.refetch()} />;
+  const waiting = Boolean(boot.data?.pendingPortableInit || boot.data?.portableInitInProgress);
+  const refetch = boot.refetch;
+  useEffect(() => {
+    if (!waiting) return;
+    let active = true;
+    const refresh = () => { if (active) void refetch(); };
+    const stop = listen("portable-init-finished", refresh);
+    // 补上首次读状态与监听注册之间已结束的初始化。
+    void stop.then(refresh).catch(console.error);
+    return () => { active = false; void stop.then(off => off(), () => {}); };
+  }, [waiting, refetch]);
+  if (boot.isLoading) return <MainWindowSkeleton tab={bootHints.tab} platform={bootHints.platform} reveals={reveals} />;
+  if (waiting) {
+    return <PortableInitGate inProgress={Boolean(boot.data?.portableInitInProgress)} onDone={() => void refetch()} />;
   }
-  return <AppInner platform={boot.data?.platform ?? "desktop"} />;
+  return <AppInner platform={boot.data?.platform ?? bootHints.platform} initialTab={bootHints.tab} reveals={reveals} />;
 }
 
-export default function App() {
+export default function App({ reveals: initial }: { reveals?: PanelReveals }) {
+  const [reveals] = useState<PanelReveals>(() => initial ?? {});
   return (
     <QueryClientProvider client={queryClient}>
       <LangProvider>
         <ThemeProvider>
-          <BootLayer />
+          <BootLayer reveals={reveals} />
         </ThemeProvider>
       </LangProvider>
     </QueryClientProvider>

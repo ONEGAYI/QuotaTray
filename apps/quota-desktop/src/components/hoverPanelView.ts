@@ -8,7 +8,7 @@ import {
   type SnapshotEntry,
   type UsageData,
 } from "../types";
-import { deriveProviderCardState, primaryValue, type ProviderCardKind } from "./providerCardView";
+import { cardSamples, deriveProviderCardState, primaryValue, type ProviderCardKind } from "./providerCardView";
 
 export interface HoverRingView {
   fillPercent: number;
@@ -22,6 +22,19 @@ export const COMPACT_VIEWPORT_THRESHOLD = 400;
 
 export function isCompactViewport(innerHeight: number): boolean {
   return Number.isFinite(innerHeight) && innerHeight < COMPACT_VIEWPORT_THRESHOLD;
+}
+
+type HoverBootQuery<T = unknown> = { data: T | undefined; isPending: boolean; isError: boolean };
+
+/** 快照只为首屏补值；已有可显示的实时结果时不为慢快照遮住它。 */
+export function shouldShowHoverSkeleton(
+  providers: HoverBootQuery<ProviderEntry[]>, settings: HoverBootQuery, snapshots: HoverBootQuery, hasLiveData = false,
+): boolean {
+  const pending = (query: HoverBootQuery) => query.isPending && query.data === undefined;
+  if (providers.isError || settings.isError) return false;
+  if (pending(providers)) return true;
+  if (providers.data && !providers.data.some((p) => p.enabled)) return false;
+  return pending(settings) || (!hasLiveData && pending(snapshots));
 }
 
 export function resolveHoverProvider(
@@ -107,8 +120,9 @@ export interface ValidWindowItem {
 export function deriveHoverCardState(
   input: Parameters<typeof deriveProviderCardState>[0],
 ) {
-  let view = deriveProviderCardState(input);
-  const { outcome, snapshot, nowMs = Date.now() } = input;
+  const { outcome, snapshot } = cardSamples(input.outcome, input.snapshot);
+  const { nowMs = Date.now() } = input;
+  let view = deriveProviderCardState({ ...input, outcome, snapshot });
   if (view.kind === "invalid") {
     if (!outcome && snapshot) {
       view = { ...view, data: snapshot.data, source: "snapshot" };
@@ -186,6 +200,7 @@ export interface HoverRow {
 
 export interface HoverRowsInput {
   providers: ProviderEntry[];
+  querying?: ReadonlySet<string>;
   states: Record<string, QueryOutcome> | undefined;
   snapshots: Record<string, SnapshotEntry> | undefined;
   settings: Settings | undefined;
@@ -199,6 +214,7 @@ export interface HoverRowsInput {
  *  回退到启动快照。 */
 export function hoverRows({
   providers,
+  querying,
   states,
   snapshots,
   settings,
@@ -214,6 +230,7 @@ export function hoverRows({
     .map((entry) => {
       const view = deriveHoverCardState({
         enabled: true,
+        isFetching: querying?.has(entry.id),
         outcome: states?.[entry.id],
         snapshot: snapshots?.[entry.id],
         nowMs,

@@ -10,7 +10,9 @@ use std::sync::Mutex;
 use std::sync::RwLock;
 
 use quota_core::pricing::PeakKind;
-use quota_core::{AppConfig, HistoryStore, ProviderKind, QueryEngine, UsageData, Vault};
+use quota_core::{
+    AppConfig, HistoryStore, ProviderEntry, ProviderKind, QueryEngine, UsageData, Vault,
+};
 use serde::Serialize;
 
 use crate::settings::Settings;
@@ -37,6 +39,16 @@ impl DataPaths {
 
     pub fn config(&self) -> PathBuf {
         self.root.join("config.json")
+    }
+
+    /// 缺文件可供新用户从空列表开始，但不能作为清空已有快照的依据。
+    fn existing_config(&self) -> Result<Option<AppConfig>, String> {
+        let path = self.config();
+        if path.try_exists().map_err(|e| e.to_string())? {
+            AppConfig::load(&path).map(Some).map_err(|e| e.to_string())
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn settings(&self) -> PathBuf {
@@ -100,7 +112,12 @@ impl ErrorInfo {
 /// `error` 是最近一次查询的错误（覆盖式更新）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntryState {
+    // 只驻留内存，不进入 cache.json 或前端 IPC。延后的快照写回也要核对来源。
+    pub(crate) source: Option<std::sync::Arc<crate::commands::SourceFingerprint>>,
+    pub(crate) source_hash: Option<String>,
     pub data: Option<Vec<UsageData>>,
+    /// 启动恢复的数据在本会话的首次查询结束前仍是快照。
+    pub from_snapshot: bool,
     /// 最后一次成功时刻（epoch 毫秒）。
     pub at: Option<u64>,
     pub error: Option<ErrorInfo>,
@@ -112,7 +129,10 @@ impl EntryState {
     pub(crate) fn from_sample(data: Vec<UsageData>, at: u64, kind: Option<&ProviderKind>) -> Self {
         let tray_window_ids = tray_window_ids(&data, kind);
         Self {
+            source: None,
+            source_hash: None,
             data: Some(data),
+            from_snapshot: false,
             at: Some(at),
             error: None,
             tray_window_ids,
@@ -122,6 +142,7 @@ impl EntryState {
     pub(crate) fn outcome(&self) -> QueryOutcome {
         QueryOutcome {
             ok: self.error.is_none(),
+            from_snapshot: self.from_snapshot && self.error.is_none(),
             data: self.data.clone(),
             error: self.error.clone(),
             at: self.at,
@@ -186,6 +207,8 @@ fn tray_window_ids(data: &[UsageData], kind: Option<&ProviderKind>) -> Vec<Strin
 /// 查询命令的 IPC 返回形状。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct QueryOutcome {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub from_snapshot: bool,
     /// 本次查询是否成功。
     pub ok: bool,
     /// 保留的（可能是上一次成功的）用量数据。
@@ -214,8 +237,9 @@ pub(crate) enum CommitTarget {
     Alert,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PendingBalanceAlert {
+    pub source: std::sync::Arc<crate::commands::SourceFingerprint>,
     pub ticket: QueryTicket,
     pub kind: crate::alert_state::BalanceNoticeKind,
     pub remaining_percent: f64,
@@ -282,6 +306,21 @@ impl EntryCommitTracker {
             entry.pending_alert = None;
         } else if let Some(alert) = &mut entry.pending_alert {
             alert.ticket.rev = entry.rev;
+        }
+    }
+
+    /// 同账户路由切换时重绑待发送边沿；不可把旧账户的边沿改签给新账户。
+    pub(crate) fn bump_route(&self, entry: &ProviderEntry) {
+        let mut guard = self.inner.lock().unwrap();
+        let order = guard.entries.entry(entry.id.clone()).or_default();
+        order.rev = order.rev.wrapping_add(1);
+        if let Some(alert) = order.pending_alert.as_mut() {
+            if entry.enabled && alert.source.same_account(entry) {
+                alert.ticket.rev = order.rev;
+                alert.source = std::sync::Arc::new(crate::commands::source_fingerprint(entry));
+            } else {
+                order.pending_alert = None;
+            }
         }
     }
 
@@ -357,7 +396,23 @@ impl EntryCommitTracker {
             .entries
             .get(id)?
             .pending_alert
+            .as_ref()
             .filter(|alert| alert.ticket == ticket)
+            .cloned()
+    }
+
+    /// 桌面在配置变更后补送保留的边沿；只复制票据，真正送达时仍须验票。
+    pub(crate) fn pending_deliveries(&self, only_id: Option<&str>) -> Vec<(String, QueryTicket)> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                let alert = entry.pending_alert.as_ref()?;
+                (!alert.system_delivered && only_id.is_none_or(|wanted| wanted == id))
+                    .then(|| (id.clone(), alert.ticket))
+            })
+            .collect()
     }
 
     /// 回前台移交由 barrier 写锁覆盖整个取出动作，不与 Worker 验票送达交错。
@@ -395,9 +450,8 @@ impl ConfigGeneration {
 
 /// 条目在途查询单飞闸门：同一条目、同一配置代次任一时刻至多一个在途查询。
 ///
-/// 桌面端触发 `query_provider` 的入口很多——主窗 React Query 轮询、托盘
-/// 「立即刷新」（`invalidateQueries` 默认取消在途并重发）、悬停面板的单条/
-/// 全量刷新 mutation——它们分属两个 WebView 的缓存层，前端去重管不到彼此，
+/// 桌面周期轮询、托盘「立即刷新」、主窗与悬停面板的手动刷新共用此门。
+/// 各窗口的缓存独立，前端去重管不到彼此和后端调度器，
 /// IPC 也不可取消。后端在这里做硬保证：在途期间到达的触发**并入**在途那次
 /// （等它走完、复用其已提交的结果），不排队、不叠加第二个在途请求；查询
 /// 成功、失败、超时都算「走完」。查询预算放宽后（Antigravity CLI 优先分支
@@ -411,26 +465,20 @@ impl ConfigGeneration {
 /// 自己的查询拿到结果（旧代次的在途查询成为孤儿，与 #11 的迟到结果丢弃
 /// 语义一致）。
 #[derive(Debug, Default)]
-pub struct QuerySingleFlight {
+pub struct QuerySingleFlight<T> {
     /// 每条目一个闸门（与 `EntryCommitTracker` 的条目锁同款：随条目 id 常驻）。
-    flights: Mutex<HashMap<String, std::sync::Arc<QueryFlight>>>,
+    flights: Mutex<HashMap<String, std::sync::Arc<QueryFlight<T>>>>,
 }
 
 /// 单个条目在某一配置代次下的在途闸门。
 #[derive(Debug)]
-pub struct QueryFlight {
+pub struct QueryFlight<T> {
     generation: ConfigGeneration,
-    /// 在途查询持有；后来者等它释放。
-    gate: tokio::sync::Mutex<()>,
-    /// 已走完的查询计数（成功/失败/超时均计）——后来者据此判断在途那次
-    /// 是否已替自己完成。
-    finished: std::sync::atomic::AtomicU64,
-    /// 先行者未能提交时的错误，并入者原样取用；`None` = 先行者已提交，
-    /// 并入者复用共享结果表里的结果。
-    failure: Mutex<Option<String>>,
+    // 每一轮独立的结果槽；调用方释放后不在常驻进程保留查询体。
+    current: Mutex<std::sync::Weak<tokio::sync::OnceCell<Result<T, String>>>>,
 }
 
-impl QuerySingleFlight {
+impl<T: Clone> QuerySingleFlight<T> {
     /// 取得条目 `id` 在配置代次 `generation` 下的闸门。代次随配置变更单调
     /// 递增：到来的代次比现存闸门新时整体替换（旧代次的在途查询继续跑完，
     /// 其提交由票据拒收）；迟到的旧代次触发（取票据之后才发生配置变更）
@@ -440,7 +488,7 @@ impl QuerySingleFlight {
         &self,
         id: &str,
         generation: ConfigGeneration,
-    ) -> std::sync::Arc<QueryFlight> {
+    ) -> std::sync::Arc<QueryFlight<T>> {
         let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
         let flight = flights
             .entry(id.to_string())
@@ -455,42 +503,39 @@ impl QuerySingleFlight {
     }
 }
 
-impl QueryFlight {
+impl<T: Clone> QueryFlight<T> {
     fn new(generation: ConfigGeneration) -> Self {
         Self {
             generation,
-            gate: tokio::sync::Mutex::new(()),
-            finished: std::sync::atomic::AtomicU64::new(0),
-            failure: Mutex::new(None),
+            current: Mutex::default(),
         }
     }
 
-    /// 运行一次「查询 + 提交」并在结束后返回 `Ok(Some(output))`。若本次到达
-    /// 之前已有同代次查询在途，则等它走完并并入：它已提交时返回 `Ok(None)`
-    /// （调用方复用先行者已提交的结果，不再查询），它未能提交时返回它的
-    /// 错误。
-    ///
-    /// `run` 必须把提交也包含在内，且只有提交成功才返回 `Ok`：产出与错误在
-    /// `run` 返回之后才发布，保证并入者被唤醒时先行者的结果已经落到共享
-    /// 结果表——或者确实没有结果可复用。
-    pub(crate) async fn run_or_join<T, F>(&self, run: F) -> Result<Option<T>, String>
-    where
-        F: std::future::Future<Output = Result<T, String>>,
-    {
-        let seen = self.finished.load(std::sync::atomic::Ordering::SeqCst);
-        let _permit = self.gate.lock().await;
-        if self.finished.load(std::sync::atomic::Ordering::SeqCst) != seen {
-            let failure = self.failure.lock().unwrap_or_else(|p| p.into_inner());
-            return match failure.as_deref() {
-                Some(error) => Err(error.to_string()),
-                None => Ok(None),
-            };
-        }
-        let result = run.await;
-        *self.failure.lock().unwrap_or_else(|p| p.into_inner()) = result.as_ref().err().cloned();
-        self.finished
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        result.map(Some)
+    /// 新到的调用只加入尚未完成的槽；被唤醒的等待者始终持有同一个槽，
+    /// 不受下一轮查询、换源或删除影响。先行任务取消时，OnceCell 允许等待者接手。
+    pub(crate) async fn run_or_join(
+        &self,
+        run: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<(T, bool), String> {
+        let slot = {
+            let mut current = self.current.lock().unwrap();
+            current
+                .upgrade()
+                .filter(|slot| slot.get().is_none())
+                .unwrap_or_else(|| {
+                    let slot = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                    *current = std::sync::Arc::downgrade(&slot);
+                    slot
+                })
+        };
+        let mut leader = false;
+        let result = slot
+            .get_or_init(|| async {
+                leader = true;
+                run.await
+            })
+            .await;
+        result.clone().map(|value| (value, leader))
     }
 }
 
@@ -500,9 +545,11 @@ pub struct DataDirCommitGuard {
     pub barrier: RwLock<()>,
     pub tracker: EntryCommitTracker,
     /// 条目在途查询单飞闸门（前台 `query_provider` 入口；见 [`QuerySingleFlight`]）。
-    pub query_flights: QuerySingleFlight,
+    pub(crate) query_flights:
+        QuerySingleFlight<(QueryOutcome, Option<crate::commands::BalanceAlertAction>)>,
     pub snapshot_lock: Mutex<()>,
     config_write: Mutex<()>,
+    pub(crate) pending_reorder: Mutex<Option<crate::commands::PendingReorder>>,
 }
 
 impl DataDirCommitGuard {
@@ -572,8 +619,8 @@ mod query_single_flight_tests {
             let (arrived_at, done_at, outcome) = handle.await.unwrap();
             assert_eq!(arrived_at, started, "全部触发都在在途期间到达");
             match outcome {
-                Ok(Some("leader")) => leaders += 1,
-                Ok(None) => joined_at.push(done_at),
+                Ok(("leader", true)) => leaders += 1,
+                Ok(("leader", false)) => joined_at.push(done_at),
                 other => panic!("未知结果：{other:?}"),
             }
         }
@@ -596,11 +643,11 @@ mod query_single_flight_tests {
         let flight = flights.acquire("e1", generation(0, 0));
         assert_eq!(
             flight.run_or_join(async { Ok::<_, String>(1) }).await,
-            Ok(Some(1))
+            Ok((1, true))
         );
         assert_eq!(
             flight.run_or_join(async { Ok::<_, String>(2) }).await,
-            Ok(Some(2))
+            Ok((2, true))
         );
         // 未能提交也算走完：先行者让出一次保证并入者在其在途期间到达；
         // 并入者拿到先行者的错误，之后的触发照常运行
@@ -608,9 +655,9 @@ mod query_single_flight_tests {
         let (first, second) = tokio::join!(
             leader.run_or_join(async {
                 tokio::task::yield_now().await;
-                Err::<(), _>("not committed".to_string())
+                Err::<i32, _>("not committed".to_string())
             }),
-            leader.run_or_join(async { Err::<(), _>("must not run".to_string()) }),
+            leader.run_or_join(async { Err::<i32, _>("must not run".to_string()) }),
         );
         assert_eq!(first, Err("not committed".to_string()));
         assert_eq!(
@@ -619,8 +666,8 @@ mod query_single_flight_tests {
             "并入者拿到先行者未能提交的错误"
         );
         assert_eq!(
-            leader.run_or_join(async { Ok::<_, String>("fresh") }).await,
-            Ok(Some("fresh"))
+            leader.run_or_join(async { Ok::<_, String>(3) }).await,
+            Ok((3, true))
         );
     }
 
@@ -646,8 +693,8 @@ mod query_single_flight_tests {
                 (tokio::time::Instant::now(), done)
             }
         );
-        assert_eq!(stale_out, Ok(Some("stale")));
-        assert_eq!(new_out, Ok(Some("current")));
+        assert_eq!(stale_out, Ok(("stale", true)));
+        assert_eq!(new_out, Ok(("current", true)));
         assert_eq!(new_done_at, started, "新代次不应等待旧代次");
     }
 
@@ -667,8 +714,8 @@ mod query_single_flight_tests {
                 Ok::<_, String>("b")
             }),
         );
-        assert_eq!(slow, Ok(Some("a")));
-        assert_eq!(fast, Ok(Some("b")));
+        assert_eq!(slow, Ok(("a", true)));
+        assert_eq!(fast, Ok(("b", true)));
     }
 
     /// 契约：迟到的旧代次触发（取票据之后才发生配置变更）不挤掉新代次的
@@ -676,7 +723,7 @@ mod query_single_flight_tests {
     #[test]
     fn stale_trigger_does_not_evict_the_current_generation_flight() {
         use std::sync::Arc;
-        let flights = QuerySingleFlight::default();
+        let flights = QuerySingleFlight::<()>::default();
         assert!(Arc::ptr_eq(
             &flights.acquire("e1", generation(0, 0)),
             &flights.acquire("e1", generation(0, 0))
@@ -770,11 +817,14 @@ pub struct AppState {
     pub mode: quota_core::RuntimeMode,
     pub settings: RwLock<Settings>,
     pub results: RwLock<HashMap<String, EntryState>>,
+    // 配置启动读取失败时延后恢复；完成恢复前不能写回空快照。
+    pub(crate) snapshots_pending: std::sync::atomic::AtomicBool,
     pub commit_guard: std::sync::Arc<DataDirCommitGuard>,
-    /// 解析后的实际主题（true = dark）。前端 theme context 解析三态后推送
-    /// （system 跟随 matchMedia 变化时同样推送），托盘圆环图标配色取用。
-    /// 初始 false：跨平台无轻量取系统主题的 Rust API，前端首帧即推送
-    /// 真实值，托盘首建的一帧浅色误差可接受（详见 commands::set_resolved_theme）。
+    #[cfg(desktop)]
+    pub(crate) poll_scheduler: crate::poll_sched::PollScheduler,
+    pub(crate) querying: crate::poll_sched::QueryActivity,
+    pub(crate) message_center: Mutex<crate::message_center::MessageCenterState>,
+    /// 托盘实际配色。Windows 直接解析设置与系统应用主题，不等待 WebView 首帧。
     pub resolved_theme: RwLock<bool>,
     /// 更新检测的展示状态（版本信息/上次检测/错误）；
     /// 节流判定权威源是 settings.update_last_check（磁盘），此处为展示镜像。
@@ -834,12 +884,99 @@ pub static LOW_BALANCE_WINDOWS: std::sync::LazyLock<
 /// 不初始化 AppState/托盘/调度器，前端先渲染首启安全确认页；用户确认
 /// 后由 `confirm_portable_init` 命令建钥并补齐全部启动步骤。
 ///
-/// `mode` 快照避免 confirm 时二次解析 argv/exe（幂等性由解析纯函数
-/// 保证，此处直接复用结果）；confirm 认领时将 `pending` take 置 None
-/// （一次性认领，失败回填允许重试），`get_boot_state` 据此返回 ready。
-#[derive(Default)]
-pub struct BootGate {
-    pub pending: std::sync::Mutex<Option<quota_core::RuntimeMode>>,
+/// 认领与关窗在同一把锁内转移状态：初始化中的一次关窗只影响失败路径。
+pub struct BootGate(Mutex<PortablePhase>);
+
+enum PortablePhase {
+    Pending(quota_core::RuntimeMode),
+    Initializing { closed: bool },
+    Ready,
+}
+
+impl BootGate {
+    pub(crate) fn new(mode: quota_core::RuntimeMode) -> Self {
+        Self(Mutex::new(PortablePhase::Pending(mode)))
+    }
+
+    /// 单次加锁读取待确认、正在初始化两种互斥状态。
+    pub(crate) fn portable_flags(&self) -> (bool, bool) {
+        match *self.0.lock().unwrap() {
+            PortablePhase::Pending(_) => (true, false),
+            PortablePhase::Initializing { .. } => (false, true),
+            PortablePhase::Ready => (false, false),
+        }
+    }
+
+    pub(crate) fn pending_mode(&self) -> Option<quota_core::RuntimeMode> {
+        match &*self.0.lock().unwrap() {
+            PortablePhase::Pending(mode) => Some(mode.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn claim(&self) -> Option<quota_core::RuntimeMode> {
+        let mut phase = self.0.lock().unwrap();
+        if let PortablePhase::Pending(mode) = &*phase {
+            let mode = mode.clone();
+            *phase = PortablePhase::Initializing { closed: false };
+            Some(mode)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn on_close(&self) -> bool {
+        match &mut *self.0.lock().unwrap() {
+            PortablePhase::Pending(_) => true,
+            PortablePhase::Initializing { closed } => {
+                *closed = true;
+                false
+            }
+            PortablePhase::Ready => false,
+        }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn on_open(&self) {
+        if let PortablePhase::Initializing { closed } = &mut *self.0.lock().unwrap() {
+            *closed = false;
+        }
+    }
+
+    pub(crate) fn finish(&self, mode: quota_core::RuntimeMode, success: bool) -> bool {
+        let mut phase = self.0.lock().unwrap();
+        let exit = !success && matches!(*phase, PortablePhase::Initializing { closed: true });
+        *phase = if success {
+            PortablePhase::Ready
+        } else {
+            PortablePhase::Pending(mode)
+        };
+        exit
+    }
+}
+
+#[cfg(all(test, desktop))]
+#[test]
+fn portable_gate_closing_while_initializing_exits_only_on_failure() {
+    let mode = quota_core::RuntimeMode::Portable {
+        root: "unused".into(),
+    };
+    let gate = BootGate::new(mode.clone());
+    assert_eq!(gate.portable_flags(), (true, false));
+    assert!(gate.on_close(), "尚未确认时直接退出");
+    let claimed = gate.claim().unwrap();
+    assert_eq!(gate.portable_flags(), (false, true));
+    assert!(gate.claim().is_none());
+    assert!(!gate.on_close(), "认领后等初始化结果");
+    assert!(gate.finish(claimed, false), "失败且确认窗已关必须退出");
+    let claimed = gate.claim().unwrap();
+    assert!(!gate.finish(claimed, false), "窗口未关允许重试");
+    let claimed = gate.claim().unwrap();
+    assert!(!gate.on_close());
+    assert!(!gate.finish(claimed, true), "成功后由托盘驻留");
+    assert_eq!(gate.portable_flags(), (false, false));
+    assert!(!gate.on_close());
 }
 
 /// 当前 epoch 毫秒。
@@ -855,15 +992,13 @@ pub fn now_ms() -> u64 {
 /// `trigger` 进入 `engine_rebuild` 事件日志（settings_change / reconcile）；
 /// 启动路径不经此处（AppState::init 直接 build_engine，以 startup 事件
 /// 记录），代理诊断时用于区分引擎被谁换过、何时换的。
-pub fn rebuild_engine(state: &AppState, trigger: &str) -> Result<(), quota_core::http::HttpError> {
-    let (proxy_host, proxy_port) = {
-        let settings = state.settings.read().unwrap();
-        (
-            settings.update_proxy_host.clone(),
-            settings.update_proxy_port,
-        )
-    };
-    let engine = build_engine(proxy_host.as_deref(), proxy_port)?;
+pub(crate) fn install_engine(
+    state: &AppState,
+    settings: &Settings,
+    engine: QueryEngine,
+    trigger: &str,
+) {
+    let (proxy_host, proxy_port) = settings.proxy_route();
     *state.engine.write().unwrap() = engine;
     quota_core::qt_event!(
         info,
@@ -874,7 +1009,6 @@ pub fn rebuild_engine(state: &AppState, trigger: &str) -> Result<(), quota_core:
             "proxy_port": proxy_port,
         }
     );
-    Ok(())
 }
 
 /// 代理端口磁盘对账自愈：内存端口为空时读磁盘 settings 比对，磁盘有
@@ -884,38 +1018,40 @@ pub fn rebuild_engine(state: &AppState, trigger: &str) -> Result<(), quota_core:
 /// 窄触发设计：内存端口非空直接返回（一次读锁，零磁盘开销），只在
 /// "将要产生『未配置代理端口』确定性错误"的脱节状态才触碰磁盘——
 /// 正常态永不覆盖内存，避免与用户刚保存的设置竞争。
-/// rebuild 失败时回滚内存（get_settings 与引擎保持一致）并返回 false。
+/// 候选引擎不可用时，保持原内存设置及引擎并返回 false。
 pub fn reconcile_proxy_from_disk(state: &AppState) -> bool {
     if state.settings.read().unwrap().update_proxy_port.is_some() {
         return false;
     }
-    let disk = Settings::load(&state.paths.settings());
-    if disk.update_proxy_port.is_none() {
+    let _barrier = state.commit_guard.barrier.write().unwrap();
+    let mut current = state.settings.write().unwrap();
+    if current.update_proxy_port.is_some() {
         return false;
     }
-    // 写锁内 double-check（CAS 语义）：读盘期间并发保存（save/patch）
-    // 可能已把含端口的完整设置写入内存——此时不覆盖，用户刚保存的
-    // 值优先；写锁即取即释，锁释放后才 rebuild（内部拿读锁，无嵌套）。
-    let prev = {
-        let mut guard = state.settings.write().unwrap();
-        if guard.update_proxy_port.is_some() {
+    let disk = Settings::load(&state.paths.settings());
+    let (host, port) = disk.proxy_route();
+    if port.is_none() {
+        return false;
+    }
+    let engine = match build_engine(host, port) {
+        Ok(engine) => engine,
+        Err(e) => {
+            log::warn!("代理端口对账后重建查询引擎失败：{e}");
             return false;
         }
-        let prev = guard.clone();
-        *guard = disk;
-        prev
     };
-    if let Err(e) = rebuild_engine(state, "reconcile") {
-        log::warn!("代理端口对账后重建查询引擎失败，回滚内存设置：{e}");
-        *state.settings.write().unwrap() = prev;
-        return false;
-    }
+    install_engine(state, &disk, engine, "reconcile");
+    #[cfg(desktop)]
+    state
+        .poll_scheduler
+        .set_interval(disk.refresh_interval_minutes);
+    *current = disk;
     quota_core::qt_event!(
         info,
         "proxy_reconcile",
         {
             "recovered": true,
-            "port": state.settings.read().unwrap().update_proxy_port,
+            "port": port,
         }
     );
     true
@@ -931,6 +1067,36 @@ pub(crate) fn build_engine(
 ) -> Result<QueryEngine, quota_core::http::HttpError> {
     let proxy = quota_core::update::proxy_url_of_host(proxy_host, proxy_port);
     QueryEngine::with_query_channels(proxy.as_deref())
+}
+
+pub(crate) fn restore_snapshots(
+    paths: &DataPaths,
+    config: &AppConfig,
+) -> HashMap<String, EntryState> {
+    Snapshots::load(&paths.snapshot())
+        .entries
+        .into_iter()
+        .filter_map(|(id, snap)| {
+            let entry = config.providers.iter().find(|p| p.id == id)?;
+            let source = crate::commands::source_fingerprint(entry);
+            if snap
+                .source_hash
+                .as_ref()
+                .is_some_and(|hash| *hash != source.digest())
+            {
+                return None;
+            }
+            Some((
+                id,
+                EntryState {
+                    from_snapshot: true,
+                    source: Some(std::sync::Arc::new(source)),
+                    source_hash: snap.source_hash,
+                    ..EntryState::from_sample(snap.data, snap.at, Some(&entry.kind))
+                },
+            ))
+        })
+        .collect()
 }
 
 impl AppState {
@@ -979,20 +1145,14 @@ impl AppState {
         };
         // last_check 展示镜像从磁盘恢复（info 留空：启动后调度任务会补检）
         let last_check = settings.update_last_check;
-        let config = AppConfig::load(&paths.config()).unwrap_or_default();
-        let results = Snapshots::load(&paths.snapshot())
-            .entries
-            .into_iter()
-            .map(|(id, snap)| {
-                let kind = config
-                    .providers
-                    .iter()
-                    .find(|entry| entry.id == id)
-                    .map(|entry| &entry.kind);
-                let state = EntryState::from_sample(snap.data, snap.at, kind);
-                (id, state)
-            })
-            .collect();
+        let (results, snapshots_pending) = match paths.existing_config() {
+            Ok(Some(config)) => (restore_snapshots(&paths, &config), false),
+            Ok(None) => (HashMap::new(), true),
+            Err(_) => {
+                log::warn!("启动时未能读取配置；保留缓存，等待读盘恢复");
+                (HashMap::new(), true)
+            }
+        };
         // 历史库（M5）非关键：打开失败降级内存库，不阻断启动
         let history = match HistoryStore::open(&paths.history()) {
             Ok(store) => store,
@@ -1020,15 +1180,30 @@ impl AppState {
             }
         );
         let commit_guard = commit_guard_for_path(paths.root());
+        let resolved_theme = crate::theme_watch::resolve_current_dark(&settings.theme);
+        let message_center = crate::message_center::MessageCenterState::default();
+        #[cfg(desktop)]
+        let message_center = {
+            let mut center = message_center;
+            let _barrier = commit_guard.barrier.write().unwrap();
+            let notices = crate::commands::take_balance_alerts_locked(&commit_guard, &paths);
+            center.accept_balance_notices(&notices, now_ms());
+            center
+        };
         Ok(Self {
             engine: std::sync::RwLock::new(engine),
             vault,
             settings: RwLock::new(settings),
             results: RwLock::new(results),
+            snapshots_pending: snapshots_pending.into(),
             commit_guard,
             paths,
             mode,
-            resolved_theme: RwLock::new(false),
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Mutex::new(message_center),
+            resolved_theme: RwLock::new(resolved_theme),
             // last_check 展示镜像从磁盘恢复（info 留空：启动后调度任务会补检）
             update_ctl: RwLock::new(UpdateCtlState {
                 last_check,
@@ -1039,6 +1214,44 @@ impl AppState {
             history: Mutex::new(history),
             catalog: RwLock::new(catalog),
             catalog_updating: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// 首次成功读盘时在结果表写锁内恢复同源快照。已有新采样优先；随后不再读缓存文件。
+    pub(crate) fn load_config(&self) -> Result<AppConfig, String> {
+        use std::sync::atomic::Ordering;
+        if !self.snapshots_pending.load(Ordering::Acquire) {
+            return AppConfig::load(&self.paths.config()).map_err(|e| e.to_string());
+        }
+        self.config_for_snapshots().map(Option::unwrap_or_default)
+    }
+
+    pub(crate) fn config_for_snapshots(&self) -> Result<Option<AppConfig>, String> {
+        use std::sync::atomic::Ordering;
+        let Some(cfg) = self.paths.existing_config()? else {
+            return Ok(None);
+        };
+        if self.snapshots_pending.load(Ordering::Acquire) {
+            let mut results = self.results.write().unwrap();
+            if self.snapshots_pending.load(Ordering::Relaxed) {
+                for (id, sample) in restore_snapshots(&self.paths, &cfg) {
+                    results.entry(id).or_insert(sample);
+                }
+                self.snapshots_pending.store(false, Ordering::Release);
+            }
+        }
+        Ok(Some(cfg))
+    }
+
+    /// 配置与结果按源指纹联结。读取失败由调用方决定保留旧视图或返回空结果。
+    pub(crate) fn matching_results<'a>(
+        cfg: &'a AppConfig,
+        results: &'a HashMap<String, EntryState>,
+    ) -> impl Iterator<Item = (&'a String, &'a EntryState)> {
+        cfg.providers.iter().filter_map(|p| {
+            let sample = results.get(&p.id)?;
+            (sample.source.as_deref()? == &crate::commands::source_fingerprint(p))
+                .then_some((&p.id, sample))
         })
     }
 
@@ -1180,7 +1393,12 @@ mod tests {
             paths,
             settings: RwLock::new(Settings::default()),
             results: RwLock::new(HashMap::new()),
+            snapshots_pending: false.into(),
             commit_guard,
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Default::default(),
             resolved_theme: RwLock::new(false),
             update_ctl: RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
