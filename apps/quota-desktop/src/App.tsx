@@ -3,19 +3,15 @@
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { Plus, Settings as SettingsIcon } from "lucide-react";
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api, type BalanceNotice } from "./api";
-import { AvatarDialog } from "./components/AvatarDialog";
 import { kindLabel } from "./display";
-import { EditDialog } from "./components/EditDialog";
 import { PortableInitGate } from "./components/PortableInitGate";
 import { MainPanelTabs } from "./components/MainPanelTabs";
 import { MobileBottomNavigation, MobileTopBar } from "./components/MobileChrome";
 import { ProviderCard } from "./components/ProviderCard";
-import { SettingsDialog } from "./components/SettingsDialog";
 import type { SettingsTab } from "./components/settingsView";
 import { TitleBar } from "./components/TitleBar";
-import { UsageStatsPage } from "./components/UsageStatsPage";
 import type { CenterMessage } from "./components/messageCenterView";
 import {
   acceptBalanceNotices,
@@ -41,6 +37,10 @@ import { useCardDragSort } from "./useCardDragSort";
 import { runtimeUiPolicy, type RuntimePlatform } from "./runtimeView";
 
 const queryClient = new QueryClient();
+const UsageStatsPage = lazy(() => import("./components/UsageStatsPage").then((m) => ({ default: m.UsageStatsPage })));
+const EditDialog = lazy(() => import("./components/EditDialog").then((m) => ({ default: m.EditDialog })));
+const SettingsDialog = lazy(() => import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })));
+const AvatarDialog = lazy(() => import("./components/AvatarDialog").then((m) => ({ default: m.AvatarDialog })));
 
 function AppInner({ platform }: { platform: RuntimePlatform }) {
   useRefreshNow();
@@ -137,9 +137,11 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
   // 回前台时顺带失效通知权限缓存——「去系统设置」手动改权限后返回，
   // 设置页权限行必须能取到新值（否则恒显未授权）。
   const qc = useQueryClient();
+  const [isPageVisible, setIsPageVisible] = useState(() => document.visibilityState === "visible");
   useEffect(() => {
     const sync = () => {
       const visible = document.visibilityState === "visible";
+      setIsPageVisible(visible);
       void api.setAppForeground(visible).then(enqueueBalanceNotices);
       if (visible) void qc.invalidateQueries({ queryKey: ["notification-permission"] });
     };
@@ -156,7 +158,12 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
   // 的消息；丢失的是不重播的边沿事件消息，无自愈）。无移除时
   // pruneRecovered 返回原引用，React bail out 不重渲；IPC 失败静默，
   // 退场推迟到下一 tick。
+  const catchUpOnShow = useRef(false);
   useEffect(() => {
+    if (!isPageVisible) {
+      catchUpOnShow.current = true;
+      return;
+    }
     const tick = async () => {
       let snapshotAt: ReadonlyMap<string, number>;
       try {
@@ -171,9 +178,14 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
         pruneRecovered(prev, messageSeenRef.current, snapshotAt, Date.now()),
       );
     };
-    const timer = window.setInterval(() => void tick(), 60_000);
+    // 首次可见启动已有首屏快照；只有从后台回来才额外立即补查。
+    if (catchUpOnShow.current) {
+      catchUpOnShow.current = false;
+      void tick();
+    }
+    const timer = window.setInterval(tick, 60_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [isPageVisible]);
   const providers = useProviders();
   const settings = useSettings();
   const snapshots = useSnapshots();
@@ -195,7 +207,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
         lang,
       )
     : undefined;
-  // 每次打开/关闭都递增：新增与编辑共用，取消后重开不残留上次中间态
+  // 每次打开都递增：新增与编辑共用，取消后重开不残留上次中间态
   // （含 key 输入框——残留会导致"只想改名"的保存把放弃的 key 一并写入）
   const [dialogSeq, setDialogSeq] = useState(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -349,12 +361,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
             }
           }}
         >
-          {/*
-           * 两面板常挂载、hidden 切换可见性：卸载重挂载会让全部卡片重走
-           * useProviderQuery 并丢失展开/菜单等本地状态，而换页只是显示
-           * 操作，不应触发查询。hidden 的翻转时点沿用 visible 契约
-           * （最大模糊点替换内容），动画作用于容器不受影响。
-           */}
+          {/* 账户卡片持有后台轮询与展开状态，切页和收托盘都不卸载。 */}
           <div className="qt-panel-page" hidden={mainPanel.visible !== "accounts"}>
             {providers.isLoading && (
               <div className="qt-loading-card">{t("app.loading")}</div>
@@ -405,14 +412,18 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
               })}
             </div>
           </div>
-          <div className="qt-panel-page" hidden={mainPanel.visible === "accounts"}>
-            <UsageStatsPage
-              providers={providers.data ?? []}
-              providersLoading={providers.isLoading}
-              providersError={providers.error}
-              mobile={runtime.mobile}
-            />
-          </div>
+          {mainPanel.visible === "usage" && isPageVisible && (
+            <div className="qt-panel-page">
+              <Suspense fallback={null}>
+                <UsageStatsPage
+                  providers={providers.data ?? []}
+                  providersLoading={providers.isLoading}
+                  providersError={providers.error}
+                  mobile={runtime.mobile}
+                />
+              </Suspense>
+            </div>
+          )}
         </div>
       </main>
 
@@ -426,39 +437,46 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
         />
       )}
 
-      <EditDialog
-        open={editOpen}
-        initial={editing}
-        usageCurrency={editingCurrency}
-        mobile={runtime.mobile}
-        onClose={() => {
-          setEditOpen(false);
-          setDialogSeq((s) => s + 1); // 关闭即作废当前表单态，重开从 initial 重建
-        }}
-        key={`${editing?.id ?? "new"}-${dialogSeq}`}
-      />
-      <AvatarDialog
-        open={avatarTarget !== null}
-        entryId={avatarTarget?.id ?? ""}
-        entryName={avatarTarget?.name ?? ""}
-        platformName={avatarPlatformName}
-        nativeId={avatarNativeId}
-        currentAvatar={avatarTarget?.avatar}
-        mobile={runtime.mobile}
-        onClose={() => setAvatarTarget(null)}
-        key={avatarTarget?.id ?? "none"}
-      />
-      <SettingsDialog
-        open={settingsOpen}
-        mobile={runtime.mobile}
-        onClose={() => {
-          setSettingsOpen(false);
-          // 关闭即重置页签：下次任何入口打开都从默认「通用」开始，
-          // 不继承消息卡片「查看更新」的直达残留
-          setSettingsTab("general");
-        }}
-        initialTab={settingsTab}
-      />
+      {editOpen && (
+        <Suspense fallback={null}>
+          <EditDialog
+            open
+            initial={editing}
+            usageCurrency={editingCurrency}
+            mobile={runtime.mobile}
+            onClose={() => setEditOpen(false)}
+            key={`${editing?.id ?? "new"}-${dialogSeq}`}
+          />
+        </Suspense>
+      )}
+      {avatarTarget !== null && (
+        <Suspense fallback={null}>
+          <AvatarDialog
+            open
+            entryId={avatarTarget.id}
+            entryName={avatarTarget.name}
+            platformName={avatarPlatformName}
+            nativeId={avatarNativeId}
+            currentAvatar={avatarTarget.avatar}
+            mobile={runtime.mobile}
+            onClose={() => setAvatarTarget(null)}
+            key={avatarTarget.id}
+          />
+        </Suspense>
+      )}
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsDialog
+            open
+            mobile={runtime.mobile}
+            onClose={() => {
+              setSettingsOpen(false);
+              setSettingsTab("general");
+            }}
+            initialTab={settingsTab}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

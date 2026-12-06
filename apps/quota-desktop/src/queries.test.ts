@@ -14,6 +14,7 @@ import {
   invalidateHoverPanelCaches,
   invalidateProviderCaches,
   useGithubAuthStatus,
+  useHistories,
   useProviderQuery,
   useProviders,
 } from "./queries";
@@ -21,7 +22,7 @@ import type { GithubAuthStatus, QueryOutcome } from "./types";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("./api", () => ({
-  api: { listProviders: vi.fn(), queryProvider: vi.fn(), getGithubAuthStatus: vi.fn() },
+  api: { listProviders: vi.fn(), queryProvider: vi.fn(), getGithubAuthStatus: vi.fn(), getHistory: vi.fn() },
 }));
 
 describe("Provider 跨窗口变更事件", () => {
@@ -159,6 +160,30 @@ describe("标题栏显示设置缓存失效", () => {
 });
 
 describe("历史查询滚动时间窗", () => {
+  it("整页历史卸载后保留一分钟，随即回收", async () => {
+    vi.useFakeTimers();
+    const qc = new QueryClient();
+    const ids = ["p1"];
+    const span = 30 * 86_400_000;
+    const key = ["history", ids[0], span];
+    vi.mocked(listen).mockResolvedValue(() => {});
+    vi.mocked(api.getHistory).mockResolvedValue([]);
+    const view = renderHook(() => useHistories(ids, span), {
+      wrapper: ({ children }: PropsWithChildren) => createElement(QueryClientProvider, { client: qc }, children),
+    });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      view.unmount();
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(qc.getQueryData(key)).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(qc.getQueryState(key)).toBeUndefined();
+    } finally {
+      qc.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it("每次查询都按当下时刻计算范围下界", () => {
     expect(historyFromNow(7_000, 20_000)).toBe(13_000);
     expect(historyFromNow(7_000, 5_000)).toBe(0);

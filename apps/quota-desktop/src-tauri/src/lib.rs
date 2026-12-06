@@ -45,6 +45,7 @@ mod tray;
 #[path = "tray_mobile.rs"]
 mod tray;
 mod update_ctl;
+mod webview_memory;
 
 use quota_core::{RuntimeMode, SecretStore};
 use tauri::Manager;
@@ -327,6 +328,12 @@ pub fn run() {
             finish_setup(app.handle(), state)?;
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             mark_startup_ready(app.handle());
+            #[cfg(desktop)]
+            if let Some(main) = app.get_webview_window("main")
+                && matches!(main.is_visible(), Ok(false))
+            {
+                webview_memory::on_main_started_hidden(main);
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if !tauri::is_dev() && matches!(mode, RuntimeMode::Installed { data_dir: None }) {
                 // 安装/升级可能删除执行项；配置中的开启意图不能只靠开关
@@ -359,7 +366,12 @@ pub fn run() {
                     return;
                 }
                 // 关闭按钮 = 隐藏收托盘；真正退出只走托盘菜单
-                let _ = window.hide();
+                if window.hide().is_ok()
+                    && window.label() == "main"
+                    && let Some(main) = window.get_webview_window("main")
+                {
+                    webview_memory::on_main_hidden(&main);
+                }
                 api.prevent_close();
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]

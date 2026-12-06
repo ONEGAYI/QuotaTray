@@ -213,8 +213,9 @@ export function useHistory(id: string, spanMs: number) {
 export function useHistories(ids: string[], spanMs: number) {
   const qc = useQueryClient();
   useEffect(() => {
+    let active = true;
     const unlisten = listen<string>("provider-state-changed", (event) => {
-      if (ids.includes(event.payload)) {
+      if (active && ids.includes(event.payload)) {
         void qc.invalidateQueries({ queryKey: ["history", event.payload] });
         void qc.invalidateQueries({ queryKey: ["provider-states"] });
         void qc.invalidateQueries({ queryKey: ["snapshots"] });
@@ -223,7 +224,10 @@ export function useHistories(ids: string[], spanMs: number) {
       console.error("provider-state-changed 多历史失效监听失败：", err);
       return () => {};
     });
-    return () => { void unlisten.then((fn) => fn()); };
+    return () => {
+      active = false;
+      void unlisten.then((fn) => fn());
+    };
   }, [ids, qc]);
 
   return useQueries({
@@ -232,15 +236,19 @@ export function useHistories(ids: string[], spanMs: number) {
       queryFn: () => api.getHistory(id, historyFromNow(spanMs)),
       enabled: id.length > 0,
       staleTime: 60_000,
+      gcTime: 60_000,
     })),
   });
 }
 
 /** 后端任一查询完成后刷新对应共享结果与快照标签视图。 */
-export function useProviderStateEvents() {
+export function useProviderStateEvents(enabled = true) {
   const qc = useQueryClient();
   useEffect(() => {
+    if (!enabled) return;
+    let active = true;
     const unlisten = listen<string>("provider-state-changed", () => {
+      if (!active) return;
       // 多条目列表的整表视图：一次事件可能对应任一条目
       void qc.invalidateQueries({ queryKey: ["provider-states"] });
       void qc.invalidateQueries({ queryKey: ["snapshots"] });
@@ -249,9 +257,10 @@ export function useProviderStateEvents() {
       return () => {};
     });
     return () => {
+      active = false;
       void unlisten.then((fn) => fn());
     };
-  }, [qc]);
+  }, [enabled, qc]);
 }
 
 export function useNativeMetas() {

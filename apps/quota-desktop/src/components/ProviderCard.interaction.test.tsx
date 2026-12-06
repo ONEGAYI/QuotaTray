@@ -205,7 +205,7 @@ describe("ProviderCard 交互回归", () => {
     }
   });
 
-  it("点击配置指引按钮可打开指引弹窗并点击关闭", () => {
+  it("点击配置指引按钮可打开指引弹窗并点击关闭", async () => {
     mockState.outcome = {
       ok: false,
       at: Date.UTC(2026, 8, 26, 12, 0, 0),
@@ -217,7 +217,7 @@ describe("ProviderCard 交互回归", () => {
     try {
       expect(screen.queryByRole("dialog")).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: zh["card.viewSetupGuide"] }));
-      const dialog = screen.getByRole("dialog");
+      const dialog = await screen.findByRole("dialog");
       expect(dialog.textContent).toContain("Antigravity");
 
       const closeBtns = within(dialog).getAllByRole("button", { name: zh["common.close"] });

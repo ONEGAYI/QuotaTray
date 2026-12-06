@@ -91,13 +91,16 @@ const DRAWER_EXIT_MS = 340;
  *  最多迟到半分钟，同时不给常驻面板增加明显负担。 */
 const CLOCK_TICK_MS = 30_000;
 
-/** 面板存活期间的时钟锚点：倒计时与「N 分钟前」都依赖它。 */
-function useClockTick(intervalMs = CLOCK_TICK_MS): number {
+/** 倒计时与相对时刻只在面板可见时走时，重新显示时先校时。 */
+function useClockTick(visible: boolean): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    if (!visible) return;
+    const tick = () => setNow(Date.now());
+    tick();
+    const timer = window.setInterval(tick, CLOCK_TICK_MS);
     return () => window.clearInterval(timer);
-  }, [intervalMs]);
+  }, [visible]);
   return now;
 }
 
@@ -505,7 +508,13 @@ function DrawerError({
 }
 
 function HoverPanelInner() {
-  useProviderStateEvents();
+  const [visible, setVisible] = useState(() => typeof document === "undefined" || document.visibilityState === "visible");
+  useEffect(() => {
+    const sync = () => setVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", sync);
+    return () => document.removeEventListener("visibilitychange", sync);
+  }, []);
+  useProviderStateEvents(visible);
   useRefreshNow();
   const qc = useQueryClient();
   const { lang, t } = useLang();
@@ -543,13 +552,14 @@ function HoverPanelInner() {
   const [compact, setCompact] = useState(() => isCompactViewport(window.innerHeight));
   // 面板常驻：时间派生（倒计时、「N 分钟前」）不能只靠数据引用变化驱动，
   // 否则数据被 React Query 结构共享时数字会一直停在旧值。
-  const nowMs = useClockTick();
+  const nowMs = useClockTick(visible);
   // 峰谷标签锚点：常驻面板无重渲染时以翻转事件驱动重算（#15）
   const peakTick = usePeakFlipTick();
 
   // 唤起时补取状态整表与设置：面板窗口常驻且非激活显示，不会触发
   // React Query 的 focus 重取，只能靠事件补新鲜度（#151 双模式/显示目标）。
   useHoverPanelShown(() => {
+    setVisible(true);
     setOpenId(null);
     setExiting(false);
     setDrawerSnapshot(null);
@@ -560,6 +570,7 @@ function HoverPanelInner() {
   });
   // 隐藏即清抽屉：下次 show 的首帧就是列表，不闪旧抽屉
   useHoverPanelHidden(() => {
+    setVisible(false);
     setOpenId(null);
     setExiting(false);
     setDrawerSnapshot(null);

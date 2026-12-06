@@ -746,6 +746,7 @@ fn emit_refresh(app: &AppHandle) {
 pub fn show_main(app: &AppHandle) {
     crate::hover_panel::hide(app);
     if let Some(w) = app.get_webview_window("main") {
+        crate::webview_memory::on_main_shown(&w);
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();

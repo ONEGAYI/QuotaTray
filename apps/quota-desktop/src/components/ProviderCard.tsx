@@ -19,7 +19,7 @@ import {
   Trash2,
   WifiOff,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import {
   exactTime,
@@ -45,8 +45,7 @@ import {
   resolveConsoleUrl,
   type UsagePoolItem,
 } from "./providerCardView";
-import { resolveGuideDoc } from "./guideDocs";
-import { GuideViewer } from "./GuideViewer";
+import { resolveGuideDoc } from "./guideIndex";
 import { ProviderAvatar } from "./ProviderAvatar";
 import {
   pricingModelChoices,
@@ -65,6 +64,8 @@ import {
   SegmentedControl,
   Tooltip,
 } from "./ui";
+
+const GuideViewer = lazy(() => import("./GuideViewer").then((m) => ({ default: m.GuideViewer })));
 
 interface Props {
   entry: ProviderEntry;
@@ -744,11 +745,13 @@ export const ProviderCard = memo(function ProviderCard({
         onConfirm={() => remove.mutate()}
       />
       {guideOpen && guideDoc && (
-        <GuideViewer
-          lang={guideDoc.lang}
-          docKey={guideDoc.key}
-          onClose={() => setGuideOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <GuideViewer
+            lang={guideDoc.lang}
+            docKey={guideDoc.key}
+            onClose={() => setGuideOpen(false)}
+          />
+        </Suspense>
       )}
     </article>
   );

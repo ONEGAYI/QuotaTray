@@ -2,11 +2,9 @@
 // 红线 3：key 框初始为空（占位符「已配置/未配置」），空 = 保持不变，永不回显明文。
 // CodeMirror 编辑器经 theme prop 跟随主题三态解析结果（useTheme），
 // 明暗两档由 @uiw/react-codemirror 内置主题提供。
-import CodeMirror from "@uiw/react-codemirror";
-import { javascript } from "@codemirror/lang-javascript";
-import { json } from "@codemirror/lang-json";
+import type { ReactCodeMirrorProps } from "@uiw/react-codemirror";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { api, newEntryId } from "../api";
 import { dataSummary } from "../display";
 import { useLang, type TextKey } from "../i18n";
@@ -30,9 +28,24 @@ import { TemplateHelpCard } from "./TemplateHelpCard";
 import { useMetricFallbackToast } from "./MetricFallbackToast";
 import { isValidConsoleUrlInput } from "./providerCardView";
 import { resolveSaveKeys } from "./editDialogView";
-import { resolveGuideDoc } from "./guideDocs";
-import { GuideViewer } from "./GuideViewer";
+import { resolveGuideDoc } from "./guideIndex";
 import { Button, DialogShell, SegmentedControl } from "./ui";
+
+const GuideViewer = lazy(() => import("./GuideViewer").then((m) => ({ default: m.GuideViewer })));
+
+// 普通账户和「运营商信息」页不需要编辑器；进入代码子页才并行加载编辑器与对应语法。
+function lazyEditor(loadSyntax: () => Promise<NonNullable<ReactCodeMirrorProps["extensions"]>>) {
+  return lazy(async () => {
+    const [{ default: CodeMirror }, extensions] = await Promise.all([import("@uiw/react-codemirror"), loadSyntax()]);
+    return {
+      default: (props: Pick<ReactCodeMirrorProps, "value" | "onChange" | "theme">) => (
+        <CodeMirror {...props} extensions={extensions} height="180px" basicSetup={{ foldGutter: false, autocompletion: false }} />
+      ),
+    };
+  });
+}
+const JsonEditor = lazyEditor(() => import("@codemirror/lang-json").then(({ json }) => [json()]));
+const ScriptEditor = lazyEditor(() => import("@codemirror/lang-javascript").then(({ javascript }) => [javascript()]));
 
 interface Props {
   open: boolean;
@@ -685,7 +698,9 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
         {error && <p className="qt-inline-error">{error}</p>}
       </form>
       {guideOpen && guideDoc && (
-        <GuideViewer lang={guideDoc.lang} docKey={guideDoc.key} onClose={() => setGuideOpen(false)} />
+        <Suspense fallback={null}>
+          <GuideViewer lang={guideDoc.lang} docKey={guideDoc.key} onClose={() => setGuideOpen(false)} />
+        </Suspense>
       )}
     </DialogShell>
   );
@@ -802,19 +817,17 @@ function TemplateForm(props: {
       <label className="qt-field">
         <span className={labelCls}>{t("edit.templateJson")}</span>
         <div className="qt-code-editor">
-          <CodeMirror
-            value={props.templateJson}
-            onChange={(v) => {
-              props.setTemplateJson(v);
-              // 内容已变，旧校验结论作废
-              setValidateOk(false);
-              setValidateMsg(null);
-            }}
-            extensions={[json()]}
-            height="180px"
-            theme={theme}
-            basicSetup={{ foldGutter: false, autocompletion: false }}
-          />
+          <Suspense fallback={null}>
+            <JsonEditor
+              value={props.templateJson}
+              onChange={(v) => {
+                props.setTemplateJson(v);
+                setValidateOk(false);
+                setValidateMsg(null);
+              }}
+              theme={theme}
+            />
+          </Suspense>
         </div>
       </label>
 
@@ -964,19 +977,17 @@ function ScriptForm(props: {
       <label className="qt-field">
         <span className={labelCls}>{t("edit.scriptCode")}</span>
         <div className="qt-code-editor">
-          <CodeMirror
-            value={props.code}
-            onChange={(v) => {
-              props.setCode(v);
-              // 内容已变，旧校验结论作废
-              setValidateOk(false);
-              setValidateMsg(null);
-            }}
-            extensions={[javascript()]}
-            height="180px"
-            theme={theme}
-            basicSetup={{ foldGutter: false, autocompletion: false }}
-          />
+          <Suspense fallback={null}>
+            <ScriptEditor
+              value={props.code}
+              onChange={(v) => {
+                props.setCode(v);
+                setValidateOk(false);
+                setValidateMsg(null);
+              }}
+              theme={theme}
+            />
+          </Suspense>
         </div>
       </label>
 

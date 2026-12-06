@@ -20,6 +20,7 @@ QuotaTray/
         │   ├── avatar-style.contract.mjs      # 头像样式契约测试
         │   ├── build-hook.contract.mjs        # 构建钩子契约测试
         │   ├── build-hook.mjs                 # 跨目标Tauri构建钩子
+        │   ├── code-splitting.contract.mjs    # 生产拆包契约测试
         │   ├── dev.contract.mjs               # dev端口探测避让契约测试
         │   ├── dev.mjs                        # dev端口探测避让入口
         │   ├── edit-dialog-style.contract.mjs # 编辑弹窗样式契约测试
@@ -27,12 +28,12 @@ QuotaTray/
         │   ├── mobile-style.contract.mjs      # 移动样式契约测试
         │   └── settings-style.contract.mjs    # 设置页结构契约测试
         ├── src/                # React 前端源码
-        │   ├── api.ts                  # invoke 封装
-        │   ├── App.tsx                 # 跨端主界面壳层
-        │   ├── assets/                 # 静态资源
+        │   ├── api.ts                    # invoke 封装
+        │   ├── App.tsx                   # 跨端主界面壳层
+        │   ├── assets/                   # 静态资源
         │   │   ├── brand-mark.png # 透明品牌主图
         │   │   └── providers/     # Provider SVG 图标集
-        │   ├── components/             # 前端组件
+        │   ├── components/               # 前端组件
         │   │   ├── aiAssistPack.test.ts                   # AI 求助包测试
         │   │   ├── aiAssistPack.ts                        # AI 求助包纯逻辑
         │   │   ├── AiAssistPanel.tsx                      # AI 调试求助面板
@@ -56,6 +57,7 @@ QuotaTray/
         │   │   ├── GithubAuthSection.tsx                  # GitHub 更新认证设置区块
         │   │   ├── guideDocs.test.ts                      # 指引资产收集与语言选档测试
         │   │   ├── guideDocs.ts                           # 指引文档与图片资产收集（双语）
+        │   │   ├── guideIndex.ts                          # 双语配置指引入口索引
         │   │   ├── guideMd.test.ts                        # 指引解析器契约测试
         │   │   ├── guideMd.ts                             # 指引 Markdown 子集解析器
         │   │   ├── GuideViewer.tsx                        # 配置指引渲染组件
@@ -119,26 +121,27 @@ QuotaTray/
         │   │   ├── UsageStatsPage.refresh.test.tsx        # 统计页刷新同步集成测试
         │   │   ├── UsageStatsPage.test.ts                 # 使用统计窗口名契约测试
         │   │   └── UsageStatsPage.tsx                     # 跨端使用统计页
-        │   ├── display.test.ts         # display 文案测试
-        │   ├── display.ts              # 时间与百分比文案
-        │   ├── i18n/                   # 轻量自写 i18n
+        │   ├── display.test.ts           # display 文案测试
+        │   ├── display.ts                # 时间与百分比文案
+        │   ├── i18n/                     # 轻量自写 i18n
         │   │   ├── en.ts     # 英文字典（编译锁键）
         │   │   ├── index.tsx # LangProvider 与 t()
         │   │   └── zh.ts     # 中文字典（类型基准）
-        │   ├── index.css               # 跨端令牌与全局样式
-        │   ├── main.tsx                # React 入口
-        │   ├── mainPanelView.test.ts   # 面板切换测试
-        │   ├── mainPanelView.ts        # 面板切换状态机
-        │   ├── queries.test.ts         # queries hooks 测试
-        │   ├── queries.ts              # React Query hooks
-        │   ├── runtimeView.test.ts     # 跨端界面策略测试
-        │   ├── runtimeView.ts          # 跨端界面能力策略
-        │   ├── theme.tsx               # ThemeProvider 三态
-        │   ├── themeTransition.test.ts # 扩散动效测试
-        │   ├── themeTransition.ts      # 主题扩散动效
-        │   ├── types.ts                # 跨端IPC类型镜像
-        │   ├── useCardDragSort.ts      # 卡片拖拽排序状态机
-        │   └── vite-env.d.ts           # Vite 资源类型声明
+        │   ├── index.css                 # 跨端令牌与全局样式
+        │   ├── main.tsx                  # React 入口
+        │   ├── mainPanelView.test.ts     # 面板切换测试
+        │   ├── mainPanelView.ts          # 面板切换状态机
+        │   ├── queries.test.ts           # queries hooks 测试
+        │   ├── queries.ts                # React Query hooks
+        │   ├── runtimeView.test.ts       # 跨端界面策略测试
+        │   ├── runtimeView.ts            # 跨端界面能力策略
+        │   ├── theme.tsx                 # ThemeProvider 三态
+        │   ├── themeTransition.test.ts   # 扩散动效测试
+        │   ├── themeTransition.ts        # 主题扩散动效
+        │   ├── types.ts                  # 跨端IPC类型镜像
+        │   ├── useCardDragSort.ts        # 卡片拖拽排序状态机
+        │   ├── vite-env.d.ts             # Vite 资源类型声明
+        │   └── windowVisibility.test.tsx # 双窗口显隐与轮询契约
         ├── src-tauri/          # Tauri Rust 后端
         │   ├── assets/                 # 原生桌面嵌入资源
         │   │   └── tray-font/ # 托盘数字字体资源
@@ -177,7 +180,8 @@ QuotaTray/
         │   │   ├── state.rs                # AppState
         │   │   ├── tray.rs                 # 托盘菜单与图标
         │   │   ├── tray_mobile.rs          # 移动托盘空实现
-        │   │   └── update_ctl.rs           # 更新检测控制
+        │   │   ├── update_ctl.rs           # 更新检测控制
+        │   │   └── webview_memory.rs       # 窗口显隐与内存策略
         │   ├── tauri.android.conf.json # Android Tauri配置
         │   ├── tauri.conf.json         # Tauri配置
         │   ├── tauri.windows.conf.json # Windows Tauri 覆盖配置

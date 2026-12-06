@@ -55,6 +55,8 @@ jni = "0.21"
 ndk-context = "0.1"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "=0.38.2"
+windows-core = "=0.61.2" # 与 Tauri / Wry 持有的 WebView2 COM 接口同版
 winreg = "0.55" # 冷启动只修复 Run 执行项，保留任务管理器的禁用记录
 windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging", # 悬停面板 show 后重插 topmost 组顶（压过隐藏托盘 flyout）

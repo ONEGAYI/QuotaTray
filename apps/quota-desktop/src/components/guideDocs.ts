@@ -18,6 +18,7 @@
 
 import type { GuideInline } from "./guideMd";
 import type { UiLang } from "../i18n";
+export { GUIDE_FOR_PROVIDER, resolveGuideDoc } from "./guideIndex";
 
 const zhDocModules = import.meta.glob("../../../../docs/guide/zh/*.md", {
   query: "?raw",
@@ -45,28 +46,7 @@ export const GUIDE_DOCS: Readonly<Record<UiLang, Readonly<Record<string, string>
 /** 打包图片资产表：文件名 → vite 产物 URL。 */
 export const BUNDLE_ASSETS: Readonly<Record<string, string>> = toMap(imageModules);
 
-/** native 平台 id → 指引文档名（两语言目录内同名文件）；新增平台指引只需在此登记。 */
-export const GUIDE_FOR_PROVIDER: Readonly<Record<string, string>> = {
-  aliyun_bss: "aliyun-balance-setup-guide.md",
-  antigravity: "antigravity-setup-guide.md",
-};
-
-/** 按平台与 UI 语言解析指引文档；请求语言的文件未收录时回退另一语言，
- *  均未收录或平台无映射返回 null。收录表可注入（纯函数，测试单语回退用）。 */
-export function resolveGuideDoc(
-  providerId: string,
-  lang: UiLang,
-  docs: Readonly<Record<UiLang, Readonly<Record<string, string>>>> = GUIDE_DOCS,
-): { lang: UiLang; key: string } | null {
-  const key = GUIDE_FOR_PROVIDER[providerId];
-  if (!key) return null;
-  if (docs[lang][key]) return { lang, key };
-  const other: UiLang = lang === "zh" ? "en" : "zh";
-  return docs[other][key] ? { lang: other, key } : null;
-}
-
-/** 文档内图片引用 → 打包 URL；未命中返回 null（组件渲染占位）。
- *  接受两种引用形态：完整相对路径（assets/bundle/foo.png）与裸文件名。 */
+/** 文档内图片引用 → 打包 URL；未命中返回 null。接受相对路径与裸文件名。 */
 export function bundleImageSrc(src: string): string | null {
   const name = fileNameOf(src);
   return BUNDLE_ASSETS[name] ?? null;

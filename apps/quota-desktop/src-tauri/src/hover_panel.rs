@@ -21,6 +21,9 @@ const POINTER_WATCH_INTERVAL_MS: u64 = 100;
 #[derive(Default)]
 pub struct HoverPanelState {
     generation: AtomicU64,
+    // 只随实际窗口显隐递增，不让指针进出事件作废隐藏后的挂起任务。
+    #[cfg(windows)]
+    pub(super) memory_generation: AtomicU64,
     pointer_watch_generation: AtomicU64,
     tray_inside: AtomicBool,
     panel_inside: AtomicBool,
@@ -186,7 +189,7 @@ fn cursor_anchored_position(
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
-    WebviewWindowBuilder::new(
+    let window = WebviewWindowBuilder::new(
         app,
         LABEL,
         WebviewUrl::App("index.html?view=tray-hover".into()),
@@ -204,6 +207,7 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     .focused(false)
     .visible(false)
     .build()?;
+    crate::webview_memory::on_hover_created(window);
     Ok(())
 }
 
@@ -344,6 +348,7 @@ pub fn tray_enter(app: &AppHandle, rect: Rect) {
             let _ = window.set_position(position);
         }
     }
+    crate::webview_memory::on_hover_shown(&window);
     let _ = window.show();
     // 每次唤起都通知前端重置为列表视图（规格 #151：不记忆上次账户）。
     let _ = window.emit("hover-panel-shown", ());
@@ -494,7 +499,9 @@ pub fn hide(app: &AppHandle) {
         // 隐藏前先让前端清掉抽屉选中态：下一次 show 的首帧即为列表，
         // 避免旧抽屉闪现一帧（`hover-panel-shown` 在 show 之后才到达）。
         let _ = window.emit("hover-panel-hidden", ());
-        let _ = window.hide();
+        if window.hide().is_ok() {
+            crate::webview_memory::on_hover_hidden(app.clone());
+        }
     }
 }
 
