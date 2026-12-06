@@ -1,0 +1,17 @@
+# T-019 闪光骨架屏（Shimmer Skeleton）
+
+**状态**：草案（2026-12-06）。适用于主窗与托盘悬停窗首次等待内容时；查询已有结果时保留原内容，空列表和错误仍走 [T-006](empty-state.md)。
+
+## 首帧与真实内容共用布局
+
+- **多账户悬停窗**：保留品牌与两枚动作图标的位置。列表复用 `.qt-hover-row` 的三列：38px 圆角头像、名称与副标题、右对齐的两条指标。行间按真实列表分隔；紧凑态只画两行。
+- **单账户悬停窗**：头部下方并排放置两个选择器；主读数与 48px 空心圆环相对，下方用细槽预留额度窗口的进度位置。紧凑态保留选择器、主读数和一条窗口进度，省去状态行。两种模式均仅在非紧凑态保留页脚。
+- **主窗**：沿用 45px 标题栏、页签与操作区；账户页预留三张卡片（常规主行最小高 98px），统计页预留一张曲线卡，以图头、网格与图例辨认页面，不画虚构的余额、趋势或百分比。
+
+## 颜色、动效与辅助技术
+
+- 遵循 [DT-001–DT-004](../design-tokens/tokens.md)：壳层、卡面和分隔线沿用现有明暗成对的 `--qt-*` 令牌；骨架底纹与扫光用 `color-mix(in srgb, var(--qt-*) N%, transparent)` 派生，禁写固定 hex / rgba，也不借用固定品牌底色。块、控件和卡片的圆角按用途取 `--qt-radius-*` 五档；文字条、进度槽和圆环用 `999px` 药丸。
+- 骨架本身首帧直接可见。扫光是独立的业务长动画（`1.35s linear infinite`），只移动高光，不改变占位尺寸。数据就绪时替换骨架，给**真实内容**挂 `.qt-skeleton-reveal`，用 `--qt-dur-2` 淡入。开启 `prefers-reduced-motion: reduce` 时移除扫光与入场动画，只留静态柔和底纹，内容直接出现。
+- 容器标 `aria-busy="true"`；纯装饰骨架块标 `aria-hidden="true"`。不生成可聚焦或可点击的假控件，不使用原生 `title=`（见 [T-001](tooltip.md)）。
+
+**代码锚点**：`apps/quota-desktop/src/components/Skeleton.tsx` 导出 `parseBootSurfaceHints`、`applyInitialThemeClass`、`HoverPanelSkeleton` 和 `MainWindowSkeleton`。接线时在外部模块入口、首次渲染前同步应用 URL 主题（缺省跟随系统）；不在 `index.html` 内联脚本。样式见 `apps/quota-desktop/src/index.css` 的 `.qt-skeleton-block`、`qt-skeleton-shimmer` 与 `.qt-skeleton-reveal`。

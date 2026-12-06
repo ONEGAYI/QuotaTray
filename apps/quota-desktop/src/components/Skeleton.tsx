@@ -1,0 +1,140 @@
+export type BootSurfaceHints = {
+  theme: "light" | "dark" | null;
+  mode: "multi" | "single";
+  compact: boolean;
+  tab: "accounts" | "usage";
+};
+
+export function parseBootSurfaceHints(search: string): BootSurfaceHints {
+  const params = new URLSearchParams(search);
+  const theme = params.get("theme");
+  const compact = params.get("compact");
+  return {
+    theme: theme === "light" || theme === "dark" ? theme : null,
+    mode: params.get("mode") === "single" ? "single" : "multi",
+    compact: compact === "1" || compact === "true",
+    tab: params.get("tab") === "usage" ? "usage" : "accounts",
+  };
+}
+
+// 由外部模块入口在 render 前调用；导入骨架本身不读取 DOM 或系统主题。
+export function applyInitialThemeClass(search: string): void {
+  const { theme } = parseBootSurfaceHints(search);
+  const dark = theme === null ? window.matchMedia("(prefers-color-scheme: dark)").matches : theme === "dark";
+  document.documentElement.classList.toggle("dark", dark);
+}
+
+function Block({ shape = "line" }: { shape?: string }) {
+  return <span aria-hidden="true" className={`qt-skeleton-block qt-skeleton-${shape}`} />;
+}
+
+function TextPair() {
+  return <><Block /><Block shape="caption" /></>;
+}
+
+function HoverRows({ compact }: { compact: boolean }) {
+  return (
+    <div className="qt-hover-list">
+      {(compact ? [0, 1] : [0, 1, 2, 3]).map((row) => (
+        <div className="qt-hover-row" key={row}>
+          <Block shape="avatar" />
+          <div className="qt-hover-row-id"><TextPair /></div>
+          <div className="qt-hover-row-metrics"><Block shape="metric" /><Block shape="caption" /></div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function SingleAccount({ compact }: { compact: boolean }) {
+  return (
+    <>
+      <div className="qt-hover-selectors">
+        {["account", "window"].map((slot) => (
+          <div key={slot} className="qt-skeleton-stack"><Block shape="caption" /><Block shape="selector" /></div>
+        ))}
+      </div>
+      <div className="qt-hover-content">
+        <div className="qt-hover-hero">
+          <div><Block shape="caption" /><Block shape="value" /></div>
+          <Block shape="ring" />
+        </div>
+        {!compact && <div className="qt-hover-status-row"><Block shape="metric" /><Block shape="caption" /></div>}
+        <div className="qt-hover-usage-list">
+          {(compact ? [0] : [0, 1]).map((row) => (
+            <div key={row} className="qt-skeleton-stack"><Block shape="caption" /><Block shape="progress" /></div>
+          ))}
+        </div>
+      </div>
+    </>
+  );
+}
+
+export function HoverPanelSkeleton({
+  mode = "multi", compact = false,
+}: Partial<Pick<BootSurfaceHints, "mode" | "compact">>) {
+  return (
+    <div className="qt-skeleton-hover qt-hover-panel" role="status" aria-label="QuotaTray" aria-busy="true">
+      <div className="qt-hover-header">
+        <div className="qt-hover-brand"><Block shape="mark" /><div><TextPair /></div></div>
+        <div className="qt-hover-actions"><Block shape="icon" /><Block shape="icon" /></div>
+      </div>
+      {mode === "multi" ? <HoverRows compact={compact} /> : <SingleAccount compact={compact} />}
+      {!compact && <div className="qt-hover-footer"><Block shape="caption" /><Block shape="metric" /></div>}
+    </div>
+  );
+}
+
+function AccountCards() {
+  return (
+    <div className="qt-provider-list">
+      {[0, 1, 2].map((card) => (
+        <div className="qt-skeleton-card" key={card}>
+          <div className="qt-provider-primary">
+            <div className="qt-provider-identity">
+              <Block shape="avatar" /><div className="qt-skeleton-stack"><TextPair /></div>
+            </div>
+            <div className="qt-provider-balance"><Block shape="caption" /><Block shape="amount" /></div>
+            <div className="qt-provider-meta"><Block shape="caption" /></div>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function UsageChart() {
+  return (
+    <div className="qt-usage-chart-card">
+      <div className="qt-usage-chart-head">
+        <div className="qt-skeleton-stack"><TextPair /></div><Block shape="button" />
+      </div>
+      <div className="qt-skeleton-plot" aria-hidden="true" />
+      <div className="qt-usage-chart-footer"><Block shape="metric" /><Block shape="caption" /></div>
+    </div>
+  );
+}
+
+export function MainWindowSkeleton({ tab = "accounts" }: Partial<Pick<BootSurfaceHints, "tab">>) {
+  return (
+    <div className="qt-skeleton-main qt-app-shell" role="status" aria-label="QuotaTray" aria-busy="true">
+      <div className="qt-titlebar">
+        <div className="qt-titlebar-drag"><Block shape="mark" /><Block /></div>
+        <div className="qt-titlebar-actions"><Block shape="icon" /><Block shape="icon" /><Block shape="icon" /></div>
+      </div>
+      <div className="qt-main-content">
+        <div className="qt-page-heading">
+          <div className="qt-skeleton-stack">
+            <div className="qt-page-tabs">
+              <Block shape={tab === "accounts" ? "tab-active" : "tab"} />
+              <Block shape={tab === "usage" ? "tab-active" : "tab"} />
+            </div>
+            <Block shape="caption" />
+          </div>
+          <div className="qt-page-actions"><Block shape="button" /><Block shape="button" /></div>
+        </div>
+        {tab === "accounts" ? <AccountCards /> : <UsageChart />}
+      </div>
+    </div>
+  );
+}
