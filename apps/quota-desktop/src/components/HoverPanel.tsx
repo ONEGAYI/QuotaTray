@@ -106,7 +106,7 @@ class RefreshBatchError extends Error {
 const DRAWER_EXIT_MS = 340;
 
 /** 倒计时刷新的时钟粒度：reset_at 按分钟显示，30s 一跳保证跨分钟边界
- *  最多迟到半分钟，同时不给常驻面板增加明显负担。 */
+ *  最多迟到半分钟，只在面板可见时运行。 */
 const CLOCK_TICK_MS = 30_000;
 
 /** 倒计时与相对时刻只在面板可见时走时，重新显示时先校时。 */
@@ -569,13 +569,13 @@ function HoverPanelInner() {
   const lastRowRef = useRef<HoverRow | null>(null);
   // 压缩布局：后端在垂直空间不足时把窗口缩到压缩高度，前端随之裁剪区块
   const [compact, setCompact] = useState(() => isCompactViewport(window.innerHeight));
-  // 面板常驻：时间派生（倒计时、「N 分钟前」）不能只靠数据引用变化驱动，
+  // 面板可见期间，时间派生（倒计时、「N 分钟前」）不能只靠数据引用变化驱动，
   // 否则数据被 React Query 结构共享时数字会一直停在旧值。
   const nowMs = useClockTick(visible);
-  // 峰谷标签锚点：常驻面板无重渲染时以翻转事件驱动重算（#15）
+  // 峰谷标签锚点：数据未变时以翻转事件驱动重算（#15）
   const peakTick = usePeakFlipTick();
 
-  // 唤起时补取状态整表与设置：面板窗口常驻且非激活显示，不会触发
+  // 唤起时补取状态整表与设置：复用未回收的面板时为非激活显示，不会触发
   // React Query 的 focus 重取，只能靠事件补新鲜度（#151 双模式/显示目标）。
   useHoverPanelShown(() => {
     setVisible(true);
@@ -664,6 +664,7 @@ function HoverPanelInner() {
 
   const mode = hoverPanelMode(settings.data?.hover_panel_mode);
   const switchTrayWindow = useMutation({
+    networkMode: "always",
     mutationFn: ({ id, windowKey }: { id: string; windowKey: string }) =>
       api.setProviderTrayWindow(id, windowKey),
     onError: (error, { id }) => setTrayWindowError({ id, message: errorText(error) }),
@@ -825,6 +826,7 @@ function HoverPanelInner() {
   });
 
   const switchTarget = useMutation({
+    networkMode: "always",
     mutationFn: (id: string) => api.patchSettings({ tray_icon_entry_id: id }),
     onMutate: async (id) => {
       setActionError(null);
@@ -841,6 +843,7 @@ function HoverPanelInner() {
   });
 
   const switchModel = useMutation({
+    networkMode: "always",
     mutationFn: async ({
       entry: target,
       choiceValue,

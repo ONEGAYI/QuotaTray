@@ -28,7 +28,7 @@ import {
   useSnapshots,
 } from "./queries";
 import type { ProviderEntry } from "./types";
-import { Button, DialogShell } from "./components/ui";
+import { Button, DialogBody, DialogFrame } from "./components/ui";
 import { lazyChunk } from "./components/ChunkErrorBoundary";
 import { initialMainPanelState, reduceMainPanelTransition, type MainPanel } from "./mainPanelView";
 import { useCardDragSort } from "./useCardDragSort";
@@ -99,6 +99,7 @@ function AppInner({ platform, initialTab, reveals }: {
   const [editing, setEditing] = useState<ProviderEntry | null>(null);
   const [editingCurrency, setEditingCurrency] = useState<string | undefined>();
   // 头像设置弹窗目标：非 null 即打开（与编辑弹窗互相独立，可各自开关）
+  const [avatarBusy, setAvatarBusy] = useState(false);
   const [avatarTarget, setAvatarTarget] = useState<ProviderEntry | null>(null);
   // 头像弹窗的平台文案与品牌 id：一处算好再下发，避免在 JSX 里嵌套窄化
   const avatarNativeId =
@@ -209,9 +210,11 @@ function AppInner({ platform, initialTab, reveals }: {
     setEditOpen(true);
   };
 
-  const dialogError = (title: string, close: () => void) => (feedback: ReactNode) =>
-    <DialogShell title={title} onClose={close} closeLabel={t("titlebar.close")} size="sm"
-      footer={<Button onClick={close}>{t("common.close")}</Button>}>{feedback}</DialogShell>;
+  const loadingDialog = <DialogBody><p role="status" aria-busy="true">{t("app.loading")}</p></DialogBody>;
+  const dialogError = (feedback: ReactNode) => <DialogBody>{feedback}</DialogBody>;
+  const closeEdit = () => setEditOpen(false);
+  const closeAvatar = () => setAvatarTarget(null);
+  const closeSettings = () => { setSettingsOpen(false); setSettingsTab("general"); };
 
   return (
     <div className={`qt-app-shell ${runtime.mobile ? "is-mobile" : "is-desktop"}`}>
@@ -302,7 +305,7 @@ function AppInner({ platform, initialTab, reveals }: {
               ref={listRef}
               className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
             >
-              {!waitingForSamples && (displayed ?? []).map((entry) => {
+              {!waitingForSamples && (inOrder(displayed, dragSort.settlingOrder) ?? []).map((entry) => {
                 const nativeProviderId =
                   entry.kind.type === "native" ? entry.kind.provider : undefined;
                 return (
@@ -364,47 +367,32 @@ function AppInner({ platform, initialTab, reveals }: {
       )}
 
       {editOpen && (
-        <Suspense fallback={null}>
-          <EditDialog
-            chunkErrorFrame={dialogError(editing ? t("card.edit") : t("app.addAccount"), () => setEditOpen(false))}
-            open
-            initial={editing}
-            usageCurrency={editingCurrency}
-            mobile={runtime.mobile}
-            onClose={() => setEditOpen(false)}
-            key={`${editing?.id ?? "new"}-${dialogSeq}`}
-          />
-        </Suspense>
+        <DialogFrame key={`${editing?.id ?? "new"}-${dialogSeq}`} title={editing ? t("edit.titleEdit") : t("edit.titleAdd")}
+          description={editing?.name ?? t("edit.descriptionAdd")} onClose={closeEdit} closeLabel={t("titlebar.close")}
+          size="lg" className="qt-dialog-edit">
+          <Suspense fallback={loadingDialog}>
+            <EditDialog chunkErrorFrame={dialogError} open initial={editing} usageCurrency={editingCurrency}
+              mobile={runtime.mobile} onClose={closeEdit} />
+          </Suspense>
+        </DialogFrame>
       )}
       {avatarTarget !== null && (
-        <Suspense fallback={null}>
-          <AvatarDialog
-            chunkErrorFrame={dialogError(avatarTarget.name, () => setAvatarTarget(null))}
-            open
-            entryId={avatarTarget.id}
-            entryName={avatarTarget.name}
-            platformName={avatarPlatformName}
-            nativeId={avatarNativeId}
-            currentAvatar={avatarTarget.avatar}
-            mobile={runtime.mobile}
-            onClose={() => setAvatarTarget(null)}
-            key={avatarTarget.id}
-          />
-        </Suspense>
+        <DialogFrame key={avatarTarget.id} title={t("avatar.title")} description={t("avatar.description", { name: avatarTarget.name })}
+          onClose={() => { if (!avatarBusy) closeAvatar(); }} closeLabel={t("common.cancel")} className="qt-dialog-avatar">
+          <Suspense fallback={loadingDialog}>
+            <AvatarDialog chunkErrorFrame={dialogError} open entryId={avatarTarget.id} entryName={avatarTarget.name}
+              platformName={avatarPlatformName} nativeId={avatarNativeId} currentAvatar={avatarTarget.avatar}
+              mobile={runtime.mobile} busy={avatarBusy} setBusy={setAvatarBusy} onClose={closeAvatar} />
+          </Suspense>
+        </DialogFrame>
       )}
       {settingsOpen && (
-        <Suspense fallback={null}>
-          <SettingsDialog
-            chunkErrorFrame={dialogError(t("app.settings"), () => setSettingsOpen(false))}
-            open
-            mobile={runtime.mobile}
-            onClose={() => {
-              setSettingsOpen(false);
-              setSettingsTab("general");
-            }}
-            initialTab={settingsTab}
-          />
-        </Suspense>
+        <DialogFrame title={t("settings.title")} description={t("settings.description")} onClose={closeSettings}
+          closeLabel={t("titlebar.close")} className="qt-dialog-settings">
+          <Suspense fallback={loadingDialog}>
+            <SettingsDialog chunkErrorFrame={dialogError} open mobile={runtime.mobile} onClose={closeSettings} initialTab={settingsTab} />
+          </Suspense>
+        </DialogFrame>
       )}
     </div>
   );

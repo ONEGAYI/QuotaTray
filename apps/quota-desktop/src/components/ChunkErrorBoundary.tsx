@@ -1,10 +1,11 @@
-import { Component, lazy, type ReactElement, type ReactNode } from "react";
+import { Component, lazy, useState, type ReactElement, type ReactNode } from "react";
 
 type ErrorFrame = (feedback: ReactNode) => ReactNode;
 
 class ChunkErrorBoundary extends Component<{
   children: () => ReactNode;
-  resetLoad: () => void;
+  retry: () => void;
+  retried: boolean;
   frame?: ErrorFrame;
 }, { failed: boolean }> {
   state = { failed: false };
@@ -15,12 +16,15 @@ class ChunkErrorBoundary extends Component<{
     if (!this.state.failed) return this.props.children();
     // 入口的字典本身可能尚未加载；应用启动后 html.lang 由 LangProvider 同步。
     const zh = (document.documentElement.lang || navigator.language).startsWith("zh");
-    const feedback = <div className="qt-inline-error" role="alert">
+    const feedback = <div className="qt-inline-error qt-chunk-error" role="alert">
       <p>{zh ? "暂时无法加载这部分内容。" : "This part of the app couldn’t load."}</p>
-      <button type="button" className="qt-btn qt-btn-secondary" onClick={() => {
-        this.props.resetLoad();
-        this.setState({ failed: false });
-      }}>{zh ? "重新加载" : "Retry"}</button>
+      <button type="button" className="qt-btn qt-btn-secondary" onClick={this.props.retry}>{zh ? "重新加载" : "Retry"}</button>
+      {this.props.retried && <>
+        <p>{zh ? "重载窗口会丢失未保存的草稿。" : "Reloading the window will discard unsaved drafts."}</p>
+        <button type="button" className="qt-btn qt-btn-secondary" onClick={() => window.location.reload()}>
+          {zh ? "重载窗口" : "Reload window"}
+        </button>
+      </>}
     </div>;
     return this.props.frame ? this.props.frame(feedback) : feedback;
   }
@@ -34,7 +38,11 @@ export function lazyChunk<P extends object>(load: () => Promise<(props: P) => Re
   });
   let View = create();
   return function Chunk({ chunkErrorFrame, ...props }: P & { chunkErrorFrame?: ErrorFrame }) {
-    return <ChunkErrorBoundary frame={chunkErrorFrame} resetLoad={() => { View = create(); }}>
+    const [attempt, setAttempt] = useState(0);
+    return <ChunkErrorBoundary key={attempt} frame={chunkErrorFrame} retried={attempt > 0} retry={() => {
+      View = create();
+      setAttempt(n => n + 1);
+    }}>
       {() => <View input={props as P} />}
     </ChunkErrorBoundary>;
   };

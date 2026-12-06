@@ -21,7 +21,7 @@ pub struct SnapshotEntry {
     pub source_hash: Option<String>,
 }
 
-/// 快照文件整体（顶层即 `{ id: { data, at } }` 映射，flatten 展开）。
+/// 快照文件整体（顶层即 `{ id: { data, at, source_hash? } }` 映射，flatten 展开）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshots {
     #[serde(flatten)]

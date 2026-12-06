@@ -126,7 +126,7 @@ export function useProviderQuery(id: string, enabled: boolean, intervalMinutes: 
   });
 }
 
-/** 悬停面板唤起时需要补取的缓存：面板 WebView 常驻不销毁，且窗口以
+/** 悬停面板唤起时需要补取的缓存：在回收宽限期内复用的窗口以
  *  非激活方式显示、不触发 focus 重取——主窗保存设置或托盘菜单切换显示
  *  目标后，只能靠每次唤起主动失效。状态整表同源。#151 双模式与显示目标
  *  标记都依赖 settings 的新鲜度。 */
@@ -407,7 +407,7 @@ export function useRefreshNow(backendPolling: boolean) {
 }
 
 /** 峰谷翻转感知时刻（#15）：后端每分钟检测到任一条目峰/谷翻转时广播，
- * payload 为后端 epoch 毫秒。常驻 WebView（悬停面板/主窗卡片）的峰谷
+ * payload 为后端 epoch 毫秒。已挂载视图（悬停面板/主窗卡片）的峰谷
  * 标签锚定渲染时刻的 Date.now()，无重渲染即停留在旧判定——本 hook
  * 以事件驱动一次重渲染，与托盘菜单同一 tick 判定；初始值为挂载时刻。 */
 export function usePeakFlipTick() {

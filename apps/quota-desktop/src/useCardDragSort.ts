@@ -3,9 +3,8 @@
 //
 // 渲染分轨（性能关键）：让位卡片偏移走 React state（低频，目标槽位变化
 // 才更新）；被拖卡片跟手 transform 每帧直写 style 绕过 React——否则
-// 整列表每帧重渲染。直写残留由此带来一个约束：commit 必须用 flushSync
-// 同步重排 DOM 后手动清除直写值，保证「动画终点 == 新 DOM 位置」在
-// 同一帧对齐，视觉零跳变（React 不清除它未曾设过的 inline style）。
+// 整列表每帧重渲染。
+// 松手即托管新序，落位期间只冻结 DOM 槽位；归位时同步撤去冻结与直写偏移。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import {
@@ -79,6 +78,8 @@ export interface CardDragSort {
   active: boolean;
   /** 让位偏移（id → px）。仅 active 期间有意义。 */
   shifts: Record<string, number>;
+  /** 已提交但仍在播放落位动画的旧 DOM 槽位。 */
+  settlingOrder: string[] | null;
   handleProps: (id: string) => DragHandleProps;
 }
 
@@ -87,6 +88,8 @@ export function useCardDragSort(options: CardDragSortOptions): CardDragSort {
 
   const [dragId, setDragId] = useState<string | null>(null);
   const [phase, setPhase] = useState<DragPhase>("idle");
+  const [settlingOrder, setSettlingOrder] = useState<string[] | null>(null);
+  const cancelSettle = useRef<(() => void) | null>(null);
   const [shifts, setShifts] = useState<Record<string, number>>({});
 
   // ids/onCommit 在事件回调里取最新值，避免闭包悬挂旧列表；phase 镜像
@@ -144,62 +147,73 @@ export function useCardDragSort(options: CardDragSortOptions): CardDragSort {
     card.style.zIndex = "";
   }, []);
 
-  /** 动画终点收尾：同步重排数据、清除直写残留、回到 idle。 */
-  const finalize = useCallback(
-    (session: DragSession, commit: boolean) => {
-      // 会话期间列表被并发修改：放弃提交（索引语义已错位），由变更来源
-      // 自身的渲染/事件恢复真实顺序；清直写与全局复位照常执行
-      const idsUnchanged =
-        session.idsSnapshot.length === idsRef.current.length &&
-        session.idsSnapshot.every((id, index) => id === idsRef.current[index]);
-      if (commit && idsUnchanged && session.targetIndex !== session.dragIndex) {
-        flushSync(() => {
-          onCommitRef.current(reorderIds(session.idsSnapshot, session.dragIndex, session.targetIndex), session.idsSnapshot);
-        });
-      }
-      clearCardInline(session.card);
-      onDragChange.current?.(false);
+  /** 动画只管理视觉归位；不在 transitionend、超时或卸载里提交排序。 */
+  const finalize = useCallback((session: DragSession) => {
+    clearCardInline(session.card);
+    flushSync(() => {
+      setSettlingOrder(null);
       setDragId(null);
       setShifts({});
       setPhase("idle");
-    },
-    [clearCardInline],
-  );
+      onDragChange.current?.(false);
+    });
+  }, [clearCardInline]);
 
   /** 结束拖拽：commit 落位到目标槽位，否则整体动画回原位（ESC/中断）。 */
   const endDrag = useCallback(
-    (commit: boolean) => {
+    (commit: boolean, releaseY?: number) => {
       const session = sessionRef.current;
       if (!session) return;
       const v = velocity();
       sessionRef.current = null;
       armRef.current = null;
       cancelAnimationFrame(rafRef.current);
+      if (commit && releaseY !== undefined) {
+        // pointerup 可能早于下一帧 pointermove 的处理，以真正松手位置定槽。
+        const dy = releaseY - session.startY + ((scrollerRef.current?.scrollTop ?? session.startScrollTop) - session.startScrollTop);
+        const rect = session.rects[session.dragIndex];
+        session.targetIndex = computeTargetIndex(session.rects, session.dragIndex, rect.top + rect.height / 2 + dy);
+      }
+      const ids = session.idsSnapshot;
+      const valid = commit && ids.length === idsRef.current.length &&
+        ids.every((id, index) => id === idsRef.current[index]) && session.targetIndex !== session.dragIndex;
+      if (valid) {
+        if (!session.reducedMotion) {
+          setSettlingOrder(ids);
+          const shift = computeShifts(session.rects, session.dragIndex, session.targetIndex);
+          setShifts(Object.fromEntries(ids.map((id, i) => [id, shift[i]])));
+        }
+        onCommitRef.current(reorderIds(ids, session.dragIndex, session.targetIndex), ids);
+      }
       if (session.reducedMotion) {
-        finalize(session, commit);
+        finalize(session);
         return;
       }
       const duration = settleDuration(commit ? v : 0);
-      const offset = commit
+      const offset = valid
         ? computeSettleOffset(session.rects, session.dragIndex, session.targetIndex)
         : 0;
       session.card.style.transition = `transform ${duration}ms ${SETTLE_CURVE}`;
       session.card.style.transform = `translateY(${offset}px) scale(1)`;
-      if (!commit) setShifts({}); // 让位卡片同步动画回原位
-      setPhase(commit ? "settle" : "cancel");
+      if (!valid) setShifts({}); // 让位卡片同步动画回原位
+      setPhase(valid ? "settle" : "cancel");
       let done = false;
       const finish = () => {
         if (done) return;
         done = true;
-        window.clearTimeout(timer);
-        session.card.removeEventListener("transitionend", onEnd);
-        finalize(session, commit);
+        cancelSettle.current?.();
+        finalize(session);
       };
       const onEnd = (event: TransitionEvent) => {
         if (event.target === session.card && event.propertyName === "transform") finish();
       };
       const timer = window.setTimeout(finish, duration + SETTLE_TIMEOUT_SLACK_MS);
       session.card.addEventListener("transitionend", onEnd);
+      cancelSettle.current = () => {
+        window.clearTimeout(timer);
+        session.card.removeEventListener("transitionend", onEnd);
+        cancelSettle.current = null;
+      };
     },
     [finalize, velocity],
   );
@@ -282,7 +296,7 @@ export function useCardDragSort(options: CardDragSortOptions): CardDragSort {
     };
     const onUp = (event: PointerEvent) => {
       if (sessionRef.current?.pointerId === event.pointerId) {
-        endDrag(true);
+        endDrag(true, event.clientY);
       } else if (armRef.current?.pointerId === event.pointerId) {
         armRef.current = null; // 未超过激活阈值的轻点
       }
@@ -321,6 +335,7 @@ export function useCardDragSort(options: CardDragSortOptions): CardDragSort {
       window.removeEventListener("pointercancel", onCancel);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("blur", onBlur);
+      cancelSettle.current?.();
       // 卸载兜底：正在拖拽时中止会话并清直写残留（不 commit）
       cancelAnimationFrame(rafRef.current);
       const session = sessionRef.current;
@@ -384,5 +399,5 @@ export function useCardDragSort(options: CardDragSortOptions): CardDragSort {
     [containerRef],
   );
 
-  return { dragId, active: phase !== "idle", shifts, handleProps };
+  return { dragId, active: phase !== "idle", shifts, settlingOrder, handleProps };
 }

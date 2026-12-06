@@ -23,7 +23,7 @@ import {
   resolveAvatar,
 } from "./avatarView";
 import { isLightLogo, providerInitials } from "./providerIcon";
-import { Button, DialogShell } from "./ui";
+import { Button, DialogBody } from "./ui";
 
 /** 上传对话框的文件过滤：桌面按扩展名，Android SAF 用 MIME。 */
 const UPLOAD_FILTER_DESKTOP = ["png", "svg"];
@@ -41,6 +41,8 @@ export interface AvatarDialogProps {
   /** 当前已保存的头像值（`brand:` / data URL / 缺省）。 */
   currentAvatar?: string | null;
   mobile?: boolean;
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
   onClose: () => void;
 }
 
@@ -52,13 +54,14 @@ export function AvatarDialog({
   nativeId,
   currentAvatar,
   mobile = false,
+  busy,
+  setBusy,
   onClose,
 }: AvatarDialogProps) {
   const { t } = useLang();
   const qc = useQueryClient();
   // 草稿：null = 未改动（沿用 currentAvatar）；"" = 显式恢复默认
   const [draft, setDraft] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // 每次打开重置草稿与错误：上次取消的半成品不得泄漏到本次
@@ -66,7 +69,6 @@ export function AvatarDialog({
     if (!open) return;
     setDraft(null);
     setError(null);
-    setBusy(false);
   }, [open]);
 
   const effective = draft ?? currentAvatar ?? "";
@@ -79,9 +81,6 @@ export function AvatarDialog({
   const isCustomUpload = avatarValueKind(effective) === "data";
   const canReset = canResetAvatar(currentAvatar) || draft !== null;
 
-  // 关闭态不渲染：DialogShell 的遮罩是 fixed 全屏 + blur，若在关闭态挂上
-  // 会把整个应用首屏盖住（与 EditDialog 同口径）。守卫必须在所有 hooks
-  // 之后——提前 return 会改变 hook 调用顺序。
   if (!open) return null;
 
   const pickUpload = async () => {
@@ -127,13 +126,7 @@ export function AvatarDialog({
   };
 
   return (
-    <DialogShell
-      title={t("avatar.title")}
-      description={t("avatar.description", { name: entryName })}
-      onClose={busy ? () => {} : onClose}
-      closeLabel={t("common.cancel")}
-      size="md"
-      className="qt-dialog-avatar"
+    <DialogBody
       footer={
         <>
           <Button disabled={busy} onClick={onClose}>
@@ -208,6 +201,6 @@ export function AvatarDialog({
         )}
         <p className="qt-avatar-hint">{t("avatar.formatHint")}</p>
       </div>
-    </DialogShell>
+    </DialogBody>
   );
 }

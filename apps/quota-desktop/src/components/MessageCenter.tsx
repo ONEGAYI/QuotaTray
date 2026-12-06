@@ -35,6 +35,7 @@ export function MessageCenter({
   const [open, setOpen] = useState(false);
   const [installFailed, setInstallFailed] = useState(false);
   const install = useMutation({
+    networkMode: "always",
     mutationFn: api.installUpdate,
     onError: () => {
       setInstallFailed(true);

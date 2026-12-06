@@ -41,6 +41,16 @@ impl DataPaths {
         self.root.join("config.json")
     }
 
+    /// 缺文件可供新用户从空列表开始，但不能作为清空已有快照的依据。
+    fn existing_config(&self) -> Result<Option<AppConfig>, String> {
+        let path = self.config();
+        if path.try_exists().map_err(|e| e.to_string())? {
+            AppConfig::load(&path).map(Some).map_err(|e| e.to_string())
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn settings(&self) -> PathBuf {
         self.root.join("settings.json")
     }
@@ -455,26 +465,20 @@ impl ConfigGeneration {
 /// 自己的查询拿到结果（旧代次的在途查询成为孤儿，与 #11 的迟到结果丢弃
 /// 语义一致）。
 #[derive(Debug, Default)]
-pub struct QuerySingleFlight {
+pub struct QuerySingleFlight<T> {
     /// 每条目一个闸门（与 `EntryCommitTracker` 的条目锁同款：随条目 id 常驻）。
-    flights: Mutex<HashMap<String, std::sync::Arc<QueryFlight>>>,
+    flights: Mutex<HashMap<String, std::sync::Arc<QueryFlight<T>>>>,
 }
 
 /// 单个条目在某一配置代次下的在途闸门。
 #[derive(Debug)]
-pub struct QueryFlight {
+pub struct QueryFlight<T> {
     generation: ConfigGeneration,
-    /// 在途查询持有；后来者等它释放。
-    gate: tokio::sync::Mutex<()>,
-    /// 已走完的查询计数（成功/失败/超时均计）——后来者据此判断在途那次
-    /// 是否已替自己完成。
-    finished: std::sync::atomic::AtomicU64,
-    /// 先行者未能提交时的错误，并入者原样取用；`None` = 先行者已提交，
-    /// 并入者复用共享结果表里的结果。
-    failure: Mutex<Option<String>>,
+    // 每一轮独立的结果槽；调用方释放后不在常驻进程保留查询体。
+    current: Mutex<std::sync::Weak<tokio::sync::OnceCell<Result<T, String>>>>,
 }
 
-impl QuerySingleFlight {
+impl<T: Clone> QuerySingleFlight<T> {
     /// 取得条目 `id` 在配置代次 `generation` 下的闸门。代次随配置变更单调
     /// 递增：到来的代次比现存闸门新时整体替换（旧代次的在途查询继续跑完，
     /// 其提交由票据拒收）；迟到的旧代次触发（取票据之后才发生配置变更）
@@ -484,7 +488,7 @@ impl QuerySingleFlight {
         &self,
         id: &str,
         generation: ConfigGeneration,
-    ) -> std::sync::Arc<QueryFlight> {
+    ) -> std::sync::Arc<QueryFlight<T>> {
         let mut flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
         let flight = flights
             .entry(id.to_string())
@@ -499,42 +503,39 @@ impl QuerySingleFlight {
     }
 }
 
-impl QueryFlight {
+impl<T: Clone> QueryFlight<T> {
     fn new(generation: ConfigGeneration) -> Self {
         Self {
             generation,
-            gate: tokio::sync::Mutex::new(()),
-            finished: std::sync::atomic::AtomicU64::new(0),
-            failure: Mutex::new(None),
+            current: Mutex::default(),
         }
     }
 
-    /// 运行一次「查询 + 提交」并在结束后返回 `Ok(Some(output))`。若本次到达
-    /// 之前已有同代次查询在途，则等它走完并并入：它已提交时返回 `Ok(None)`
-    /// （调用方复用先行者已提交的结果，不再查询），它未能提交时返回它的
-    /// 错误。
-    ///
-    /// `run` 必须把提交也包含在内，且只有提交成功才返回 `Ok`：产出与错误在
-    /// `run` 返回之后才发布，保证并入者被唤醒时先行者的结果已经落到共享
-    /// 结果表——或者确实没有结果可复用。
-    pub(crate) async fn run_or_join<T, F>(&self, run: F) -> Result<Option<T>, String>
-    where
-        F: std::future::Future<Output = Result<T, String>>,
-    {
-        let seen = self.finished.load(std::sync::atomic::Ordering::SeqCst);
-        let _permit = self.gate.lock().await;
-        if self.finished.load(std::sync::atomic::Ordering::SeqCst) != seen {
-            let failure = self.failure.lock().unwrap_or_else(|p| p.into_inner());
-            return match failure.as_deref() {
-                Some(error) => Err(error.to_string()),
-                None => Ok(None),
-            };
-        }
-        let result = run.await;
-        *self.failure.lock().unwrap_or_else(|p| p.into_inner()) = result.as_ref().err().cloned();
-        self.finished
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        result.map(Some)
+    /// 新到的调用只加入尚未完成的槽；被唤醒的等待者始终持有同一个槽，
+    /// 不受下一轮查询、换源或删除影响。先行任务取消时，OnceCell 允许等待者接手。
+    pub(crate) async fn run_or_join(
+        &self,
+        run: impl std::future::Future<Output = Result<T, String>>,
+    ) -> Result<(T, bool), String> {
+        let slot = {
+            let mut current = self.current.lock().unwrap();
+            current
+                .upgrade()
+                .filter(|slot| slot.get().is_none())
+                .unwrap_or_else(|| {
+                    let slot = std::sync::Arc::new(tokio::sync::OnceCell::new());
+                    *current = std::sync::Arc::downgrade(&slot);
+                    slot
+                })
+        };
+        let mut leader = false;
+        let result = slot
+            .get_or_init(|| async {
+                leader = true;
+                run.await
+            })
+            .await;
+        result.clone().map(|value| (value, leader))
     }
 }
 
@@ -544,7 +545,8 @@ pub struct DataDirCommitGuard {
     pub barrier: RwLock<()>,
     pub tracker: EntryCommitTracker,
     /// 条目在途查询单飞闸门（前台 `query_provider` 入口；见 [`QuerySingleFlight`]）。
-    pub query_flights: QuerySingleFlight,
+    pub(crate) query_flights:
+        QuerySingleFlight<(QueryOutcome, Option<crate::commands::BalanceAlertAction>)>,
     pub snapshot_lock: Mutex<()>,
     config_write: Mutex<()>,
     pub(crate) pending_reorder: Mutex<Option<crate::commands::PendingReorder>>,
@@ -617,8 +619,8 @@ mod query_single_flight_tests {
             let (arrived_at, done_at, outcome) = handle.await.unwrap();
             assert_eq!(arrived_at, started, "全部触发都在在途期间到达");
             match outcome {
-                Ok(Some("leader")) => leaders += 1,
-                Ok(None) => joined_at.push(done_at),
+                Ok(("leader", true)) => leaders += 1,
+                Ok(("leader", false)) => joined_at.push(done_at),
                 other => panic!("未知结果：{other:?}"),
             }
         }
@@ -641,11 +643,11 @@ mod query_single_flight_tests {
         let flight = flights.acquire("e1", generation(0, 0));
         assert_eq!(
             flight.run_or_join(async { Ok::<_, String>(1) }).await,
-            Ok(Some(1))
+            Ok((1, true))
         );
         assert_eq!(
             flight.run_or_join(async { Ok::<_, String>(2) }).await,
-            Ok(Some(2))
+            Ok((2, true))
         );
         // 未能提交也算走完：先行者让出一次保证并入者在其在途期间到达；
         // 并入者拿到先行者的错误，之后的触发照常运行
@@ -653,9 +655,9 @@ mod query_single_flight_tests {
         let (first, second) = tokio::join!(
             leader.run_or_join(async {
                 tokio::task::yield_now().await;
-                Err::<(), _>("not committed".to_string())
+                Err::<i32, _>("not committed".to_string())
             }),
-            leader.run_or_join(async { Err::<(), _>("must not run".to_string()) }),
+            leader.run_or_join(async { Err::<i32, _>("must not run".to_string()) }),
         );
         assert_eq!(first, Err("not committed".to_string()));
         assert_eq!(
@@ -664,8 +666,8 @@ mod query_single_flight_tests {
             "并入者拿到先行者未能提交的错误"
         );
         assert_eq!(
-            leader.run_or_join(async { Ok::<_, String>("fresh") }).await,
-            Ok(Some("fresh"))
+            leader.run_or_join(async { Ok::<_, String>(3) }).await,
+            Ok((3, true))
         );
     }
 
@@ -691,8 +693,8 @@ mod query_single_flight_tests {
                 (tokio::time::Instant::now(), done)
             }
         );
-        assert_eq!(stale_out, Ok(Some("stale")));
-        assert_eq!(new_out, Ok(Some("current")));
+        assert_eq!(stale_out, Ok(("stale", true)));
+        assert_eq!(new_out, Ok(("current", true)));
         assert_eq!(new_done_at, started, "新代次不应等待旧代次");
     }
 
@@ -712,8 +714,8 @@ mod query_single_flight_tests {
                 Ok::<_, String>("b")
             }),
         );
-        assert_eq!(slow, Ok(Some("a")));
-        assert_eq!(fast, Ok(Some("b")));
+        assert_eq!(slow, Ok(("a", true)));
+        assert_eq!(fast, Ok(("b", true)));
     }
 
     /// 契约：迟到的旧代次触发（取票据之后才发生配置变更）不挤掉新代次的
@@ -721,7 +723,7 @@ mod query_single_flight_tests {
     #[test]
     fn stale_trigger_does_not_evict_the_current_generation_flight() {
         use std::sync::Arc;
-        let flights = QuerySingleFlight::default();
+        let flights = QuerySingleFlight::<()>::default();
         assert!(Arc::ptr_eq(
             &flights.acquire("e1", generation(0, 0)),
             &flights.acquire("e1", generation(0, 0))
@@ -815,6 +817,8 @@ pub struct AppState {
     pub mode: quota_core::RuntimeMode,
     pub settings: RwLock<Settings>,
     pub results: RwLock<HashMap<String, EntryState>>,
+    // 配置启动读取失败时延后恢复；完成恢复前不能写回空快照。
+    pub(crate) snapshots_pending: std::sync::atomic::AtomicBool,
     pub commit_guard: std::sync::Arc<DataDirCommitGuard>,
     #[cfg(desktop)]
     pub(crate) poll_scheduler: crate::poll_sched::PollScheduler,
@@ -1037,6 +1041,10 @@ pub fn reconcile_proxy_from_disk(state: &AppState) -> bool {
         }
     };
     install_engine(state, &disk, engine, "reconcile");
+    #[cfg(desktop)]
+    state
+        .poll_scheduler
+        .set_interval(disk.refresh_interval_minutes);
     *current = disk;
     quota_core::qt_event!(
         info,
@@ -1137,8 +1145,14 @@ impl AppState {
         };
         // last_check 展示镜像从磁盘恢复（info 留空：启动后调度任务会补检）
         let last_check = settings.update_last_check;
-        let config = AppConfig::load(&paths.config()).unwrap_or_default();
-        let results = restore_snapshots(&paths, &config);
+        let (results, snapshots_pending) = match paths.existing_config() {
+            Ok(Some(config)) => (restore_snapshots(&paths, &config), false),
+            Ok(None) => (HashMap::new(), true),
+            Err(_) => {
+                log::warn!("启动时未能读取配置；保留缓存，等待读盘恢复");
+                (HashMap::new(), true)
+            }
+        };
         // 历史库（M5）非关键：打开失败降级内存库，不阻断启动
         let history = match HistoryStore::open(&paths.history()) {
             Ok(store) => store,
@@ -1181,6 +1195,7 @@ impl AppState {
             vault,
             settings: RwLock::new(settings),
             results: RwLock::new(results),
+            snapshots_pending: snapshots_pending.into(),
             commit_guard,
             paths,
             mode,
@@ -1199,6 +1214,44 @@ impl AppState {
             history: Mutex::new(history),
             catalog: RwLock::new(catalog),
             catalog_updating: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// 首次成功读盘时在结果表写锁内恢复同源快照。已有新采样优先；随后不再读缓存文件。
+    pub(crate) fn load_config(&self) -> Result<AppConfig, String> {
+        use std::sync::atomic::Ordering;
+        if !self.snapshots_pending.load(Ordering::Acquire) {
+            return AppConfig::load(&self.paths.config()).map_err(|e| e.to_string());
+        }
+        self.config_for_snapshots().map(Option::unwrap_or_default)
+    }
+
+    pub(crate) fn config_for_snapshots(&self) -> Result<Option<AppConfig>, String> {
+        use std::sync::atomic::Ordering;
+        let Some(cfg) = self.paths.existing_config()? else {
+            return Ok(None);
+        };
+        if self.snapshots_pending.load(Ordering::Acquire) {
+            let mut results = self.results.write().unwrap();
+            if self.snapshots_pending.load(Ordering::Relaxed) {
+                for (id, sample) in restore_snapshots(&self.paths, &cfg) {
+                    results.entry(id).or_insert(sample);
+                }
+                self.snapshots_pending.store(false, Ordering::Release);
+            }
+        }
+        Ok(Some(cfg))
+    }
+
+    /// 配置与结果按源指纹联结。读取失败由调用方决定保留旧视图或返回空结果。
+    pub(crate) fn matching_results<'a>(
+        cfg: &'a AppConfig,
+        results: &'a HashMap<String, EntryState>,
+    ) -> impl Iterator<Item = (&'a String, &'a EntryState)> {
+        cfg.providers.iter().filter_map(|p| {
+            let sample = results.get(&p.id)?;
+            (sample.source.as_deref()? == &crate::commands::source_fingerprint(p))
+                .then_some((&p.id, sample))
         })
     }
 
@@ -1340,6 +1393,7 @@ mod tests {
             paths,
             settings: RwLock::new(Settings::default()),
             results: RwLock::new(HashMap::new()),
+            snapshots_pending: false.into(),
             commit_guard,
             #[cfg(desktop)]
             poll_scheduler: Default::default(),

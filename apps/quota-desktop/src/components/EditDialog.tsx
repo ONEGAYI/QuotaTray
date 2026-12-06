@@ -29,7 +29,7 @@ import { useMetricFallbackToast } from "./MetricFallbackToast";
 import { isValidConsoleUrlInput } from "./providerCardView";
 import { resolveSaveKeys } from "./editDialogView";
 import { resolveGuideDoc } from "./guideIndex";
-import { Button, DialogShell, SegmentedControl } from "./ui";
+import { Button, DialogBody, SegmentedControl } from "./ui";
 
 import { GuideDialog } from "./GuideDialog";
 import { lazyChunk } from "./ChunkErrorBoundary";
@@ -194,6 +194,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
   ) ?? selectedNativeMeta?.pricing ?? null;
 
   const save = useMutation({
+    networkMode: "always",
     mutationFn: async () => {
       setError(null);
       const trimmedName = name.trim();
@@ -480,13 +481,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
   );
 
   return (
-    <DialogShell
-      title={initial ? t("edit.titleEdit") : t("edit.titleAdd")}
-      description={initial?.name ?? t("edit.descriptionAdd")}
-      onClose={onClose}
-      closeLabel={t("titlebar.close")}
-      size="lg"
-      className="qt-dialog-edit"
+    <DialogBody
       footer={
         <>
           <Button onClick={onClose}>{t("common.cancel")}</Button>
@@ -701,7 +696,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       {guideOpen && guideDoc && (
         <GuideDialog lang={guideDoc.lang} docKey={guideDoc.key} onClose={() => setGuideOpen(false)} />
       )}
-    </DialogShell>
+    </DialogBody>
   );
 }
 
@@ -743,6 +738,7 @@ function TemplateForm(props: {
   };
 
   const validate = useMutation({
+    networkMode: "always",
     mutationFn: () => api.validateTemplate(props.templateJson),
     onSuccess: () => {
       setValidateMsg(null);
@@ -925,6 +921,7 @@ function ScriptForm(props: {
   });
 
   const validate = useMutation({
+    networkMode: "always",
     mutationFn: () => api.validateScript(configJson),
     onSuccess: () => {
       setValidateMsg(null);

@@ -5,14 +5,11 @@ import { createContext, useContext, useEffect, useMemo, type ReactNode } from "r
 import { en } from "./en";
 import { zh, type TextKey, type UiLang } from "./zh";
 import { useSettings } from "../queries";
+import { initialLanguage, rememberLanguage, resolveUiLang } from "../runtimeView";
 
 export type { TextKey, UiLang } from "./zh";
 
-/** system 时按系统语言检测（zh 前缀 → 中文，其余含检测失败 → 英文）。 */
-export function resolveUiLang(setting: string | undefined): UiLang {
-  if (setting === "zh" || setting === "en") return setting;
-  return navigator.language.toLowerCase().startsWith("zh") ? "zh" : "en";
-}
+export { resolveUiLang } from "../runtimeView";
 
 /** {key} 插值：只替换 params 中出现的占位符（未提供的原样保留）。 */
 export function interpolate(
@@ -34,12 +31,14 @@ const LangContext = createContext<I18n | null>(null);
 
 export function LangProvider({ children }: { children: ReactNode }) {
   const settings = useSettings();
-  const lang = resolveUiLang(settings.data?.language);
+  const setting = settings.data?.language;
+  const lang = setting ? resolveUiLang(setting) : initialLanguage();
 
   // <html lang> 属性同步（无障碍与输入法提示）
   useEffect(() => {
+    if (setting) rememberLanguage(setting);
     document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
-  }, [lang]);
+  }, [lang, setting]);
 
   const value = useMemo<I18n>(() => {
     const dict = lang === "zh" ? zh : en;

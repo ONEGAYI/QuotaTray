@@ -1,6 +1,6 @@
 # quota-desktop 规格（M3）
 
-> 状态：待开发（并行窗口已开放，见 [AGENTS.md](../../AGENTS.md) 并行开发约定）
+> 状态：已实现；桌面按需建窗与后台会话的设计决策见 [ADR 0023](../adr/0023-桌面轮询下沉与按需WebView生命周期.md)。
 > 依赖：仅使用 quota-core 已冻结的公开 API；本 spec 是桌面端唯一需求来源
 
 ## 1. 定位与边界
@@ -8,9 +8,7 @@
 Tauri 2 桌面应用：主窗口做配置管理，托盘做余额常驻展示。**GUI 是薄层**——
 全部业务在 core，前端事件只消费结果；快照持久化在本端实现（core 冻结期不动 core）。
 
-**不做**：CLI 已覆盖的批量管理功能不再重复设计；用量趋势图表（走势图 UI 与
-`get_history` IPC）留待 M5-b——M5-a 已完成历史存储写入接线（core
-`history` 模块 + 迁移包携带，详见 history-spec），GUI 查询轮询自动积累数据。
+**不做**：CLI 已覆盖的批量管理功能不再重复设计。使用统计页通过 `get_history` 读取历史库，查询成功时自动积累数据（详见 [历史存储规格](history-spec.md)）。
 
 ## 2. 技术选型
 
@@ -30,7 +28,8 @@ Tauri 2 桌面应用：主窗口做配置管理，托盘做余额常驻展示。
 
 已初始化的桌面端以 `--autostart` 启动时，只启动原生托盘与后台服务：
 不创建主窗口，也不预建悬停面板。此时 QuotaTray 没有 WebView2 窗口；
-Rust 轮询、主题监听、更新检测与定价目录调度均不依赖窗口。
+Rust 轮询、更新检测与定价目录调度均不依赖窗口。仅 Windows 由原生监听在无窗时跟随系统主题；
+其他平台的系统主题变化由已打开的窗口解析。
 手动启动或便携首启待确认时创建并显示主窗口。关闭正常主窗会释放其 WebView，
 后台刷新与会话消息继续工作。下次从托盘或第二实例打开时，先在可用显示器工作区
 恢复正常态物理外框，再恢复最大化和上次页签；几何和页签只存本机，不进配置迁移包。
@@ -43,12 +42,12 @@ Rust 轮询、主题监听、更新检测与定价目录调度均不依赖窗口
 
 三块区域：
 
-1. **供应商列表**：每条显示 名称 / 类型徽标（native id 或 template）/ 余额或已用百分比 /
+1. **供应商列表**：每条显示 名称 / 类型徽标（native id 或 template）/ 剩余金额或剩余百分比 /
    相对时间（"3 分钟前"）/ 手动刷新按钮。查询失败的条目显示错误徽标
    （瞬时=灰、确定性=红），多窗口条目分行。
    卡片左缘拖拽条可调整次序：按下移动超阈值激活，被拖卡片跟手
    （rAF 直写 transform）、其余卡片按目标槽位让位（带过冲曲线），
-   松手惯性滑入落位后落库（乐观更新即时生效、后端写盘 300ms 合并）；
+   有效松手即把最终顺序和拖动前的 ID 顺序交给 Rust。200–340 ms 落位动画只负责视觉归位；
    ESC / 失焦 / 指针中断整体回弹不落库；键盘 ↑↓/Home/End 亦可调序；
    `prefers-reduced-motion` 下全部动效退化为直跳。排序影响托盘图标
    回退（未指定图标时取第一个启用条目）与图标子菜单序。
@@ -70,6 +69,10 @@ Rust 轮询、主题监听、更新检测与定价目录调度均不依赖窗口
    「立即安装」（确认后运行安装包并退出应用，NSIS 向导接管）；数据迁移页
    通过系统文件选择器导出/导入完整配置，
    写文件或整体替换前必须显示高敏感风险确认。
+
+编辑、设置和条目头像弹窗先同步挂载遮罩、标题与关闭钮，再加载正文。Esc 或 Android 返回键在加载中也可关闭；
+重试在原层进行，不增加返回历史。再次加载失败时，可选择重载窗口，界面会提示未保存草稿将丢失。
+断网时仍可保存设置、编辑或删除条目；平台查询、试查和更新检测仍按联网操作处理。
 
 ### 托盘
 
@@ -121,19 +124,24 @@ Rust 轮询、主题监听、更新检测与定价目录调度均不依赖窗口
   - **隐藏与回收**：指针离开托盘和面板后延迟 250 ms 收起，面板内操作期间保持显示。
     隐藏后默认保活 5 分钟；Windows 上隐藏满 400 ms 后调低内存目标并尝试挂起 WebView2。
     保活期内再次悬停会取消回收，立即恢复、重新定位并显示原窗口，不再等 120 ms。
+    面板手动刷新（含整批串行刷新）在途时，即使已经隐藏，也不挂起或销毁。刷新结束时若仍隐藏，
+    从**原隐藏时刻**补算 400 ms 和保活剩余时间；已到期则立即复核，不重新给足一个周期。
     到期仍隐藏且指针不在托盘或面板时，销毁悬停窗口；主窗口也已关闭时回到
     0 个 WebView2 窗口驻留，托盘和后台服务继续运行。
     可通过环境变量 `QUOTA_HOVER_IDLE_DESTROY_MS` 覆盖保活时长（正整数毫秒；
     未设置、为空、为 0 或无法解析时仍取 5 分钟），不设界面开关。
-- **低额度提醒**：任一条目已用百分比 ≥ 阈值时，该菜单项标红；
-  全部条目低于阈值时托盘图标常态，任一超限换警示色图标。
+- **低余额提醒**：显示目标的可展示窗口满足「剩余百分比 ≤ 阈值」时，原生菜单在该行前加 `⚠`。
+  任一启用条目的有效可展示窗口达标，托盘图标就叠加红点；均未达标则无红点。主度量偏好不改变判定。
 - **单实例**：桌面端只运行一个实例（Windows 使用会话内 named mutex
   `{identifier}-sim`）；手动启动第二实例时激活已有窗口后退出，
   系统自启的第二实例直接退出并保持已有窗口状态。交互状态在插件初始化前注册，
   避免初始化未完成时连续启动导致回调崩溃；主窗口尚未创建时先记录手动唤起请求，
   初始化就绪后再显示主窗口，避免丢失请求。
-- **退出**：正常主窗关闭后进程驻留托盘；托盘「退出」、启动更新安装包、
-  取消或关闭便携首启确认页才显式退出应用。
+- **退出与便携首启**：托盘「退出」和启动更新安装包会显式退出。便携首启关窗按三态处理：
+  待确认时关闭或取消即退出，不创建便携主密钥；初始化中关窗不打断初始化，成功后驻留托盘，
+  失败且窗口仍关闭则退出，重开窗口可接续确认流程；就绪后关闭只释放主窗。
+  若便携主密钥和应用状态已建立、但托盘装配失败，不在半初始化进程中重试：窗口仍在时提示错误后退出，
+  窗口已关则直接退出。
 
 ### 查询调度
 
@@ -146,13 +154,13 @@ Rust 轮询、主题监听、更新检测与定价目录调度均不依赖窗口
   间隔下限 1 分钟；查询在途期间到点的轮询并入在途那次，不积压。
 - **同一条目至多一个同代次在途查询**：后端调度、托盘和两个窗口的手动查询
   共用后端单飞闸门——在途期间到达的触发并入在途
-  那次并复用其结果，不叠加第二个在途请求；先行者未能提交（如中途配置变更被
+  那次，直接取得它提交的 `QueryOutcome`，不按 ID 重读结果表，也不叠加第二个在途请求；先行者未能提交（如中途配置变更被
   票据拒收）时并入者得到同一个错误，不拿旧值充数；配置变更后的触发不并入旧
-  配置的在途查询。
+  配置的在途查询。手动刷新领票前核对磁盘来源；同 ID 换账户先清旧结果、低额登记与余额消息卡。
 - **单次查询超时按路径分档**：非 CLI 路径 15 秒；CLI 凭据型平台与 Antigravity
   官方 CLI 分支放宽到 30 秒档（后者的外层为「官方 CLI 30 秒 + 桌面兜底 8 秒」
   再加 1 秒余量），超时文案与实际秒数一致；瞬时失败仍在 2.5 秒后重试一次。
-- 保存新间隔时，等待中的任务从上次结束时刻重算截止时间；在途查询不被打断。
+- 保存新间隔或从磁盘自愈恢复设置时，等待中的任务从上次结束时刻重算截止时间；在途查询不被打断。
 
 ## 4. IPC 契约（tauri commands）
 
@@ -163,19 +171,20 @@ Rust 轮询、主题监听、更新检测与定价目录调度均不依赖窗口
 | `list_providers` | → `ProviderEntry[]`（含密文字段，供编辑回显结构） | `AppConfig::load` |
 | `upsert_provider` | `ProviderEntry + newApiKey + newApiKey2` → ()（含 `pricing` 字段校验；两槽 key 均走空=保持策略） | `AppConfig::save` + `pricing::validate` |
 | `remove_provider` | `id` → () | 同上 |
-| `reorder_providers` | `ids` → ()（完整 id 序集合失配即拒绝，前端 refetch 恢复） | `AppConfig::save` + 托盘重建 |
+| `schedule_reorder_providers` | 桌面：`ids + baseIds + receipt` → 已入队。Rust 合并最后一次拖动后 300 ms 内的待写顺序，关窗或退出提前排空；写盘核对基线及完整 ID 集合。回执 `true` 表示已写盘，`false` 表示被取代、冲突或失败；前端只对最新失败撤销预览并补读。 | `AppConfig::save` + 托盘重建 |
+| `reorder_providers` | Android 立即写盘：`ids` → ()（完整 id 序集合失配即拒绝，前端 refetch 恢复） | `AppConfig::save` + 托盘重建 |
 | `list_native_metas` | → `NativeMeta[]`（含峰谷预置 pricing 字段） | `provider::metas` + `pricing::preset` |
 | `validate_template` | `TemplateConfig` → `Ok / 字段定位错误` | `template::validate` |
 | `test_template` | `TemplateConfig + key输入 + apiKey2输入 + baseUrl` → `UsageData[] / QueryError` | `template::execute`（经引擎） |
 | `test_script` | `ScriptConfig + key输入 + apiKey2输入 + baseUrl` → `UsageData[] / QueryError` | `script::execute`（经引擎） |
 | `write_assist_package` | 用户选定路径 + 已预览脱敏文本 → () | `update::write_atomic_bytes` |
 | `resolve_quota_cli_path` | → 安装包资源或开发产物中的真实 CLI 绝对路径 | `current_exe/resource_dir` 探测 |
-| `query_provider` | `id` → `UsageData[] / { kind, message }` | `QueryEngine::query` |
-| `get_provider_states / get_querying_providers` | → 结果整表 / 在途条目 ID 列表 | 桌面只读视图；分别监听 `provider-state-changed` / `provider-querying-changed` |
+| `query_provider` | `id` → `QueryOutcome`（成功数据或分类错误，含最后成功时刻） | `QueryEngine::query` |
+| `get_provider_states / get_querying_providers` | → 与当前配置源指纹匹配的结果整表 / 在途条目 ID 列表 | 桌面只读视图；分别监听 `provider-state-changed` / `provider-querying-changed` |
 | `get_message_center_state / mark_message_center_seen / dismiss_message_center_item` | 读取 / 全部已读 / 按 `id` 关闭 → `{ messages, seen }` | 桌面会话消息中心；变更广播 `message-center-changed` |
 | `get_settings / save_settings` | 设置对象 ↔ | desktop 自有存储 |
-| `export_configuration` | `path + options（档位/密码，缺省便捷档）` → `()`（导出无返回载荷，计数反馈在导入行）；Android `content://` 经 SAF 通道分流透传 | `export_config_to_path_with_options` |
-| `import_configuration` | `path + options（策略/密码，缺省整体替换现状语义）` → `provider_count + 新增/跳过计数`；按策略接线历史（合并幂等/覆盖清空重插；v1 老包未携带历史字段不清本机，与 CLI 同口径）与比较组合（并集/替换），清空旧结果/快照并广播刷新 | `import_config_to_path_with_options` + `HistoryStore::merge_rows/replace_rows` |
+| `export_configuration` | `path + options（档位/密码，缺省便捷档）` → `{ degraded }`（历史导出降级明细）；Android `content://` 经 SAF 通道分流透传 | `export_config_to_path_with_options` |
+| `import_configuration` | `path + options（策略/密码，缺省合并）` → `{ counts, degraded }`（新增/跳过计数与降级明细）；按策略接线历史（合并幂等/覆盖清空重插；v1 老包未携带历史字段不清本机，与 CLI 同口径）与比较组合（并集/替换），清空旧结果/快照并广播刷新 | `import_config_to_path_with_options` + `HistoryStore::merge_rows/replace_rows` |
 | `inspect_transfer_package` | `path` → `{version, mode}`（只读头部，不解密；供导入模态文件信息卡） | `inspect_transfer_container` |
 | `open_data_dir / open_logs_dir` | → 在资源管理器打开当前运行模式的数据根/日志目录（不存在则按需补建；桌面门控，Android 不注册语义） | `tauri_plugin_opener` |
 
@@ -197,10 +206,12 @@ confirm 改为 DialogShell 模态窗（移动端自动全屏）。导出模态�
 
 ## 5. 快照持久化（desktop 侧）
 
-core 冻结期内由本端实现：查询成功后把 `{ id: { data, at } }` 写入
-`~/.quotatray/cache.json`（tauri-plugin-store 或直接 fs，原子写）；
-启动时先渲染快照（标注"上次于 N 分钟前"）再异步刷新——消除重启空窗
-（cc-switch 的已知短板，方案预研 §5.3 改良项）。
+每次成功查询把最后一次成功的 `{ data, at, source_hash }` 按条目 ID 原子写入
+数据目录的 `cache.json`。`source_hash` 是查询源指纹的 SHA-256 摘要，不含可还原的凭据材料。
+启动时只恢复仍在配置中且摘要相符的条目；更换账户、凭据或路由后的旧值不显示。
+无摘要的旧快照兼容按现存 ID 恢复，首次新采样成功才补摘要。
+若启动时 `config.json` 缺失或无法读取，保留原缓存；首次成功读盘先恢复同源快照，再允许写回。
+界面先显示上次成功时刻，再以本次查询更新；条目删除或换源也会淘汰失效缓存。
 
 M5-a 起同一成功链路另行写入查询历史库（`~/.quotatray/history.db`，
 30 天滚动，core `HistoryStore`）；条目删除同步清其历史，config
@@ -222,13 +233,13 @@ M5-a 起同一成功链路另行写入查询历史库（`~/.quotatray/history.db
 
 ## 7. 验收标准
 
-- [ ] 托盘常驻展示全部 enabled 条目的余额；悬停只显示面板不触发查询
+- [ ] 原生托盘展示显示目标的余额，多条目悬停面板列出全部启用条目；悬停只显示面板不触发查询
 - [ ] 悬停面板默认展示全部启用账户，逐窗口指标与状态可见；显示目标头像带进度环
 - [ ] 详情抽屉可查看余额/额度/峰谷价格并切换计价模型；on/off 环可切换圆环数据源且浏览不改配置
 - [ ] 抽屉交互可自动回归：行点击/遮罩收起/Esc 两级/on-off 环/刷新失败可见/焦点归还
   （`HoverPanel.interaction.test.tsx`，jsdom）+ 动画与模糊样式契约（`pnpm test:hover-style`）
 - [ ] 设置项切到单账户后，悬停面板行为与升级前一致
-- [ ] 关闭窗口收托盘，托盘「退出」正常退出且图标清理
+- [ ] 关闭就绪主窗释放 WebView 并驻留托盘，托盘「退出」正常退出且图标清理
 - [ ] 重启应用托盘先显快照再刷新，无空窗
 - [ ] native/template 两种条目的增删改查全程可用，模板校验错误带字段定位展示
 - [ ] 峰谷定价：DeepSeek 预置三模型可选（默认 flash），托盘显示当前峰/谷

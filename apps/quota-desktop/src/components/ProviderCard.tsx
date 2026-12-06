@@ -276,6 +276,7 @@ export const ProviderCard = memo(function ProviderCard({
   };
 
   const toggleEnabled = useMutation({
+    networkMode: "always",
     mutationFn: () => api.upsertProvider({ ...entry, enabled: !entry.enabled }, null),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
@@ -286,6 +287,7 @@ export const ProviderCard = memo(function ProviderCard({
 
   // 条目级查询代理开关（chatgpt.com 等被墙站点用；端口在设置中统一配置）
   const toggleProxy = useMutation({
+    networkMode: "always",
     mutationFn: () => api.upsertProvider({ ...entry, use_proxy: !entry.use_proxy }, null),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
@@ -296,6 +298,7 @@ export const ProviderCard = memo(function ProviderCard({
 
   const refreshBusy = !entry.enabled || toggleEnabled.isPending || toggleProxy.isPending || fetching;
   const switchModel = useMutation({
+    networkMode: "always",
     mutationFn: (choiceValue: string) => {
       const choice = modelChoices.find((item) => item.value === choiceValue);
       const modelId = choiceValue === "default"
@@ -312,6 +315,7 @@ export const ProviderCard = memo(function ProviderCard({
   });
 
   const remove = useMutation({
+    networkMode: "always",
     mutationFn: () => api.removeProvider(entry.id),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });

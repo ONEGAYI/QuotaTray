@@ -141,19 +141,10 @@ impl AlertTx {
         }
     }
 
-    pub fn clear_all_entries_quietly(&self, path: &Path, log_source: &str) {
-        let mut state = AlertState::load(path);
-        if state.low_balance.is_empty()
-            && state.low_windows.is_empty()
-            && state.pending_recovery.is_empty()
-        {
-            return;
-        }
-        state.low_balance.clear();
-        state.low_windows.clear();
-        state.pending_recovery.clear();
-        if let Err(e) = state.save(path) {
-            log::warn!("{log_source}清空提醒状态失败：{e}");
+    pub fn clear_all_entries(&self, path: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
         }
     }
 }

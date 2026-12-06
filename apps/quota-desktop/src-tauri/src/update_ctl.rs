@@ -765,6 +765,7 @@ mod tests {
             paths,
             settings: std::sync::RwLock::new(Settings::default()),
             results: std::sync::RwLock::new(HashMap::new()),
+            snapshots_pending: false.into(),
             commit_guard,
             #[cfg(desktop)]
             poll_scheduler: Default::default(),

@@ -3,7 +3,7 @@
 
 use crate::commands::{SourceFingerprint, source_fingerprint};
 use quota_core::ProviderEntry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -133,9 +133,15 @@ enum DiskChange {
 }
 
 #[derive(Default)]
+struct ObservedList {
+    revision: Option<u64>,
+    ids: HashSet<String>, // 包括没有轮询任务的禁用条目
+}
+
+#[derive(Default)]
 pub(crate) struct PollScheduler {
     entries: Mutex<HashMap<String, Scheduled>>,
-    list_revision: Mutex<Option<u64>>,
+    observed_list: Mutex<ObservedList>,
 }
 
 impl PollScheduler {
@@ -150,7 +156,7 @@ impl PollScheduler {
 
     #[cfg(all(test, desktop))]
     pub(crate) fn seed_plan(&self, entry: &ProviderEntry) {
-        self.upsert(entry, false, 5, |_, _| {});
+        self.upsert(entry, false, 5, None, |_, _| {});
     }
 
     fn upsert(
@@ -158,8 +164,14 @@ impl PollScheduler {
         entry: &ProviderEntry,
         restart: bool,
         minutes: u32,
+        finished: Option<Instant>,
         spawn: impl FnOnce(PollWorker, Arc<SourceFingerprint>),
     ) {
+        self.observed_list
+            .lock()
+            .unwrap()
+            .ids
+            .insert(entry.id.clone());
         let mut entries = self.entries.lock().unwrap();
         let source = Arc::new(source_fingerprint(entry));
         if !entry.enabled {
@@ -171,7 +183,7 @@ impl PollScheduler {
         {
             let (tx, changes) = watch::channel(Plan {
                 interval: interval(minutes),
-                finished: None,
+                finished,
             });
             let tx = Arc::new(tx);
             let completion = Completion(Arc::downgrade(&tx));
@@ -201,10 +213,12 @@ impl PollScheduler {
     }
 
     pub(crate) fn remove(&self, id: &str) {
+        self.observed_list.lock().unwrap().ids.remove(id);
         self.entries.lock().unwrap().remove(id);
     }
 
     pub(crate) fn clear(&self) {
+        *self.observed_list.lock().unwrap() = Default::default();
         self.entries.lock().unwrap().clear();
     }
 
@@ -214,35 +228,58 @@ impl PollScheduler {
         }
     }
 
-    /// 只留进程内的展示修订号，不在常驻调度器里另存整套头像或凭据。
-    fn observe_list(&self, providers: &[ProviderEntry]) -> bool {
+    /// 保存完整 ID 集和展示修订号，不在调度器里另存整套头像或凭据。
+    fn observe_list(&self, providers: &[ProviderEntry]) -> (bool, Vec<String>) {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
         for p in providers {
-            // 完整条目（含禁用项）决定列表/编辑表单版本；只保留最终修订号。
+            // 完整条目（含禁用项）决定列表/编辑表单版本。
             // 按 JSON 值而非序列化字节比较，对象键序变化不触发伪更新。
             serde_json::to_value(p).unwrap().hash(&mut h);
         }
         let next = h.finish();
-        self.list_revision.lock().unwrap().replace(next) != Some(next)
+        let ids: HashSet<_> = providers.iter().map(|p| p.id.clone()).collect();
+        let mut observed = self.observed_list.lock().unwrap();
+        let removed = observed.ids.difference(&ids).cloned().collect();
+        let changed = observed.revision != Some(next);
+        *observed = ObservedList {
+            revision: Some(next),
+            ids,
+        };
+        (changed, removed)
     }
 
     /// 对账与显式刷新共用同一轮差异计算；新计划自带首查，不能再唤醒一次。
+    #[cfg(test)]
     fn refresh_from_disk(
         &self,
         path: &std::path::Path,
         refresh: bool,
+        invalidate: impl FnMut(&str, Option<&ProviderEntry>),
+        start: impl FnMut(&ProviderEntry),
+    ) -> Result<DiskChange, quota_core::config::ConfigError> {
+        Ok(self.reconcile(
+            &quota_core::AppConfig::load(path)?,
+            refresh,
+            invalidate,
+            start,
+        ))
+    }
+
+    fn reconcile(
+        &self,
+        cfg: &quota_core::AppConfig,
+        refresh: bool,
         mut invalidate: impl FnMut(&str, Option<&ProviderEntry>),
         mut start: impl FnMut(&ProviderEntry),
-    ) -> Result<DiskChange, quota_core::config::ConfigError> {
-        let cfg = quota_core::AppConfig::load(path)?;
+    ) -> DiskChange {
         let mut missing: HashMap<_, _> = cfg
             .providers
             .iter()
             .filter(|p| p.enabled)
             .map(|p| (p.id.as_str(), p))
             .collect();
-        let mut retired = Vec::new();
+        let mut retired = HashMap::new();
         self.entries.lock().unwrap().retain(|id, plan| {
             if missing
                 .get(id.as_str())
@@ -258,11 +295,14 @@ impl PollScheduler {
                     .get(id.as_str())
                     .copied()
                     .filter(|p| plan.source.same_account(p));
-                retired.push((id.clone(), same_account));
+                retired.insert(id.clone(), same_account);
                 false
             }
         });
-        let list_changed = self.observe_list(&cfg.providers);
+        let (list_changed, removed) = self.observe_list(&cfg.providers);
+        for id in removed {
+            retired.insert(id, None);
+        }
         let changed = if !retired.is_empty() || !missing.is_empty() {
             DiskChange::Sources
         } else if list_changed {
@@ -276,7 +316,7 @@ impl PollScheduler {
         for p in missing.into_values() {
             start(p);
         }
-        Ok(changed)
+        changed
     }
 }
 
@@ -288,7 +328,7 @@ fn interval(minutes: u32) -> Duration {
 mod desktop {
     use super::DiskChange;
     use crate::state::AppState;
-    use quota_core::{AppConfig, ProviderEntry};
+    use quota_core::ProviderEntry;
     use tauri::{AppHandle, Manager};
 
     pub(crate) fn sync_entry(
@@ -297,11 +337,27 @@ mod desktop {
         entry: &ProviderEntry,
         restart: bool,
     ) {
+        start_entry(app, state, entry, restart, None);
+    }
+
+    // 手动查询本身就是首查：换源时先挂等待计划，结束回执再校正下一次到点。
+    pub(crate) fn adopt_manual(app: &AppHandle, state: &AppState, entry: &ProviderEntry) {
+        start_entry(app, state, entry, false, Some(tokio::time::Instant::now()));
+    }
+
+    fn start_entry(
+        app: &AppHandle,
+        state: &AppState,
+        entry: &ProviderEntry,
+        restart: bool,
+        finished: Option<tokio::time::Instant>,
+    ) {
         let settings = state.settings.read().unwrap();
         state.poll_scheduler.upsert(
             entry,
             restart,
             settings.refresh_interval_minutes,
+            finished,
             |worker, source| {
                 let (app, id) = (app.clone(), entry.id.clone());
                 tauri::async_runtime::spawn(worker.run(move || {
@@ -317,7 +373,7 @@ mod desktop {
     /// 调用者持配置写锁或全局写屏障。合并导入必须读取生效配置，而非迁移包里的子集。
     pub(crate) fn reload(app: &AppHandle, state: &AppState) {
         state.poll_scheduler.clear();
-        match AppConfig::load(&state.paths.config()) {
+        match state.load_config() {
             Ok(cfg) => {
                 state.poll_scheduler.observe_list(&cfg.providers);
                 for entry in cfg.providers {
@@ -332,8 +388,9 @@ mod desktop {
         let state = app.state::<AppState>();
         let mut rebound = Vec::new();
         let result = state.commit_guard.with_config_write(|| {
-            state.poll_scheduler.refresh_from_disk(
-                &state.paths.config(),
+            let cfg = state.load_config()?;
+            Ok::<_, String>(state.poll_scheduler.reconcile(
+                &cfg,
                 refresh,
                 |id, same_account| {
                     crate::commands::retire_poll_source(&state, id, same_account);
@@ -342,7 +399,7 @@ mod desktop {
                     }
                 },
                 |p| sync_entry(app, &state, p, false),
-            )
+            ))
         });
         for id in rebound {
             crate::commands::redispatch_pending_alerts(app, &state, Some(&id));
@@ -364,7 +421,7 @@ mod desktop {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub(crate) use desktop::{reload, sync_disk, sync_entry};
+pub(crate) use desktop::{adopt_manual, reload, sync_disk, sync_entry};
 
 #[cfg(test)]
 mod tests {
@@ -398,7 +455,7 @@ mod tests {
         count: &Arc<AtomicUsize>,
     ) {
         let count = count.clone();
-        s.upsert(entry, restart, minutes, |worker, _| {
+        s.upsert(entry, restart, minutes, None, |worker, _| {
             tokio::spawn(worker.run(move || {
                 count.fetch_add(1, Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_secs(work))
@@ -478,6 +535,67 @@ mod tests {
         std::fs::write(&path, "{").unwrap();
         assert!(refresh().is_err());
         assert!(s.completion("new").is_some(), "读坏配置不能清掉已有任务");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn round4_settings_recovery_updates_existing_poll_interval() {
+        let root = std::env::temp_dir().join(format!("qt-r4-interval-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        quota_core::Vault::open(&quota_core::FileStore::new(quota_core::portable_key_path(
+            &root,
+        )))
+        .unwrap();
+        let state =
+            crate::state::AppState::init(quota_core::RuntimeMode::Portable { root: root.clone() })
+                .unwrap();
+        write_config(&state.paths.config(), &[("keep", true)]);
+        let cfg = quota_core::AppConfig::load(&state.paths.config()).unwrap();
+        state.poll_scheduler.seed_plan(&cfg.providers[0]);
+        crate::settings::Settings {
+            refresh_interval_minutes: 17,
+            update_proxy_port: Some(7897),
+            ..Default::default()
+        }
+        .save(&state.paths.settings())
+        .unwrap();
+        assert!(crate::state::reconcile_proxy_from_disk(&state));
+        assert_eq!(
+            state.poll_scheduler.entries.lock().unwrap()["keep"]
+                .tx
+                .borrow()
+                .interval,
+            Duration::from_secs(17 * 60)
+        );
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn round4_deleted_disabled_entry_retires_its_balance_group() {
+        let path = std::env::temp_dir().join(format!("qt-r4-off-{}.json", uuid::Uuid::new_v4()));
+        write_config(&path, &[("keep", false), ("gone", false)]);
+        let sched = PollScheduler::default();
+        let reconcile = || {
+            let mut retired = vec![];
+            let changed = sched
+                .refresh_from_disk(
+                    &path,
+                    false,
+                    |id, account| {
+                        assert!(account.is_none());
+                        retired.push(id.to_owned());
+                    },
+                    |_| panic!("禁用条目不能启动查询"),
+                )
+                .unwrap();
+            (changed, retired)
+        };
+        assert_eq!(reconcile().0, DiskChange::ListOnly);
+        write_config(&path, &[("keep", false)]);
+        assert_eq!(reconcile(), (DiskChange::Sources, vec!["gone".to_owned()]));
+        assert_eq!(reconcile(), (DiskChange::Unchanged, vec![]));
         std::fs::remove_file(path).unwrap();
     }
 

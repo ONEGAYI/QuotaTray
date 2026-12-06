@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
-import { Suspense } from "react";
+import { StrictMode, Suspense } from "react";
 import { emit } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { applyInitialThemeClass } from "./components/Skeleton";
@@ -19,6 +19,11 @@ afterEach(async () => {
   await act(async () => cleanup()); // 排空异步 unlisten 后再卸载 mock。
   clearMocks();
   vi.useRealTimers();
+  vi.doUnmock("./components/EditDialog");
+  vi.doUnmock("./components/SettingsDialog");
+  vi.doUnmock("./components/AvatarDialog");
+  vi.doUnmock("react-dom/client");
+  localStorage.clear();
   vi.doUnmock("./components/GuideViewer");
   vi.doUnmock("./components/UsageStatsPage");
   vi.restoreAllMocks();
@@ -91,7 +96,7 @@ function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => 
     switch (cmd) {
       case "get_boot_state": return boot;
       case "take_pending_instance_notice": return takeNotice();
-      case "get_settings": return { theme: "light", language: "zh", usage_comparison_series: [] };
+      case "get_settings": return { theme: "light", language: "zh", refresh_interval_minutes: 5, low_balance_remaining_percent: 20, balance_recovery_threshold_percent: 95, usage_comparison_series: [] };
       case "list_providers": return ids.map((id) => ({ id, name: id, enabled: true, kind: { type: "native", provider: "deepseek" } }));
       case "schedule_reorder_providers": {
         const { ids, baseIds, receipt } = args as {ids: string[]; baseIds: string[]; receipt: {onmessage: (saved: boolean) => void}};
@@ -178,6 +183,140 @@ it("断网冷启动仍呈现本地账户，收到变更后离线重读列表", a
     expect(await screen.findByText("本地乙")).toBeTruthy();
     expect(screen.queryByText("本地甲")).toBeNull();
   } finally { onlineManager.setOnline(true); }
+});
+
+it.each(["编辑", "设置"])("离线保存%s仍调用本地 IPC 并关闭弹窗", async (kind) => {
+  const { onlineManager } = await import("@tanstack/react-query");
+  mockMain(Promise.resolve({ platform: "desktop" }), ["账户甲"]);
+  const { api } = await import("./api");
+  const edit = vi.spyOn(api, "upsertProvider").mockResolvedValue(undefined);
+  const settings = vi.spyOn(api, "saveSettings").mockResolvedValue(undefined);
+  onlineManager.setOnline(false);
+  try {
+    await mountWindow();
+    await screen.findByText("账户甲");
+    fireEvent.click(screen.getByRole("button", {name:kind === "编辑" ? zh["card.edit"] : zh["app.settings"]}));
+    if (kind === "编辑") fireEvent.change(await screen.findByDisplayValue("账户甲"), {target:{value:"离线新名"}});
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(await within(dialog).findByRole("button", {name:kind === "编辑" ? zh["common.save"] : zh["settings.save"]}));
+    await waitFor(() => expect(kind === "编辑" ? edit : settings).toHaveBeenCalledOnce());
+    if (kind === "编辑") expect(edit.mock.calls[0][0].name).toBe("离线新名");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  } finally { onlineManager.setOnline(true); }
+});
+
+it.each([
+  ["EditDialog", zh["card.edit"]],
+  ["SettingsDialog", zh["app.settings"]],
+  ["AvatarDialog", zh["avatar.open"]],
+])("%s 首次加载同步隔离遮罩，返回、就绪和 Esc 均只占一层", async (name, label) => {
+  const chunk = pending<void>();
+  const module = "./components/" + name;
+  vi.doMock(module, async () => { await chunk.promise; return vi.importActual(module); });
+  mockMain(Promise.resolve({platform:"android"}), ["甲"]);
+  await mountWindow();
+  const open = await screen.findByRole("button", {name:label});
+  try {
+    fireEvent.click(open);
+    const loading = screen.getByRole("dialog");
+    expect(within(loading).getByRole("status").getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(loading.closest(".qt-dialog-backdrop")!);
+    expect(screen.getAllByRole("dialog")).toEqual([loading]);
+    history.back();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(open);
+    const frame = screen.getByRole("dialog");
+    const layer = history.state.qtDialogId;
+    const push = vi.spyOn(history, "pushState");
+    await act(async () => chunk.resolve());
+    await waitFor(() => expect(within(frame).queryByRole("status")).toBeNull());
+    expect(screen.getByRole("dialog")).toBe(frame);
+    expect(history.state.qtDialogId).toBe(layer);
+    expect(push).not.toHaveBeenCalled();
+    fireEvent.keyDown(frame, {key:"Escape"});
+    expect(screen.queryByRole("dialog")).toBeNull();
+  } finally { await act(async () => chunk.resolve()); }
+});
+
+it("指针有效松手立刻托管，落位动画结束不再提交", async () => {
+  const {reorder} = mockMain(Promise.resolve({platform:"desktop"}), ["A","B"]);
+  const {container} = await mountWindow();
+  await screen.findByText("A");
+  const [a,b] = container.querySelectorAll<HTMLElement>("[data-card-id]");
+  const handle = a.querySelector<HTMLElement>(".qt-drag-handle")!;
+  handle.setPointerCapture = () => {};
+  [a,b].forEach((el, i) => vi.spyOn(el,"getBoundingClientRect").mockReturnValue({top:i*100,height:80} as DOMRect));
+  vi.stubGlobal("PointerEvent", MouseEvent);
+  let frame!: FrameRequestCallback;
+  vi.stubGlobal("requestAnimationFrame", (f: FrameRequestCallback) => { frame=f; return 1; });
+  fireEvent.pointerDown(handle, {button:0, clientY:0});
+  fireEvent.pointerMove(window, {clientY:10});
+  fireEvent.pointerMove(window, {clientY:130});
+  act(() => frame(10));
+  expect(reorder).not.toHaveBeenCalled();
+  fireEvent.pointerUp(window, {clientY:130});
+  expect(reorder).toHaveBeenCalledExactlyOnceWith({ids:["B","A"],baseIds:["A","B"]});
+  expect(container.querySelector(".is-drag-active")).toBeTruthy();
+  fireEvent(a, Object.assign(new Event("transitionend", {bubbles:true}), {propertyName:"transform"}));
+  await waitFor(() => expect(container.querySelector(".is-drag-active")).toBeNull());
+  expect(reorder).toHaveBeenCalledTimes(1);
+});
+
+it("StrictMode 只压入一层，重试按钮失去焦点后 Esc 仍可关闭", async () => {
+  const {DialogFrame} = await import("./components/ui");
+  document.body.classList.add("qt-mobile-runtime");
+  const push = vi.spyOn(history, "pushState");
+  const close = vi.fn();
+  try {
+    const frame = render(<StrictMode><DialogFrame title="账户" onClose={close}><button>重试</button></DialogFrame></StrictMode>);
+    expect(push).toHaveBeenCalledTimes(1);
+    const button = screen.getByRole("button", {name:"重试"});
+    button.focus();
+    frame.rerender(<StrictMode><DialogFrame title="账户" onClose={close}><p>加载中…</p></DialogFrame></StrictMode>);
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyDown(document.activeElement!, {key:"Escape"});
+    expect(close).toHaveBeenCalledOnce();
+  } finally { document.body.classList.remove("qt-mobile-runtime"); }
+});
+
+it("弹窗正文重试失败不叠加 Android 返回历史，返回仍只关闭本层", async () => {
+  vi.doMock("./components/EditDialog", () => { throw Error("unavailable chunk"); });
+  mockMain(Promise.resolve({platform:"android"}));
+  await mountWindow();
+  fireEvent.click(await screen.findByRole("button", {name:zh["app.addAccount"]}));
+  const frame = screen.getByRole("dialog");
+  const layer = history.state.qtDialogId;
+  const push = vi.spyOn(history, "pushState");
+  fireEvent.click(await within(frame).findByRole("button", {name:"重新加载"}));
+  expect(await within(frame).findByRole("button", {name:"重载窗口"})).toBeTruthy();
+  expect(screen.getByRole("dialog")).toBe(frame);
+  expect(history.state.qtDialogId).toBe(layer);
+  expect(push).not.toHaveBeenCalled();
+  history.back();
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
+
+it.each([[null,"en-US","en"],["zh","en-US","zh-CN"],["system","zh-TW","zh-CN"]])("首帧语言先读偏好 %s，再按系统 %s 解析", async (setting, system, expected) => {
+  if (setting) localStorage.setItem("quotatray.language", setting);
+  vi.spyOn(navigator, "language", "get").mockReturnValue(system!);
+  document.documentElement.lang = "initial";
+  const render = vi.fn(() => expect(document.documentElement.lang).toBe(expected));
+  vi.doMock("react-dom/client", () => ({default:{createRoot:() => ({render})}}));
+  await import("./main");
+  expect(render).toHaveBeenCalledOnce();
+});
+
+it("再次载入失败提供重载窗口与未保存草稿警告", async () => {
+  const {lazyChunk} = await import("./components/ChunkErrorBoundary");
+  document.documentElement.lang = "en";
+  const load = vi.fn(async (): Promise<() => null> => { throw Error("load failed"); });
+  const Page = lazyChunk(load);
+  render(<Suspense fallback="…"><Page /></Suspense>);
+  const retry = await screen.findByRole("button", {name:"Retry"});
+  fireEvent.click(retry);
+  expect(await screen.findByRole("button", {name:"Reload window"})).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toMatch(/unsaved/i);
+  expect(load).toHaveBeenCalledTimes(2);
 });
 
 it("每次键盘重排立即托管给 Rust，关闭、F5 卸载都不补写或重发关窗", async () => {

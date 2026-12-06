@@ -466,8 +466,10 @@ pub fn rebuild(app: &AppHandle, state: &AppState) {
 /// 配置读盘失败返回 None——调用方应保留既有菜单而非构建空菜单
 /// （读盘失败 ≠ 无供应商，清空会误导用户）。
 fn snapshot_views(state: &AppState) -> Option<(AppConfig, HashMap<String, EntryState>, Settings)> {
-    let cfg = AppConfig::load(&state.paths.config()).ok()?;
-    let results = state.results.read().unwrap().clone();
+    let cfg = state.load_config().ok()?;
+    let results = AppState::matching_results(&cfg, &state.results.read().unwrap())
+        .map(|(id, sample)| (id.clone(), sample.clone()))
+        .collect();
     let settings = state.settings.read().unwrap().clone();
     Some((cfg, results, settings))
 }
@@ -689,7 +691,7 @@ fn set_icon_entry(app: &AppHandle, id: Option<String>) {
         .settings
         .write()
         .unwrap()
-        .save_change(&state.paths.settings(), |s| s.tray_icon_entry_id = id)
+        .save_tray_target(&state.paths.settings(), id)
     {
         eprintln!("图标显示设置写入失败：{e}");
         return;

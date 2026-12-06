@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) mod window_geometry;
 pub use window_geometry::MainWindowState;
 
+type DiskSettings = serde_json::Map<String, serde_json::Value>;
+
 /// 应用设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -332,17 +334,18 @@ impl Settings {
         }
     }
 
-    /// 持有 AppState.settings 写锁调用；只在写盘成功后提交内存。
+    /// 原生菜单只拥有显示目标；成功落盘后才更新本会话的镜像。
     #[cfg(desktop)]
-    pub(crate) fn save_change(
+    pub(crate) fn save_tray_target(
         &mut self,
         path: &Path,
-        edit: impl FnOnce(&mut Self),
+        target: Option<String>,
     ) -> std::io::Result<()> {
-        let mut next = self.clone();
-        edit(&mut next);
-        next.save(path)?;
-        *self = next;
+        self.edit_disk(path, |disk| {
+            disk.insert("tray_icon_entry_id".into(), serde_json::to_value(&target)?);
+            Ok(())
+        })?;
+        self.tray_icon_entry_id = target;
         Ok(())
     }
 
@@ -371,14 +374,30 @@ impl Settings {
             Option<Vec<quota_core::UsageComparisonSeries>>,
         ) -> Option<Vec<quota_core::UsageComparisonSeries>>,
     ) -> std::io::Result<()> {
+        self.edit_series_key(path, |old| {
+            let local = old.map(serde_json::from_value).transpose()?.flatten();
+            Ok(edit(local))
+        })
+    }
+
+    pub(crate) fn replace_comparison_series(
+        &mut self,
+        path: &Path,
+        rows: Option<Vec<quota_core::UsageComparisonSeries>>,
+    ) -> std::io::Result<()> {
+        self.edit_series_key(path, |_| Ok(rows))
+    }
+
+    fn edit_series_key(
+        &mut self,
+        path: &Path,
+        edit: impl FnOnce(
+            Option<serde_json::Value>,
+        ) -> std::io::Result<Option<Vec<quota_core::UsageComparisonSeries>>>,
+    ) -> std::io::Result<()> {
         const KEY: &str = "usage_comparison_series";
         self.usage_comparison_series = self.edit_disk(path, |disk| {
-            let local = disk
-                .remove(KEY)
-                .map(serde_json::from_value)
-                .transpose()?
-                .flatten();
-            let next = edit(local).map(quota_core::sanitize_usage_comparison_series);
+            let next = edit(disk.remove(KEY))?.map(quota_core::sanitize_usage_comparison_series);
             if let Some(rows) = &next {
                 disk.insert(KEY.into(), serde_json::to_value(rows)?);
             }
@@ -402,14 +421,53 @@ impl Settings {
         path: &Path,
         edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> std::io::Result<T>,
     ) -> std::io::Result<T> {
-        let mut disk: serde_json::Map<String, serde_json::Value> = match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.disk_object()?,
-            Err(e) => return Err(e),
-        };
+        let mut disk = self.read_object(path)?;
         let result = edit(&mut disk)?;
         save_json(path, &disk)?;
         Ok(result)
+    }
+
+    fn read_object(&self, path: &Path) -> std::io::Result<DiskSettings> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.disk_object(),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 写设置前读取原对象；将被整体替换的旧组合不参与类型解析。
+    pub(crate) fn for_edit(
+        &self,
+        path: &Path,
+        replaces_series: bool,
+    ) -> std::io::Result<(Self, DiskSettings)> {
+        let mut disk = self.read_object(path)?;
+        if replaces_series {
+            disk.remove("usage_comparison_series");
+        }
+        let mut value = serde_json::Value::Object(disk);
+        migrate_legacy_low_balance_threshold(&mut value);
+        let settings = Self::deserialize(&value)?;
+        let serde_json::Value::Object(disk) = value else {
+            unreachable!()
+        };
+        Ok((settings, disk))
+    }
+
+    pub(crate) fn save_merged(&self, path: &Path, mut disk: DiskSettings) -> std::io::Result<()> {
+        // 这两项允许缺键；不能把较早的可选值遗留在合并结果里。
+        disk.remove("usage_comparison_series");
+        disk.remove("main_window_state");
+        disk.extend(self.disk_object()?);
+        save_json(path, &disk)
+    }
+
+    pub(crate) fn rollback_autostart(&mut self, path: &Path, old: bool) -> std::io::Result<()> {
+        self.autostart = old;
+        self.edit_disk(path, |disk| {
+            disk.insert("autostart".into(), old.into());
+            Ok(())
+        })
     }
 
     // IPC 仍返回可空字段；磁盘上未初始化的组合必须缺键，供旧版 CLI 读取。
@@ -421,6 +479,7 @@ impl Settings {
         Ok(disk)
     }
 
+    #[cfg(test)]
     pub fn save(&self, path: &Path) -> Result<(), std::io::Error> {
         save_json(path, &self.disk_object()?)
     }
@@ -568,6 +627,29 @@ mod tests {
     }
 
     /// 契约：保存后加载 roundtrip 无损（含 M4 字段）。
+    #[cfg(desktop)]
+    #[test]
+    fn round4_tray_target_changes_only_its_own_json_key() {
+        let path = temp_path("r4-tray");
+        let disk = serde_json::json!({"usage_comparison_series":[{"provider_id":"cli","window_key":"w0","color_slot":0}],"foreign":7});
+        std::fs::write(&path, disk.to_string()).unwrap();
+        let mut settings = Settings::default();
+        settings
+            .save_tray_target(&path, Some("next".into()))
+            .unwrap();
+        let mut next: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            next.as_object_mut().unwrap().remove("tray_icon_entry_id"),
+            Some("next".into())
+        );
+        assert_eq!(next, disk);
+        std::fs::write(&path, "{").unwrap();
+        assert!(settings.save_tray_target(&path, None).is_err());
+        assert_eq!(settings.tray_icon_entry_id.as_deref(), Some("next"));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn save_load_roundtrip() {
         let path = temp_path("roundtrip");

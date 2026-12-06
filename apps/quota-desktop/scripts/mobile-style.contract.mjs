@@ -59,6 +59,14 @@ test("Android 控制台直达为 trailing 文字按钮且满足 44px 命中区�
   );
 });
 
+test("分块失败的重试与重载按钮均满足 44×44px（T-010）", async () => {
+  const boundary = await readFile(new URL("../src/components/ChunkErrorBoundary.tsx", import.meta.url), "utf8");
+  assert.match(boundary, /qt-chunk-error/);
+  const rule = css.match(/body\.qt-mobile-runtime \.qt-chunk-error button\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(rule, /min-width:\s*44px;/);
+  assert.match(rule, /min-height:\s*44px;/);
+});
+
 test("Android 更新页主行动按钮满足 44px 命中区（T-010）", () => {
   // 检测/下载/安装是更新页唯一主行动（对话框 footer 外），2026-08-29
   // 审查修复补齐；与 dialog-footer 的 44px 同口径

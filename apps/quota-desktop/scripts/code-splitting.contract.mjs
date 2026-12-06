@@ -8,7 +8,7 @@ const dist = new URL("../dist/", import.meta.url);
 const report = process.env.QUOTA_BUNDLE_REPORT ?? new URL("../node_modules/.vite/quota-bundle.json", import.meta.url);
 const { hoverModules, chunks } = JSON.parse(await readFile(report, "utf8"));
 const byFile = new Map(chunks.map((chunk) => [chunk.name, chunk]));
-const editor = /\/node_modules\/(?:@uiw\/react-codemirror|@codemirror\/(?:lang-javascript|lang-json))\//;
+const editor = /\/node_modules\/(?:@uiw\/react-codemirror|@codemirror\/[^/]+)\//;
 const isHeavy = (id) => editor.test(id) || /\/(?:UsageStatsPage|EditDialog|SettingsDialog|AvatarDialog|GuideViewer)\.tsx$|\/docs\/guide\/.*\.md/.test(id);
 
 function closure(...roots) {
@@ -46,6 +46,8 @@ test("磁盘产物按入口和功能拆包；冷启动的全部同步块不含�
     const bytes = files.reduce((sum, name) => sum + byFile.get(name).bytes, 0);
     console.log(`${page} 首屏 JS：${bytes} B（${files.join("、")}）`);
   }
-  assert.deepEqual(modules(closure(dynamicEntry("EditDialog"))).filter((id) => editor.test(id)), [],
+  const editFiles = closure(dynamicEntry("EditDialog"));
+  assert.ok(!editFiles.includes(dynamicEntry("GuideViewer")), "普通编辑表单不应同步加载配置指引正文");
+  assert.deepEqual(modules(editFiles).filter((id) => editor.test(id)), [],
     "打开普通账户编辑表单不应加载代码编辑器");
 });

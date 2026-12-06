@@ -9,8 +9,7 @@
 
 ## 阶梯一：按需加载界面，隐藏时减少开销
 
-主窗口与悬停面板按路由拆包；`UsageStatsPage` 随统计页签加载，`EditDialog`
-（含 CodeMirror）、`SettingsDialog`、`AvatarDialog` 和 `GuideViewer` 随弹窗加载。
+主窗口与悬停面板按路由拆包；`UsageStatsPage` 随统计页签加载，`EditDialog`、`SettingsDialog`、`AvatarDialog` 和 `GuideViewer` 正文按需加载。普通编辑表单不加载 CodeMirror 或配置指引正文；仅代码子页加载编辑器。
 隐藏时暂停界面时钟与非必要的订阅，再显示时校准。
 
 Windows 的 `webview_memory` 用 `ICoreWebView2Controller::SetIsVisible` 同步显隐。
@@ -33,7 +32,9 @@ Android 仍由 React Query 做前台轮询、WorkManager 做后台刷新。
 
 `main_window.rs` 在手动启动或便携首启待确认时创建主窗，正常 `--autostart` 不建主窗。
 关闭正常主窗即释放其 WebView2；`RunEvent::ExitRequested` 拦截最后一窗关闭触发的隐式退出。
-只有托盘「退出」、启动更新安装包、取消或关闭便携首启确认页才走统一入口 `request_app_exit`。
+托盘「退出」和启动更新安装包走统一出口。便携首启分三态：待确认时取消或关窗即退出；
+初始化中关窗只标记窗口已关，成功后驻留托盘，失败且未重开则退出；就绪后关窗只释放 WebView。
+若便携主密钥与应用状态已就位、托盘却装配失败，不在原进程重试：窗口还在则提示错误后退出，已关则直接退出。
 
 跨上下文的建窗请求（悬停面板「打开主窗口」、单实例 `WM_COPYDATA` 回调）一律异步投递到
 主线程，待原回调退栈才建窗，避免在 Windows 同步 IPC 栈内创建 WebView2 时死锁。
@@ -54,9 +55,10 @@ Android 仍由 React Query 做前台轮询、WorkManager 做后台刷新。
 
 - **冷启动**：指针进入托盘区满 120 ms 后才开始建窗。若系统光标位置可读，到点时与显示前均复核光标
   是否仍在托盘区；即使 `tray-icon` 漏发 `Leave`，也能拦住已掠过图标的请求。
-- **复用与回收**：隐藏后先用 `TrySuspend` 降低占用。再次悬停直接复用（0 ms 防抖），
-  取消这次回收；连续隐藏满 5 分钟才调用 `destroy()`。时长内置，仅留
-  `QUOTA_HOVER_IDLE_DESTROY_MS` 环境变量供测试覆盖。
+- **复用与回收**：Windows 隐藏满 400 ms 后调低内存目标并尝试 `TrySuspend`；连续隐藏满 5 分钟才销毁。
+  面板手动刷新在途时，两项均延后。刷新结束且仍隐藏，则从原隐藏时刻补算各自剩余时间，
+  已过期的立即复核执行。再次悬停取消回收并直接复用，不等冷启动防抖。
+  `QUOTA_HOVER_IDLE_DESTROY_MS` 可覆盖保活时长。
 
 Windows 托盘常驻的稳态要求：正常 `--autostart` 后尚未开窗，或主窗已关闭且悬停面板
 已回收时，本应用的 `msedgewebview2.exe` 为 0 个、WebView2 私有工作集为 0 MB。
@@ -64,7 +66,7 @@ Windows 托盘常驻的稳态要求：正常 `--autostart` 后尚未开窗，或
 
 两窗冷启动都不闪白：建窗时以当前主题的 `--qt-shell` 对应色设置原生底色，同时在 URL
 中传入 `theme`；主窗另传 `tab`，悬停面板另传 `mode`、`compact`。外部入口 `main.tsx`
-在首次渲染前同步设置 `.dark`，按对应布局显示
+在首次渲染前同步设置 `.dark` 与页面语言，按对应布局显示
 [T-019 闪光骨架屏](../../.agents/skills/frontend-style-spec/references/common-ui/skeleton.md)。
 数据就绪后淡入真实内容；`prefers-reduced-motion: reduce` 下骨架静止，内容直接出现。
 

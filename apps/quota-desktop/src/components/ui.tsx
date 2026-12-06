@@ -1,5 +1,5 @@
 import { Check, X, type LucideIcon } from "lucide-react";
-import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { parseInlineMd } from "./inlineMd";
 import { shouldCloseDialogOnPop } from "../runtimeView";
@@ -213,55 +213,69 @@ export function MenuItem({
   );
 }
 
-export function DialogShell({
-  title,
-  description,
-  onClose,
-  children,
-  footer,
-  size = "md",
-  closeLabel = "Close",
-  className = "",
-  backdropClassName = "",
-  closeOnBackdrop = false,
-}: {
+function topDialog() {
+  const layers = document.querySelectorAll(".qt-dialog[role=dialog]");
+  return layers[layers.length - 1];
+}
+
+type DialogFrameProps = {
   title: string;
   description?: string;
   onClose: () => void;
   children: ReactNode;
-  footer: ReactNode;
   size?: "sm" | "md" | "lg";
   closeLabel?: string;
   className?: string;
   backdropClassName?: string;
   closeOnBackdrop?: boolean;
-}) {
+};
+
+export function DialogBody({ children, footer }: { children: ReactNode; footer?: ReactNode }) {
+  return <>
+    <div className="qt-dialog-body">{children}</div>
+    {footer != null && <footer className="qt-dialog-footer">{footer}</footer>}
+  </>;
+}
+
+export function DialogShell({ children, footer, ...frame }: DialogFrameProps & { footer: ReactNode }) {
+  return <DialogFrame {...frame}><DialogBody footer={footer}>{children}</DialogBody></DialogFrame>;
+}
+
+/** 遮罩、焦点、返回历史和关闭入口同生共灭；懒加载只替换 children。 */
+export function DialogFrame({
+  title, description, onClose, children, size = "md", closeLabel = "Close",
+  className = "", backdropClassName = "", closeOnBackdrop = false,
+}: DialogFrameProps) {
   const dialogRef = useRef<HTMLElement>(null);
   const onCloseRef = useRef(onClose);
   const historyIdRef = useRef(`qt-dialog-${crypto.randomUUID()}`);
-  useEffect(() => {
+  useLayoutEffect(() => {
     onCloseRef.current = onClose;
   }, [onClose]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!document.body.classList.contains("qt-mobile-runtime")) return;
+    const dialog = dialogRef.current;
     const dialogId = historyIdRef.current;
     const previous =
       typeof window.history.state === "object" && window.history.state != null
         ? window.history.state
         : {};
-    window.history.pushState({ ...previous, qtDialogId: dialogId }, "");
+    if (previous.qtDialogId !== dialogId) window.history.pushState({ ...previous, qtDialogId: dialogId }, "");
     const onPopState = (event: PopStateEvent) => {
       const nextDialogId =
         typeof event.state?.qtDialogId === "string" ? event.state.qtDialogId : null;
-      if (shouldCloseDialogOnPop(dialogId, nextDialogId)) onCloseRef.current();
+      if (topDialog() === dialog && shouldCloseDialogOnPop(dialogId, nextDialogId)) onCloseRef.current();
     };
     window.addEventListener("popstate", onPopState);
     return () => {
       window.removeEventListener("popstate", onPopState);
-      if (window.history.state?.qtDialogId === dialogId) window.history.back();
+      // StrictMode 会重演 effect，但不会移除 DOM。只在真正关窗后归还这一层。
+      queueMicrotask(() => {
+        if (!dialog?.isConnected && window.history.state?.qtDialogId === dialogId) window.history.back();
+      });
     };
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
     const previouslyFocused = document.activeElement as HTMLElement | null;
@@ -280,6 +294,7 @@ export function DialogShell({
     (focusable()[0] ?? dialog).focus();
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || topDialog() !== dialog) return;
       if (event.key === "Escape") {
         event.preventDefault();
         onCloseRef.current();
@@ -294,7 +309,10 @@ export function DialogShell({
       }
       const first = items[0];
       const last = items[items.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
+      if (!dialog.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && document.activeElement === last) {
@@ -302,11 +320,10 @@ export function DialogShell({
         first.focus();
       }
     };
-    // 监听挂在弹窗根元素而非 document：焦点已被圈在弹窗内，事件必然
-    // 冒泡经过此处；嵌套二级弹窗持有焦点时，下层弹窗不会收到 Esc/Tab
-    dialog.addEventListener("keydown", onKeyDown);
+    // 重试时当前按钮可能卸载、焦点回到 body。只由最上层接管 Esc/Tab。
+    document.addEventListener("keydown", onKeyDown);
     return () => {
-      dialog.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("keydown", onKeyDown);
       previouslyFocused?.focus();
     };
   }, []);
@@ -333,8 +350,7 @@ export function DialogShell({
           </div>
           <IconButton icon={X} label={closeLabel} onClick={onClose} />
         </header>
-        <div className="qt-dialog-body">{children}</div>
-        <footer className="qt-dialog-footer">{footer}</footer>
+        {children}
       </section>
     </div>,
     document.body,

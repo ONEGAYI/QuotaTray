@@ -473,6 +473,7 @@ body.qt-mobile-runtime .qt-usage-marker-readout { min-height: 112px; }
 .qt-loading-card, .qt-empty-state { border: 1px dashed var(--qt-border-strong); border-radius: var(--qt-radius-lg); padding: 34px; background: color-mix(in srgb, var(--qt-surface) 78%, transparent); color: var(--qt-text-soft); text-align: center; }
 .qt-empty-state p { margin: 0; color: var(--qt-text); font-weight: 600; }
 .qt-empty-state span { display: block; margin-top: 5px; font-size: 12px; }
+.qt-chunk-error { display: grid; justify-items: start; gap: 8px; }
 .qt-inline-error { border-radius: var(--qt-radius-md); padding: 11px 13px; background: var(--qt-danger-soft); color: var(--qt-danger); }
 .qt-error-detail-icon { position: relative; display: inline-flex; align-items: center; vertical-align: -2px; padding: 4px; margin-left: 2px; cursor: help; opacity: .85; }
 /* 更新错误详情 disclosure（移动端，T-010）：悬停气泡被 body.qt-mobile-runtime
@@ -1619,6 +1620,11 @@ body.qt-mobile-runtime .qt-dialog-footer { min-height: calc(60px + env(safe-area
 body.qt-mobile-runtime .qt-dialog-footer .qt-btn { min-height: 44px; }
 /* 更新页主行动（检测/下载/安装）移动端首次可达（2026-08-29 更新链），
    命中区按 T-010 补 44px（对话框内除 footer 外唯一主按钮） */
+body.qt-mobile-runtime .qt-chunk-error button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 body.qt-mobile-runtime .qt-update-status .qt-btn { min-height: 44px; }
 body.qt-mobile-runtime .qt-dialog-settings { height: 100dvh; }
 body.qt-mobile-runtime .qt-dialog-edit { height: 100dvh; }
