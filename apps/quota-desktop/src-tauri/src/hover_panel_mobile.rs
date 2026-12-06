@@ -22,6 +22,11 @@ pub fn set_hover_panel_pointer_inside(_app: tauri::AppHandle, inside: bool) {
 pub fn hide_hover_panel(_app: tauri::AppHandle) {}
 
 #[tauri::command]
+pub fn set_hover_panel_busy(_app: tauri::AppHandle, busy: bool) {
+    let _ = busy;
+}
+
+#[tauri::command]
 pub fn open_main_window(app: tauri::AppHandle) {
     use tauri::Manager;
     if let Some(window) = app.get_webview_window("main") {

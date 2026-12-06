@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// 冷启动用真实账户/设置查询和可控 IPC；静态渲染契约预填相同的查询缓存。
+// 冷启动用真实账户、设置、快照查询和可控 IPC；静态渲染契约预填相同的查询缓存。
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -7,13 +7,15 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { en } from "../i18n/en";
 import { zh } from "../i18n/zh";
-import type { ProviderEntry, SnapshotEntry, UsageData } from "../types";
+import type { ProviderEntry, QueryOutcome, SnapshotEntry, UsageData } from "../types";
 import HoverPanel from "./HoverPanel";
 
 const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 const ipc = vi.hoisted(() => ({
   listProviders: vi.fn(),
   getSettings: vi.fn(),
+  getSnapshots: vi.fn(),
+  setHoverPanelBusy: vi.fn(async () => {}),
   hideHoverPanel: vi.fn(),
   setHoverPanelPointerInside: vi.fn(),
 }));
@@ -22,6 +24,7 @@ const ipc = vi.hoisted(() => ({
 const ctx = vi.hoisted(() => ({
   lang: "zh" as "zh" | "en",
   snapshots: {} as Record<string, SnapshotEntry>,
+  states: {} as Record<string, QueryOutcome>,
   providers: [] as ProviderEntry[],
   mode: "single" as "multi" | "single",
   trayIconEntryId: null as string | null,
@@ -56,9 +59,8 @@ vi.mock("../queries", async (importOriginal) => ({
   useRefreshNow: () => {},
   useHoverPanelShown: () => {},
   useHoverPanelHidden: () => {},
-  useSnapshots: () => ({ data: ctx.snapshots }),
   useNativeMetas: () => ({ data: undefined }),
-  useProviderStates: () => ({ data: undefined, isFetching: false }),
+  useProviderStates: () => ({ data: ctx.states, isFetching: false }),
   usePeakFlipTick: () => Date.UTC(2026, 8, 26),
 }));
 
@@ -78,6 +80,7 @@ beforeEach(() => {
   ctx.trayIconEntryId = null;
   ctx.providers = [provider("p1", "账户")];
   ctx.snapshots = {};
+  ctx.states = {};
 });
 afterEach(() => {
   cleanup();
@@ -97,6 +100,7 @@ function settingsData() {
 }
 
 function renderCachedPanel(): string {
+  client.setQueryData(["snapshots"], ctx.snapshots);
   client.setQueryData(["providers"], ctx.providers);
   client.setQueryData(["settings"], settingsData());
   return renderToStaticMarkup(<HoverPanel />);
@@ -121,16 +125,17 @@ function mountPending(search: string) {
   window.history.replaceState(null, "", search);
   const providers = deferred<ProviderEntry[]>();
   const settings = deferred<ReturnType<typeof settingsData>>();
+  const snapshots = deferred<Record<string, SnapshotEntry>>();
   ipc.listProviders.mockReturnValue(providers.promise);
   ipc.getSettings.mockReturnValue(settings.promise);
-  const { container } = render(<HoverPanel />);
-  return { container, providers, settings };
+  ipc.getSnapshots.mockReturnValue(snapshots.promise);
+  return { ...render(<HoverPanel />), providers, settings, snapshots };
 }
 
 describe("悬停面板冷启动", () => {
-  it("多账户骨架等两项请求都返回后才淡入真实列表", async () => {
+  it("账户和设置先返回时保留骨架，首份快照到达后直接显示余额", async () => {
     ctx.mode = "multi";
-    const { providers, settings } = mountPending("?view=tray-hover&mode=multi");
+    const { providers, settings, snapshots, rerender } = mountPending("?view=tray-hover&mode=multi");
     const skeleton = screen.getByRole("status", { busy: true });
     expect(skeleton.querySelectorAll(".qt-hover-row").length).toBeGreaterThan(1);
     expect(skeleton.closest(".qt-skeleton-reveal")).toBeNull();
@@ -139,8 +144,13 @@ describe("悬停面板冷启动", () => {
     expect(screen.getByRole("status", { busy: true })).toBe(skeleton);
     expect(screen.queryByText("测试账户")).toBeNull();
     await act(async () => settings.resolve(settingsData()));
+    rerender(<HoverPanel />);
+    expect(screen.getByRole("status", { busy: true })).toBe(skeleton);
+    expect(screen.queryByText("测试账户")).toBeNull();
+    await act(async () => snapshots.resolve({ p1: { data: [{ remaining: 62.97, unit: "CNY" }], at: Date.now() } }));
     const list = await screen.findByRole("group", { name: zh["hover.accounts"] });
     expect(within(list).getByRole("button", { name: /测试账户/ })).toBeTruthy();
+    expect(list.textContent).toContain("62.97");
     expect(list.closest(".qt-skeleton-reveal")).not.toBeNull();
     expect(screen.queryByRole("status", { busy: true })).toBeNull();
 
@@ -150,6 +160,22 @@ describe("悬停面板冷启动", () => {
     await act(async () => { void client.resetQueries({ queryKey: ["providers"] }); });
     expect(await screen.findByText(zh["hover.noEnabled"])).toBeTruthy();
     expect(screen.queryByRole("status", { busy: true })).toBeNull();
+  });
+
+  it("快照慢于实时数据时直接显示目标账户；别的账户先返回不能撤掉单账户骨架", async () => {
+    const outcome = { ok: true, data: [{ remaining: 31.45, unit: "CNY" }], at: Date.now(), error: null };
+    ctx.states = { other: outcome };
+    const { providers, settings, rerender, container } = mountPending("?view=tray-hover&mode=single");
+    await act(async () => {
+      providers.resolve(ctx.providers);
+      settings.resolve(settingsData());
+    });
+    rerender(<HoverPanel />);
+    expect(screen.getByRole("status", { busy: true })).toBeTruthy();
+    ctx.states.p1 = outcome;
+    rerender(<HoverPanel />);
+    expect(screen.queryByRole("status", { busy: true })).toBeNull();
+    expect(container.querySelector(".qt-hover-hero")?.textContent).toContain("31.45");
   });
 
   it("单账户紧凑提示在正常窗口高度也生效；等待期间指针进出与 Esc 仍通知后端", () => {
@@ -181,6 +207,7 @@ describe("悬停面板冷启动", () => {
   it("缓存已就绪时后台重取保留账户，不出骨架也不播放首屏淡入", () => {
     ctx.mode = "multi";
     client.setQueryData(["providers"], [provider("p1", "已缓存账户")]);
+    client.setQueryData(["snapshots"], ctx.snapshots);
     client.setQueryData(["settings"], settingsData());
     const { container } = mountPending("?view=tray-hover&mode=single");
     expect(ipc.listProviders).toHaveBeenCalledOnce();

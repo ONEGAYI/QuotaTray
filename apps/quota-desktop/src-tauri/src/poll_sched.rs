@@ -1,7 +1,7 @@
 //! 每个启用条目独占一个等待循环。控制句柄只传递最新计划，不积压到点或刷新请求。
 #![cfg_attr(not(any(desktop, test)), allow(dead_code))]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -172,10 +172,31 @@ impl PollScheduler {
         }
     }
 
-    fn refresh_all(&self) {
-        for tx in self.entries.lock().unwrap().values() {
-            tx.send_modify(|plan| plan.finished = None);
+    /// 调用者持配置写锁。先唤醒保留的任务并移除停用项，再为缺少的条目安排首查。
+    fn refresh_from_disk(
+        &self,
+        path: &std::path::Path,
+        mut start: impl FnMut(&str),
+    ) -> Result<(), quota_core::config::ConfigError> {
+        let cfg = quota_core::AppConfig::load(path)?;
+        let mut missing: HashSet<_> = cfg
+            .providers
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.id.as_str())
+            .collect();
+        self.entries.lock().unwrap().retain(|id, tx| {
+            let keep = missing.remove(id.as_str());
+            if keep {
+                tx.send_modify(|plan| plan.finished = None);
+            }
+            keep
+        });
+        // 不持 entries 锁调用 start（sync_entry 自己会加锁）。新任务自带一次首查。
+        for id in missing {
+            start(id);
         }
+        Ok(())
     }
 }
 
@@ -228,7 +249,17 @@ mod desktop {
     }
 
     pub(crate) fn refresh_all_now(app: &AppHandle) {
-        app.state::<AppState>().poll_scheduler.refresh_all();
+        let state = app.state::<AppState>();
+        let result = state.commit_guard.with_config_write(|| {
+            state
+                .poll_scheduler
+                .refresh_from_disk(&state.paths.config(), |id| {
+                    sync_entry(app, &state, id, true, false)
+                })
+        });
+        if let Err(e) = result {
+            log::warn!("立即刷新读取轮询配置失败：{e}");
+        }
     }
 }
 
@@ -264,6 +295,69 @@ mod tests {
         tokio::task::yield_now().await;
         advance(Duration::from_secs(seconds)).await;
         tokio::task::yield_now().await;
+    }
+
+    fn write_config(path: &std::path::Path, entries: &[(&str, bool)]) {
+        let providers: Vec<_> = entries.iter().map(|(id, enabled)| serde_json::json!({
+            "id": id, "name": id, "kind": {"type": "native", "provider": "deepseek"}, "enabled": enabled
+        })).collect();
+        std::fs::write(
+            path,
+            serde_json::json!({ "providers": providers }).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tray_refresh_reconciles_disk_without_restarting_or_double_querying() {
+        let path = std::env::temp_dir().join(format!("quota-poll-{}.json", uuid::Uuid::new_v4()));
+        let s = PollScheduler::default();
+        let counts = ["keep", "disabled", "removed", "enabled", "new"]
+            .map(|id| (id, Arc::new(AtomicUsize::new(0))))
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let refresh =
+            || s.refresh_from_disk(&path, |id| plan(&s, id, true, false, 1, 1, &counts[id]));
+        let calls = || {
+            ["keep", "disabled", "removed", "enabled", "new"]
+                .map(|id| counts[id].load(Ordering::SeqCst))
+        };
+        write_config(
+            &path,
+            &[
+                ("keep", true),
+                ("disabled", true),
+                ("removed", true),
+                ("enabled", false),
+            ],
+        );
+        refresh().unwrap();
+        step(1).await;
+        assert_eq!(calls(), [1, 1, 1, 0, 0]);
+        let original = s.completion("keep").unwrap();
+
+        write_config(
+            &path,
+            &[
+                ("new", true),
+                ("enabled", true),
+                ("keep", true),
+                ("disabled", false),
+            ],
+        );
+        refresh().unwrap();
+        step(1).await;
+        assert_eq!(calls(), [2, 1, 1, 1, 1]);
+        assert!(original.finish(), "未删的条目应沿用原任务，而不是清表重建");
+        step(59).await;
+        assert_eq!(calls(), [2, 1, 1, 1, 1]);
+        step(1).await;
+        assert_eq!(calls(), [3, 1, 1, 2, 2], "只有磁盘中仍启用的条目持续轮询");
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(refresh().is_err());
+        assert!(s.completion("new").is_some(), "读坏配置不能清掉已有任务");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -318,6 +412,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn interval_changes_and_immediate_refresh_use_latest_completion() {
         let s = PollScheduler::default();
+        let path = std::env::temp_dir().join(format!("quota-poll-{}.json", uuid::Uuid::new_v4()));
+        write_config(&path, &[("甲", true)]);
+        let refresh = || {
+            s.refresh_from_disk(&path, |_| panic!("不应重建已有任务"))
+                .unwrap()
+        };
         let n = Arc::new(AtomicUsize::new(0));
         plan(&s, "甲", true, false, 2, 10, &n);
         step(10).await;
@@ -328,17 +428,18 @@ mod tests {
         step(1).await;
         assert_eq!(n.load(Ordering::SeqCst), 2);
         s.set_interval(3);
-        s.refresh_all();
+        refresh();
         step(10).await;
         step(61).await;
         assert_eq!(n.load(Ordering::SeqCst), 2);
-        s.refresh_all();
+        refresh();
         step(10).await;
         assert_eq!(n.load(Ordering::SeqCst), 3);
         step(179).await;
         assert_eq!(n.load(Ordering::SeqCst), 3);
         step(1).await;
         assert_eq!(n.load(Ordering::SeqCst), 4);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test(start_paused = true)]

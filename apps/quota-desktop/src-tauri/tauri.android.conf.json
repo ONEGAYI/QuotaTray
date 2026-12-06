@@ -9,6 +9,7 @@
     "windows": [
       {
         "label": "main",
+        "url": "index.html?platform=android",
         "title": "QuotaTray"
       }
     ]

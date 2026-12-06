@@ -1,4 +1,7 @@
+import type { RuntimePlatform } from "../runtimeView";
+
 export type BootSurfaceHints = {
+  platform: RuntimePlatform;
   theme: "light" | "dark" | null;
   mode: "multi" | "single";
   compact: boolean;
@@ -9,7 +12,10 @@ export function parseBootSurfaceHints(search: string): BootSurfaceHints {
   const params = new URLSearchParams(search);
   const theme = params.get("theme");
   const compact = params.get("compact");
+  const platform = params.get("platform");
+  const android = platform === "android" || (platform === null && typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent));
   return {
+    platform: android ? "android" : "desktop",
     theme: theme === "light" || theme === "dark" ? theme : null,
     mode: params.get("mode") === "single" ? "single" : "multi",
     compact: compact === "1" || compact === "true",
@@ -115,26 +121,33 @@ export function UsageChartSkeleton() {
   );
 }
 
-export function MainWindowSkeleton({ tab = "accounts" }: Partial<Pick<BootSurfaceHints, "tab">>) {
+export function MainWindowSkeleton({
+  tab = "accounts", platform = "desktop",
+}: Partial<Pick<BootSurfaceHints, "tab" | "platform">>) {
+  const mobile = platform === "android";
   return (
-    <div className="qt-skeleton-main qt-app-shell" role="status" aria-label="QuotaTray" aria-busy="true">
-      <div className="qt-titlebar">
+    <div className={`qt-skeleton-main qt-app-shell ${mobile ? "is-mobile" : "is-desktop"}`} role="status" aria-label="QuotaTray" aria-busy="true">
+      {mobile ? <div className="qt-mobile-topbar">
+        <div className="qt-mobile-brand"><Block shape="mark" /><Block /></div>
+        <div className="qt-mobile-topbar-actions"><Block shape="icon" /><Block shape="icon" /><Block shape="icon" /></div>
+      </div> : <div className="qt-titlebar">
         <div className="qt-titlebar-drag"><Block shape="mark" /><Block /></div>
         <div className="qt-titlebar-actions"><Block shape="icon" /><Block shape="icon" /><Block shape="icon" /></div>
-      </div>
+      </div>}
       <div className="qt-main-content">
         <div className="qt-page-heading">
           <div className="qt-skeleton-stack">
-            <div className="qt-page-tabs">
+            {!mobile && <div className="qt-page-tabs">
               <Block shape={tab === "accounts" ? "tab-active" : "tab"} />
               <Block shape={tab === "usage" ? "tab-active" : "tab"} />
-            </div>
+            </div>}
             <Block shape="caption" />
           </div>
-          <div className="qt-page-actions"><Block shape="button" /><Block shape="button" /></div>
+          {!mobile && <div className="qt-page-actions"><Block shape="button" /><Block shape="button" /></div>}
         </div>
         {tab === "accounts" ? <AccountCardsSkeleton /> : <UsageChartSkeleton />}
       </div>
+      {mobile && <div className="qt-mobile-bottom-nav"><Block shape="tab" /><Block shape="tab" /></div>}
     </div>
   );
 }

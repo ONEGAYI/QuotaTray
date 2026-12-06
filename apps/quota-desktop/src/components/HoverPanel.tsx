@@ -529,16 +529,6 @@ function HoverPanelInner() {
   const { lang, t } = useLang();
   const providers = useProviders();
   const settings = useSettings();
-  const waitingForBootData = shouldShowHoverSkeleton(providers, settings);
-  const [bootHints, setBootHints] = useState(() =>
-    waitingForBootData ? parseBootSurfaceHints(window.location.search) : null,
-  );
-  // 只给真正展示过骨架的面板淡入。首轮结束即丢弃提示，后续重取不再回到骨架。
-  const [revealContent] = useState(bootHints !== null);
-  useEffect(() => {
-    if (!waitingForBootData) setBootHints(null);
-  }, [waitingForBootData]);
-  const showSkeleton = bootHints !== null && waitingForBootData;
   const snapshots = useSnapshots();
   const states = useProviderStates(subscribed);
   const nativeMetas = useNativeMetas();
@@ -723,6 +713,19 @@ function HoverPanelInner() {
     panelProviders,
     settings.data?.tray_icon_entry_id ?? null,
   );
+  const hasLiveData = mode === "single"
+    ? entry !== null && states.data?.[entry.id] != null
+    : enabledProviders.some((p) => states.data?.[p.id] != null);
+  const waitingForBootData = shouldShowHoverSkeleton(providers, settings, snapshots, hasLiveData);
+  const [bootHints, setBootHints] = useState(() =>
+    waitingForBootData ? parseBootSurfaceHints(window.location.search) : null,
+  );
+  // 只给真正展示过骨架的面板淡入。首轮结束即丢弃提示，后续重取不再回到骨架。
+  const [revealContent] = useState(bootHints !== null);
+  useEffect(() => {
+    if (!waitingForBootData) setBootHints(null);
+  }, [waitingForBootData]);
+  const showSkeleton = bootHints !== null && waitingForBootData;
   // 单次刷新失败的归属：只有失败请求就是当前抽屉账户时才进详情，
   // 否则挂到该账户名下的列表错误。单账户模式下详情即当前账户。
   const applyRefreshFailure = useCallback(
@@ -845,6 +848,9 @@ function HoverPanelInner() {
   });
 
   const refreshBusy = refreshAll.isPending || refreshOne.isPending;
+  useEffect(() => {
+    void api.setHoverPanelBusy(refreshBusy).catch((e) => console.warn("同步悬停面板刷新状态失败：", e));
+  }, [refreshBusy]);
   const refresh = () => {
     setActionError(null);
     setBatchFailure(null);

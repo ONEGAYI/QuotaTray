@@ -30,7 +30,7 @@ import {
 import type { ProviderEntry } from "./types";
 import { Button } from "./components/ui";
 import { initialMainPanelState, reduceMainPanelTransition, type MainPanel } from "./mainPanelView";
-import { useCardDragSort } from "./useCardDragSort";
+import { useCardDragSort, usePersistCardOrder } from "./useCardDragSort";
 import { runtimeUiPolicy, type RuntimePlatform } from "./runtimeView";
 
 const queryClient = new QueryClient();
@@ -122,8 +122,15 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
   // 落库尾随合并：乐观更新即时生效，后端写盘按 300ms 合并——键盘长按
   // 调序（系统按键重复 ~30 次/秒）不再每次 keydown 都触发全量 config
   // 保存 + 托盘重建；快速连续拖拽同理。最后一次的顺序即最终落库序。
-  const persistReorderRef = useRef(0);
-  useEffect(() => () => window.clearTimeout(persistReorderRef.current), []);
+  const persistOrder = useCallback((ids: string[]) => {
+    // 防抖期间 GUI / CLI 导入可能已替换顺序；只提交仍与当前缓存一致的乐观结果。
+    const current = qc.getQueryData<ProviderEntry[]>(["providers"]);
+    if (current?.length !== ids.length || !current.every((entry, i) => entry.id === ids[i])) return;
+    return api.reorderProviders(ids).catch(() => {
+      void qc.invalidateQueries({ queryKey: ["providers"] });
+    });
+  }, [qc]);
+  const scheduleOrder = usePersistCardOrder(persistOrder, !runtime.mobile && providerIds.length > 1);
   const commitDragOrder = useCallback(
     (orderedIds: string[]) => {
       const current = providers.data;
@@ -136,25 +143,9 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
         .filter((entry): entry is ProviderEntry => entry != null);
       if (reordered.length !== orderedIds.length) return;
       qc.setQueryData(["providers"], reordered);
-      window.clearTimeout(persistReorderRef.current);
-      persistReorderRef.current = window.setTimeout(() => {
-        // 落库前核对乐观序仍是当前序：debounce 窗口内列表若被外部替换
-        // （GUI/CLI 导入配置等），闭包里的旧序会覆盖新状态——后端集合
-        // 校验拦不住「集合相同、顺序不同」（典型：重导本机备份包），
-        // 只有此处按序比对才能挡住静默回滚
-        const current = qc.getQueryData<ProviderEntry[]>(["providers"]);
-        const stillCurrent =
-          current != null &&
-          current.length === orderedIds.length &&
-          current.every((entry, index) => entry.id === orderedIds[index]);
-        if (!stillCurrent) return;
-        void api.reorderProviders(orderedIds).catch(() => {
-          // 后端集合失配（如 CLI 同时删卡）：拉取真实状态恢复
-          void qc.invalidateQueries({ queryKey: ["providers"] });
-        });
-      }, 300);
+      scheduleOrder(orderedIds);
     },
-    [providers.data, qc],
+    [providers.data, qc, scheduleOrder],
   );
   const dragSort = useCardDragSort({
     containerRef: listRef,
@@ -181,7 +172,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
   };
 
   return (
-    <div className={`qt-app-shell ${runtime.mobile ? "is-mobile" : "is-desktop qt-skeleton-reveal"}`}>
+    <div className={`qt-app-shell ${runtime.mobile ? "is-mobile" : "is-desktop"}`}>
       {instanceToast > 0 && (
         <div className="qt-toast" role="status">{t("app.instanceRunning")}</div>
       )}
@@ -249,7 +240,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
           }}
         >
           {/* 切页保留卡片展开状态；Android 卡片同时持有前台轮询。 */}
-          <div className="qt-panel-page" hidden={mainPanel.visible !== "accounts"}>
+          <div className={`qt-panel-page${!runtime.mobile && providers.data != null ? " qt-skeleton-reveal" : ""}`} hidden={mainPanel.visible !== "accounts"}>
             {providers.isLoading && providers.data == null && (
               runtime.mobile ? <div className="qt-loading-card">{t("app.loading")}</div>
                 : <div role="status" aria-label={t("app.loading")} aria-busy="true"><AccountCardsSkeleton /></div>
@@ -267,7 +258,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
             )}
             <div
               ref={listRef}
-              className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}${!runtime.mobile && providers.data ? " qt-skeleton-reveal" : ""}`}
+              className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
             >
               {(providers.data ?? []).map((entry) => {
                 const nativeProviderId =
@@ -303,17 +294,17 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
               })}
             </div>
           </div>
-          {mainPanel.visible === "usage" && isPageVisible && (
-            <div className="qt-panel-page">
-              <Suspense fallback={runtime.mobile ? null : <div role="status" aria-label={t("app.loading")} aria-busy="true"><UsageChartSkeleton /></div>}>
+          {mainPanel.visible === "usage" && (runtime.mobile || isPageVisible) && (
+            <Suspense fallback={runtime.mobile ? null : <div className="qt-panel-page" role="status" aria-label={t("app.loading")} aria-busy="true"><UsageChartSkeleton /></div>}>
+              <div className={`qt-panel-page${runtime.mobile ? "" : " qt-skeleton-reveal"}`}>
                 <UsageStatsPage
                   providers={providers.data ?? []}
                   providersLoading={providers.isLoading}
                   providersError={providers.error}
                   mobile={runtime.mobile}
                 />
-              </Suspense>
-            </div>
+              </div>
+            </Suspense>
           )}
         </div>
       </main>
@@ -378,11 +369,11 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
 function BootLayer() {
   const [bootHints] = useState(() => parseBootSurfaceHints(window.location.search));
   const boot = useBootState();
-  if (boot.isLoading) return <MainWindowSkeleton tab={bootHints.tab} />;
+  if (boot.isLoading) return <MainWindowSkeleton tab={bootHints.tab} platform={bootHints.platform} />;
   if (boot.data?.pendingPortableInit) {
     return <PortableInitGate onDone={() => void boot.refetch()} />;
   }
-  return <AppInner platform={boot.data?.platform ?? "desktop"} initialTab={bootHints.tab}
+  return <AppInner platform={boot.data?.platform ?? bootHints.platform} initialTab={bootHints.tab}
     instanceAlreadyRunning={boot.data?.instanceAlreadyRunning} />;
 }
 

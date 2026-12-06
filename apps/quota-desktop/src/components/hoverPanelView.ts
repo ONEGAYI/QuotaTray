@@ -26,12 +26,13 @@ export function isCompactViewport(innerHeight: number): boolean {
 
 type HoverBootQuery = { data: unknown; isPending: boolean; isError: boolean };
 
-/** 骨架只等账户和设置的第一份数据；空列表是结果，任一错误也应让出骨架。 */
-export function shouldShowHoverSkeleton(providers: HoverBootQuery, settings: HoverBootQuery): boolean {
-  return !providers.isError && !settings.isError && (
-    (providers.data === undefined && providers.isPending)
-    || (settings.data === undefined && settings.isPending)
-  );
+/** 快照只为首屏补值；已有可显示的实时结果时不为慢快照遮住它。 */
+export function shouldShowHoverSkeleton(
+  providers: HoverBootQuery, settings: HoverBootQuery, snapshots: HoverBootQuery, hasLiveData = false,
+): boolean {
+  const pending = (query: HoverBootQuery) => query.isPending && query.data === undefined;
+  if (providers.isError || settings.isError || snapshots.isError) return false;
+  return pending(providers) || pending(settings) || (!hasLiveData && pending(snapshots));
 }
 
 export function resolveHoverProvider(

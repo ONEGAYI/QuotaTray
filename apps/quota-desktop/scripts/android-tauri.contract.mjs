@@ -10,6 +10,11 @@ import {
   parseJavaMajor,
 } from "./android-tauri.mjs";
 
+test("Android 静态主窗首帧显式标记移动平台", () => {
+  const conf = JSON.parse(fs.readFileSync(new URL("../src-tauri/tauri.android.conf.json", import.meta.url), "utf8"));
+  assert.equal(conf.app.windows.find(({ label }) => label === "main")?.url, "index.html?platform=android");
+});
+
 test("Android NDK host tag 覆盖 CI 与本地开发系统", () => {
   assert.equal(androidHostTag("win32"), "windows-x86_64");
   assert.equal(androidHostTag("linux"), "linux-x86_64");

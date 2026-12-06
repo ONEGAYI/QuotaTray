@@ -66,29 +66,32 @@ describe("isCompactViewport", () => {
   });
 });
 
-describe("shouldShowHoverSkeleton（首轮账户与设置）", () => {
+describe("shouldShowHoverSkeleton（首轮账户、设置与快照）", () => {
   const pending = { data: undefined, isPending: true, isError: false };
   const providers = { data: [], isPending: false, isError: false };
   const settings = { data: { hover_panel_mode: "multi" }, isPending: false, isError: false };
   const failed = { data: undefined, isPending: false, isError: true };
+  const snapshots = { data: {}, isPending: false, isError: false };
 
-  it("两项都在等待，或只剩其中一项尚未返回时显示骨架", () => {
-    expect(shouldShowHoverSkeleton(pending, pending)).toBe(true);
-    expect(shouldShowHoverSkeleton(providers, pending)).toBe(true);
-    expect(shouldShowHoverSkeleton(pending, settings)).toBe(true);
+  it("首次缺少任一项均等待；可显示的实时结果可代替尚未返回的快照", () => {
+    expect(shouldShowHoverSkeleton(pending, pending, pending)).toBe(true);
+    expect(shouldShowHoverSkeleton(providers, pending, snapshots)).toBe(true);
+    expect(shouldShowHoverSkeleton(pending, settings, snapshots)).toBe(true);
+    expect(shouldShowHoverSkeleton(providers, settings, pending)).toBe(true);
+    expect(shouldShowHoverSkeleton(providers, settings, pending, true)).toBe(false);
   });
 
   it("空账户列表也是已到达的数据，后台刷新不覆盖内容", () => {
     const refetching = { ...providers, isFetching: true };
-    expect(shouldShowHoverSkeleton(providers, settings)).toBe(false);
-    expect(shouldShowHoverSkeleton(refetching, settings)).toBe(false);
-    expect(shouldShowHoverSkeleton({ ...pending, isPending: false }, settings)).toBe(false);
+    expect(shouldShowHoverSkeleton(providers, settings, snapshots)).toBe(false);
+    expect(shouldShowHoverSkeleton(refetching, settings, { ...snapshots, isPending: true })).toBe(false);
+    expect(shouldShowHoverSkeleton({ ...pending, isPending: false }, settings, snapshots)).toBe(false);
   });
 
   it("任一首轮请求出错就退出骨架，不再被另一项的等待遮住", () => {
-    expect(shouldShowHoverSkeleton(failed, pending)).toBe(false);
-    expect(shouldShowHoverSkeleton(pending, failed)).toBe(false);
-    expect(shouldShowHoverSkeleton(failed, failed)).toBe(false);
+    expect(shouldShowHoverSkeleton(failed, pending, pending)).toBe(false);
+    expect(shouldShowHoverSkeleton(pending, failed, pending)).toBe(false);
+    expect(shouldShowHoverSkeleton(pending, pending, failed)).toBe(false);
   });
 });
 

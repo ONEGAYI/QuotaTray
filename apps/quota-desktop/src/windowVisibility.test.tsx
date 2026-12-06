@@ -26,6 +26,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("./api", () => ({
   api: {
     getBootState: async () => ({ platform: "desktop" }),
+    setHoverPanelBusy: vi.fn(async () => {}),
     setMainWindowTab: vi.fn(async () => {}),
     listProviders: async () => [{ id: "p", name: "账户甲", enabled: true, kind: { type: "native", provider: "deepseek" } }],
     getSettings: vi.fn(async () => ({

@@ -183,6 +183,7 @@ export const api = {
   installUpdate: (): Promise<void> => invoke("install_update"),
   setHoverPanelPointerInside: (inside: boolean): Promise<void> =>
     invoke("set_hover_panel_pointer_inside", { inside }),
+  setHoverPanelBusy: (busy: boolean): Promise<void> => invoke("set_hover_panel_busy", { busy }),
   hideHoverPanel: (): Promise<void> => invoke("hide_hover_panel"),
   openMainWindow: (): Promise<void> => invoke("open_main_window"),
 };

@@ -8,6 +8,7 @@
 // 同一帧对齐，视觉零跳变（React 不清除它未曾设过的 inline style）。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   computeSettleOffset,
   computeShifts,
@@ -79,6 +80,55 @@ export interface CardDragSort {
   /** 让位偏移（id → px）。仅 active 期间有意义。 */
   shifts: Record<string, number>;
   handleProps: (id: string) => DragHandleProps;
+}
+
+/** 交互即时重排，只合并磁盘写入；销毁窗口前必须交出最后一次提交。 */
+export function usePersistCardOrder(
+  persist: (ids: string[]) => Promise<void> | undefined,
+  guardDesktopClose: boolean,
+) {
+  const pending = useRef<{ ids: string[]; timer: number } | null>(null);
+  const writing = useRef<Promise<void>>();
+  const flush = useCallback(() => {
+    const order = pending.current;
+    if (order) {
+      pending.current = null;
+      window.clearTimeout(order.timer);
+      writing.current = persist(order.ids);
+    }
+    return writing.current;
+  }, [persist]);
+
+  useEffect(() => {
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", flush);
+      void flush();
+    };
+  }, [flush]);
+
+  useEffect(() => {
+    if (!guardDesktopClose) return;
+    // WebView2 原生关窗不保证派发 pagehide。Tauri 会暂缓有 JS 监听的关闭请求；
+    // 写入结算后先解除监听，再走原有 close 权限与原生关闭流程，不要求 destroy 权限。
+    const win = getCurrentWindow();
+    let closing = false;
+    const stop = win.listen("tauri://close-requested", async () => {
+      if (closing) return;
+      closing = true;
+      await flush();
+      await (await stop)();
+      await win.close();
+    });
+    return () => { if (!closing) void stop.then((off) => off()); };
+  }, [flush, guardDesktopClose]);
+
+  return useCallback((ids: string[]) => {
+    window.clearTimeout(pending.current?.timer);
+    pending.current = { ids, timer: window.setTimeout(flush, 300) };
+  }, [flush]);
 }
 
 export function useCardDragSort(options: CardDragSortOptions): CardDragSort {

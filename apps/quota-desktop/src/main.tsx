@@ -14,7 +14,7 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <React.Suspense fallback={isHoverPanel
       ? <HoverPanelSkeleton mode={bootHints.mode} compact={bootHints.compact} />
-      : <MainWindowSkeleton tab={bootHints.tab} />}>
+      : <MainWindowSkeleton tab={bootHints.tab} platform={bootHints.platform} />}>
       <Root />
     </React.Suspense>
   </React.StrictMode>,

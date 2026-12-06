@@ -39,7 +39,7 @@ fn idle_destroy_delay() -> Duration {
 #[derive(Default)]
 pub struct HoverPanelState {
     life: Mutex<HoverLifecycle>,
-    // 只随实际窗口显隐递增，不让指针进出事件作废隐藏后的挂起任务。
+    // 显隐、刷新与销毁边沿可取消挂起；普通指针进出不作废挂起任务。
     #[cfg(windows)]
     pub(super) memory_generation: AtomicU64,
 }
@@ -102,6 +102,13 @@ enum EnterAction {
     Pending,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HideAction {
+    AlreadyHidden,
+    Hide,
+    HideAndKeepAlive,
+}
+
 #[derive(Default)]
 struct HoverLifecycle {
     tray_inside: bool,
@@ -112,6 +119,10 @@ struct HoverLifecycle {
     cold: Option<ColdRequest>,
     // 请求可以取消，已经开始的原生 build 不可取消；两者的寿命不同。
     building: bool,
+    // destroy 已投递但 Destroyed 尚未到达，旧 label 仍可能查得到。
+    destroying: bool,
+    // 前端串行全刷 / 单刷未结束；隐藏不能中断剩余 IPC。
+    busy: bool,
 }
 
 impl HoverLifecycle {
@@ -123,7 +134,7 @@ impl HoverLifecycle {
             return EnterAction::Pending;
         }
         self.generation += 1;
-        if window_exists && !self.building {
+        if window_exists && !self.building && !self.destroying {
             return EnterAction::Show;
         }
         self.cold = Some(ColdRequest { anchor, due: false });
@@ -151,7 +162,7 @@ impl HoverLifecycle {
 
     fn claim_cold(&mut self) -> Option<(u64, HoverAnchor)> {
         let cold = self.cold.as_ref()?;
-        if self.building || !self.tray_inside || !cold.due {
+        if self.building || self.destroying || !self.tray_inside || !cold.due {
             return None;
         }
         self.building = true;
@@ -195,6 +206,44 @@ impl HoverLifecycle {
         self.pointer_watch_generation += 1;
     }
 
+    fn request_hide(&mut self, visible: bool) -> HideAction {
+        self.hidden();
+        if !visible {
+            HideAction::AlreadyHidden
+        } else if self.can_reclaim() {
+            HideAction::HideAndKeepAlive
+        } else {
+            HideAction::Hide
+        }
+    }
+
+    fn can_reclaim(&self) -> bool {
+        !self.busy && !self.destroying
+    }
+
+    /// 只有在隐藏窗口上结束一次真实的刷新，才从此刻开始保活。
+    fn set_busy(&mut self, busy: bool, hidden: bool) -> bool {
+        let was_busy = self.busy;
+        self.busy = busy;
+        was_busy && self.can_reclaim() && hidden
+    }
+
+    fn closing(&mut self) {
+        if !self.destroying {
+            self.destroying = true;
+            self.hidden();
+            self.idle_destroy_generation += 1;
+        }
+    }
+
+    fn end_destroy(&mut self) -> Option<u64> {
+        self.destroying = false;
+        self.cold
+            .as_ref()
+            .filter(|cold| cold.due)
+            .map(|_| self.generation)
+    }
+
     fn panel_pointer(&mut self, inside: bool) -> Option<u64> {
         self.panel_inside = inside;
         if inside {
@@ -214,7 +263,8 @@ impl HoverLifecycle {
     }
 
     fn can_destroy(&self, ticket: u64, visible: bool) -> bool {
-        ticket == self.idle_destroy_generation
+        self.can_reclaim()
+            && ticket == self.idle_destroy_generation
             && !self.tray_inside
             && !self.panel_inside
             && !visible
@@ -620,7 +670,13 @@ fn show(app: &AppHandle, window: &WebviewWindow, layout: &PanelLayout, reuse: bo
     }
     if let Err(e) = window.show() {
         log::warn!("悬停面板显示失败：{e}");
-        hide(app);
+        if window.is_visible().unwrap_or(false) {
+            hide(app);
+        } else {
+            // 本次 Enter 已撤销旧回收票据；没有成功显示也要归还这扇窗口。
+            with_life(app, HoverLifecycle::hidden);
+            keep_alive(app);
+        }
         return;
     }
     // 每次唤起都通知前端重置为列表视图（规格 #151：不记忆上次账户）。
@@ -737,6 +793,9 @@ fn should_hide(scheduled: u64, current: u64, tray_inside: bool, panel_inside: bo
 
 /// 隐藏保活使用两条独立时钟：400 ms 挂起 WebView2，空闲期满才释放窗口。
 fn keep_alive(app: &AppHandle) {
+    if !with_life(app, |life| life.can_reclaim()) {
+        return;
+    }
     crate::webview_memory::on_hover_hidden(app.clone());
     let timer = with_life(app, |life| life.arm_idle(idle_destroy_delay()));
     after(app, timer, |app, ticket| {
@@ -746,6 +805,7 @@ fn keep_alive(app: &AppHandle) {
                 closing(app);
                 if let Err(e) = window.destroy() {
                     log::warn!("悬停面板空闲销毁失败：{e}");
+                    end_destroy(app);
                 }
             }
         }
@@ -753,26 +813,59 @@ fn keep_alive(app: &AppHandle) {
 }
 
 pub fn hide(app: &AppHandle) {
-    with_life(app, HoverLifecycle::hidden);
-    if let Some(window) = app.get_webview_window(LABEL) {
-        // 隐藏前清掉抽屉选中态，保活期内再显示也从列表开始。
-        let _ = window.emit("hover-panel-hidden", ());
-        if let Err(e) = window.hide() {
-            log::warn!("悬停面板隐藏失败：{e}");
-        }
+    let window = app.get_webview_window(LABEL);
+    let visible = window
+        .as_ref()
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let action = with_life(app, |life| life.request_hide(visible));
+    let Some(window) = window.filter(|_| action != HideAction::AlreadyHidden) else {
+        return;
+    };
+    let _ = window.emit("hover-panel-hidden", ());
+    if let Err(e) = window.hide() {
+        log::warn!("悬停面板隐藏失败：{e}");
+    } else if action == HideAction::HideAndKeepAlive {
         keep_alive(app);
     }
 }
 
 pub(super) fn closing(app: &AppHandle) {
-    with_life(app, |life| {
-        life.hidden();
-        life.idle_destroy_generation += 1;
-    });
+    with_life(app, HoverLifecycle::closing);
+    cancel_pending_suspend(app);
+}
+
+fn cancel_pending_suspend(_app: &AppHandle) {
     #[cfg(windows)]
-    app.state::<HoverPanelState>()
+    _app.state::<HoverPanelState>()
         .memory_generation
         .fetch_add(1, Ordering::SeqCst);
+}
+
+fn end_destroy(app: &AppHandle) {
+    if let Some(ticket) = with_life(app, HoverLifecycle::end_destroy) {
+        // 退出原生销毁的事件栈后再建窗；离开或更新的代次仍可取消这次认领。
+        after(app, Timer::new(ticket, Duration::ZERO), cold_due);
+    }
+}
+
+pub(super) fn destroyed(app: &AppHandle) {
+    with_life(app, |life| life.busy = false);
+    end_destroy(app);
+}
+
+#[tauri::command]
+pub fn set_hover_panel_busy(app: AppHandle, busy: bool) {
+    let hidden = !busy
+        && app
+            .get_webview_window(LABEL)
+            .is_some_and(|w| matches!(w.is_visible(), Ok(false)));
+    let rearm = with_life(&app, |life| life.set_busy(busy, hidden));
+    if busy {
+        // 忙通知可能晚于隐藏；同时撤销已经投递的 400 ms 挂起任务。
+        cancel_pending_suspend(&app);
+    } else if rearm {
+        keep_alive(&app);
+    }
 }
 
 #[tauri::command]
@@ -932,6 +1025,74 @@ mod tests {
         let ticket = task.await.unwrap();
         assert!(!life.can_destroy(ticket, true));
         assert!(life.can_destroy(ticket, false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_hide_keeps_the_original_idle_deadline_and_cancels_cold_intent() {
+        let mut life = HoverLifecycle::default();
+        assert_eq!(life.request_hide(true), HideAction::HideAndKeepAlive);
+        let idle = life.arm_idle(Duration::from_secs(300));
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert_eq!(life.request_hide(false), HideAction::AlreadyHidden);
+        assert_eq!(life.idle_destroy_generation, idle.generation);
+        assert!(life.can_destroy(idle.wait().await, false));
+
+        let cold = enter_cold(&mut life, anchor(100));
+        assert_eq!(life.request_hide(false), HideAction::AlreadyHidden);
+        life.cold_due(cold.wait().await);
+        assert!(life.claim_cold().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn destroying_window_neither_shows_nor_claims_a_due_build_until_destroyed() {
+        let mut life = HoverLifecycle::default();
+        life.closing();
+        let EnterAction::Debounce(timer) = life.enter(anchor(100), true) else {
+            panic!("旧窗口仍在注册表中也不能热显示");
+        };
+        let ticket = timer.wait().await;
+        life.cold_due(ticket);
+        life.closing(); // 同一旧窗的关闭通知不能清掉排队的 Enter。
+        assert!(life.claim_cold().is_none());
+        assert_eq!(life.end_destroy(), Some(ticket));
+        assert_eq!(life.claim_cold().unwrap().0, ticket);
+        life.finish_cold(ticket);
+        assert!(life.claim_cold().is_none());
+    }
+
+    #[test]
+    fn destroy_completion_preserves_debounce_and_immediate_failure_allows_reuse() {
+        let mut life = HoverLifecycle::default();
+        life.closing();
+        assert_eq!(life.end_destroy(), None); // destroy() 立即失败，旧窗仍在
+        assert!(matches!(life.enter(anchor(100), true), EnterAction::Show));
+        life.closing();
+        let EnterAction::Debounce(timer) = life.enter(anchor(100), true) else {
+            panic!()
+        };
+        assert_eq!(life.end_destroy(), None); // 还不到 120 ms，原定时器继续
+        assert!(life.claim_cold().is_none());
+        life.cold_due(timer.generation);
+        assert!(life.claim_cold().is_some());
+    }
+
+    #[test]
+    fn refresh_defers_both_idle_actions_until_the_hidden_panel_becomes_free() {
+        let mut life = HoverLifecycle::default();
+        let previous = life.arm_idle(Duration::from_secs(300));
+        assert!(!life.set_busy(true, false));
+        assert_eq!(life.request_hide(true), HideAction::Hide);
+        assert!(!life.can_reclaim());
+        assert!(!life.can_destroy(previous.generation, false));
+        assert_eq!(life.request_hide(false), HideAction::AlreadyHidden);
+        assert!(life.set_busy(false, true), "隐藏中结束刷新才启动两条时钟");
+        assert!(life.can_reclaim());
+        let next = life.arm_idle(Duration::from_secs(300));
+        assert!(!life.can_destroy(previous.generation, false));
+        assert!(life.can_destroy(next.generation, false));
+        assert!(!life.set_busy(false, true), "重复空闲通知不能续期");
+        life.set_busy(true, false);
+        assert!(!life.set_busy(false, false), "可见或无窗口时不排期");
     }
 
     #[tokio::test(start_paused = true)]

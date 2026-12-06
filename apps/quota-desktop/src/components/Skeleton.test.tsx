@@ -15,7 +15,7 @@ afterEach(() => {
 });
 
 describe("首帧 URL 提示", () => {
-  const defaults = { theme: null, mode: "multi", compact: false, tab: "accounts" };
+  const defaults = { theme: null, mode: "multi", compact: false, tab: "accounts", platform: "desktop" };
 
   it.each(["", "?view=tray-hover&theme=system&mode=unknown&compact=0&tab=settings"])(
     "缺省或未知值回退到普通多账户窗、账户页：%s",
@@ -24,12 +24,21 @@ describe("首帧 URL 提示", () => {
 
   it.each(["1", "true"])("识别紧凑值 %s，并独立解析其余参数", (compact) => {
     expect(parseBootSurfaceHints(`?mode=single&tab=usage&compact=${compact}&theme=dark`))
-      .toEqual({ theme: "dark", mode: "single", compact: true, tab: "usage" });
+      .toEqual({ theme: "dark", mode: "single", compact: true, tab: "usage", platform: "desktop" });
   });
 
   it("不把非空字符串当作布尔真值", () => {
     expect(parseBootSurfaceHints("?theme=light&mode=multi&compact=false&tab=accounts"))
       .toEqual({ ...defaults, theme: "light" });
+  });
+
+  it("显式平台优先；平台参数缺省时识别 Android UA，无 navigator 也可解析", () => {
+    expect(parseBootSurfaceHints("?platform=android").platform).toBe("android");
+    vi.stubGlobal("navigator", { userAgent: "Mozilla/5.0 (Linux; Android 14)" });
+    expect(parseBootSurfaceHints("?theme=dark").platform).toBe("android");
+    expect(parseBootSurfaceHints("?platform=desktop").platform).toBe("desktop");
+    vi.stubGlobal("navigator", undefined);
+    expect(parseBootSurfaceHints("").platform).toBe("desktop");
   });
 
   it("显式主题立即覆盖现有主题，不读取系统偏好，也不替换其他根类", () => {
@@ -104,6 +113,15 @@ describe("悬停窗骨架", () => {
 });
 
 describe("主窗骨架", () => {
+  it("Android 首帧用移动应用栏和底部导航占位，不渲染桌面标题栏、顶栏页签与窗口操作", () => {
+    const { container } = render(<MainWindowSkeleton platform="android" />);
+    expectBusyDecoration(container);
+    expect(container.querySelector(".is-mobile .qt-mobile-topbar")).not.toBeNull();
+    expect(container.querySelector(".qt-mobile-bottom-nav")).not.toBeNull();
+    expect(container.querySelector(".qt-titlebar, .qt-page-tabs, .qt-page-actions")).toBeNull();
+    expect(container.querySelectorAll(".qt-skeleton-card")).toHaveLength(3);
+  });
+
   it("保留标题栏、页签和操作区，默认三张账户卡；统计页换成曲线卡", () => {
     const { container, rerender } = render(<MainWindowSkeleton />);
     expectBusyDecoration(container);

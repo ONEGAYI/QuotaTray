@@ -1937,6 +1937,7 @@ body.qt-mobile-runtime .qt-avatar-preview-actions .qt-btn { min-height: 44px; }
 
 .qt-skeleton-main .qt-titlebar-drag .qt-skeleton-mark { width: 24px; height: 24px; }
 .qt-skeleton-main .qt-titlebar-actions .qt-skeleton-icon { margin-inline: 12px; }
+.qt-skeleton-main .qt-mobile-bottom-nav { place-items: center; }
 .qt-skeleton-main .qt-page-heading { min-height: 54px; flex-wrap: wrap; }
 .qt-skeleton-tab, .qt-skeleton-tab-active { width: 54px; height: 21px; border-radius: var(--qt-radius-xs); }
 .qt-skeleton-tab-active { background-color: color-mix(in srgb, var(--qt-text-soft) 28%, transparent); }

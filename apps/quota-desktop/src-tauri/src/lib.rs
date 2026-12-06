@@ -388,10 +388,14 @@ pub fn run() {
                     }
                     _ => {}
                 }
-            } else if window.label() == hover_panel::LABEL
-                && let tauri::WindowEvent::CloseRequested { .. } = event
-            {
-                hover_panel::closing(window.app_handle());
+            } else if window.label() == hover_panel::LABEL {
+                match event {
+                    tauri::WindowEvent::CloseRequested { .. } => {
+                        hover_panel::closing(window.app_handle())
+                    }
+                    tauri::WindowEvent::Destroyed => hover_panel::destroyed(window.app_handle()),
+                    _ => {}
+                }
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let _ = (window, event);
@@ -455,6 +459,7 @@ pub fn run() {
             commands::open_notification_settings,
             commands::set_app_foreground,
             hover_panel::set_hover_panel_pointer_inside,
+            hover_panel::set_hover_panel_busy,
             hover_panel::hide_hover_panel,
             hover_panel::open_main_window,
         ])

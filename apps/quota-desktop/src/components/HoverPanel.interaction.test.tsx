@@ -23,6 +23,7 @@ const ctx = vi.hoisted(() => ({
 const apiMock = vi.hoisted(() => ({
   hideHoverPanel: vi.fn(async () => {}),
   setHoverPanelPointerInside: vi.fn(async () => {}),
+  setHoverPanelBusy: vi.fn(async (_busy: boolean) => {}),
   openMainWindow: vi.fn(async () => {}),
   queryProvider: vi.fn(async (id: string): Promise<QueryOutcome> => {
     if (ctx.queryOutcome) return ctx.queryOutcome(id);
@@ -119,6 +120,7 @@ beforeEach(() => {
   apiMock.hideHoverPanel.mockClear();
   apiMock.patchSettings.mockClear();
   apiMock.queryProvider.mockClear();
+  apiMock.setHoverPanelBusy.mockClear();
   apiMock.setProviderTrayWindow.mockReset();
   apiMock.setProviderTrayWindow.mockResolvedValue(undefined);
 });
@@ -254,6 +256,29 @@ describe("显示目标切换（on/off 环）", () => {
 });
 
 describe("刷新（T-31）", () => {
+  it.each(["全部", "单条"])("%s刷新：最后一个 IPC 完成前一直通知后端保活", async (scope) => {
+    const replies: (() => void)[] = [];
+    ctx.queryOutcome = () => new Promise((resolve) => {
+      replies.push(() => resolve({ ok: true, data: [], error: null, at }));
+    });
+    render(<HoverPanel />);
+    if (scope === "单条") {
+      fireEvent.click(rowButton("账户乙"));
+      fireEvent.click(within(drawer()).getByLabelText("刷新"));
+    } else {
+      fireEvent.click(screen.getByLabelText("刷新"));
+    }
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenLastCalledWith(true));
+    const busyCalls = apiMock.setHoverPanelBusy.mock.calls.length;
+    await act(async () => replies.shift()!());
+    if (scope === "全部") {
+      await waitFor(() => expect(apiMock.queryProvider).toHaveBeenCalledTimes(2));
+      expect(apiMock.setHoverPanelBusy).toHaveBeenCalledTimes(busyCalls);
+      await act(async () => replies.shift()!());
+    }
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenLastCalledWith(false));
+  });
+
   it("头部全量刷新串行调用全部启用条目，失败汇总带账户名", async () => {
     ctx.queryOutcome = async (id) =>
       id === "b"
