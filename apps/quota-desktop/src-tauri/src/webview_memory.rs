@@ -4,6 +4,7 @@
 mod policy {
     pub(super) enum Transition {
         Showing,
+        BusyHidden,
         Hidden,
         Superseded,
     }
@@ -14,6 +15,7 @@ mod policy {
         SetNormal,
         Suspend,
         Resume,
+        ShowController,
     }
 
     pub(super) fn after_delay(scheduled: u64, current: u64, visible: bool) -> Transition {
@@ -29,7 +31,8 @@ mod policy {
         match transition {
             Transition::Superseded => &[],
             Transition::Hidden => &[SetLow, Suspend],
-            Transition::Showing => &[Resume, SetNormal],
+            Transition::BusyHidden => &[Resume],
+            Transition::Showing => &[Resume, ShowController, SetNormal],
         }
     }
 }
@@ -101,7 +104,11 @@ mod platform {
         apply(window, Transition::Showing);
     }
 
-    pub(crate) fn on_hover_hidden(app: AppHandle) {
+    pub(crate) fn on_hover_busy_hidden(window: &WebviewWindow) {
+        apply(window, Transition::BusyHidden);
+    }
+
+    pub(crate) fn on_hover_hidden(app: AppHandle, delay: Duration) {
         let ticket = app
             .state::<HoverPanelState>()
             .memory_generation
@@ -109,7 +116,7 @@ mod platform {
             + 1;
         // 只持 AppHandle。短保活配置下，400 ms 到期前窗口可能已被销毁、重建。
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(delay).await;
             let handle = app.clone();
             if let Err(e) = app.run_on_main_thread(move || {
                 if let Some(window) = handle.get_webview_window(LABEL)
@@ -204,7 +211,9 @@ mod platform {
                                 view.cast::<ICoreWebView2_3>().and_then(|v| v.Resume()),
                             );
                         }
-                        // 即使旧运行时不支持 Resume，也要恢复控制器可见性。
+                    }
+                    MemoryAction::ShowController => {
+                        // 热显示才恢复控制器可见性；隐藏刷新只唤醒脚本。
                         checked(label, "SetIsVisible(true)", controller.SetIsVisible(true));
                     }
                 }
@@ -219,7 +228,8 @@ mod platform {
     use tauri::{AppHandle, WebviewWindow};
 
     pub(crate) fn on_hover_shown(_: &WebviewWindow) {}
-    pub(crate) fn on_hover_hidden(_: AppHandle) {}
+    pub(crate) fn on_hover_hidden(_: AppHandle, _: std::time::Duration) {}
+    pub(crate) fn on_hover_busy_hidden(_: &WebviewWindow) {}
 }
 
 #[cfg(test)]
@@ -231,7 +241,15 @@ mod tests {
     fn hover_suspends_only_after_a_current_hidden_check() {
         assert_eq!(actions(after_delay(0, 0, false)), &[SetLow, Suspend]);
         assert_eq!(actions(after_delay(3, 3, false)), &[SetLow, Suspend]);
-        assert_eq!(actions(Transition::Showing), &[Resume, SetNormal]);
+        assert_eq!(
+            actions(Transition::BusyHidden),
+            &[Resume],
+            "只恢复脚本，不显示控制器"
+        );
+        assert_eq!(
+            actions(Transition::Showing),
+            &[Resume, MemoryAction::ShowController, SetNormal]
+        );
         // 已重新显示、或显示后又隐藏：旧任务都不能越过新的 400ms 清理期。
         assert!(actions(after_delay(0, 1, true)).is_empty());
         assert!(actions(after_delay(1, 3, false)).is_empty());

@@ -14,6 +14,36 @@ function withMessages(prev: MessageCenterSnapshot, messages: CenterMessage[]): M
   return { messages, seen: prev.seen.filter((id) => alive.has(id)) };
 }
 
+// 移交是后端读清操作。Promise 属于 WebView，而非某一次 effect；无人接收时先留在内存。
+let foregroundRead: Promise<void> | undefined;
+let receiver: ((items: BalanceNotice[]) => void) | undefined;
+let unclaimed: BalanceNotice[] = [];
+
+function consumeHandoff() {
+  if (receiver && unclaimed.length) {
+    const items = unclaimed;
+    unclaimed = [];
+    receiver(items);
+  }
+}
+
+function mobileForeground(visible: boolean, enqueue: (items: BalanceNotice[]) => void) {
+  receiver = visible ? enqueue : undefined;
+  if (!visible) {
+    foregroundRead = undefined; // 下一次真正回前台仍要通知 Worker，即使上次回执未到。
+    return api.setAppForeground(false);
+  }
+  consumeHandoff();
+  if (!foregroundRead) {
+    const read = api.setAppForeground(true).then(items => {
+      unclaimed.push(...items);
+      consumeHandoff();
+    }).finally(() => { if (foregroundRead === read) foregroundRead = undefined; });
+    foregroundRead = read;
+  }
+  return foregroundRead;
+}
+
 export function useSessionMessages(backend: boolean) {
   const qc = useQueryClient();
   const [isPageVisible, setVisible] = useState(() => document.visibilityState === "visible");
@@ -66,18 +96,19 @@ export function useSessionMessages(backend: boolean) {
   }, [backend, enqueue, sync]);
 
   useEffect(() => {
-    let active = true;
     const change = () => {
       const visible = document.visibilityState === "visible";
       setVisible(visible);
-      void api.setAppForeground(visible).then((items) => {
-        if (active && !backend) enqueue(items);
-      });
+      const transfer = backend ? api.setAppForeground(visible) : mobileForeground(visible, enqueue);
+      void transfer.catch(() => console.warn("同步前后台状态失败"));
       if (visible) void qc.invalidateQueries({ queryKey: ["notification-permission"] });
     };
     change();
     document.addEventListener("visibilitychange", change);
-    return () => { active = false; document.removeEventListener("visibilitychange", change); };
+    return () => {
+      if (!backend && receiver === enqueue) receiver = undefined;
+      document.removeEventListener("visibilitychange", change);
+    };
   }, [backend, enqueue, qc]);
 
   // 桌面查询成功时后端已清理恢复卡。若没有后续查询，可见窗口只在最近的 TTL 到点时补读。

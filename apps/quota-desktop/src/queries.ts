@@ -49,13 +49,14 @@ export function invalidateProviderCaches(
 export function useProviders() {
   const qc = useQueryClient();
   useEffect(() => {
-    const unlistenProviders = listen<string>(PROVIDERS_CHANGED_EVENT, (event) => {
-      invalidateProviderCaches(qc, event.payload);
-    });
-    // 重排、头像和默认窗口只影响列表显示，不重启余额查询。
     const invalidateList = () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
     };
+    const unlistenProviders = listen<string | { listOnly: true } | null>(PROVIDERS_CHANGED_EVENT, ({ payload }) => {
+      if (payload && typeof payload === "object" && payload.listOnly) invalidateList();
+      else invalidateProviderCaches(qc, typeof payload === "string" ? payload : undefined);
+    });
+    // 重排、头像和默认窗口只影响列表显示，不重启余额查询。
     const unlistenReordered = listen(PROVIDERS_REORDERED_EVENT, invalidateList);
     const unlistenAvatar = listen(PROVIDER_AVATAR_CHANGED_EVENT, invalidateList);
     const unlistenMetadata = listen(PROVIDERS_METADATA_CHANGED_EVENT, invalidateList);

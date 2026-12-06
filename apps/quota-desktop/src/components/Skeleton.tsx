@@ -23,11 +23,28 @@ export function parseBootSurfaceHints(search: string): BootSurfaceHints {
   };
 }
 
-// 由外部模块入口在 render 前调用；导入骨架本身不读取 DOM 或系统主题。
+const THEME_PREFERENCE = "quotatray.theme";
+
+export function cacheThemePreference(setting: string) {
+  if (setting !== "dark" && setting !== "light" && setting !== "system") return;
+  try { window.localStorage.setItem(THEME_PREFERENCE, setting); } catch { /* 存储不可用仍遵从本次设置。 */ }
+}
+
+export function initialSurfaceTheme(search: string): "light" | "dark" {
+  const theme = new URLSearchParams(search).get("theme");
+  if (theme === "light" || theme === "dark") return theme;
+  if (theme === null) {
+    try {
+      const cached = window.localStorage.getItem(THEME_PREFERENCE);
+      if (cached === "light" || cached === "dark") return cached;
+    } catch { /* 无法读取时跟随系统。 */ }
+  }
+  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+// 由外部模块入口在 render 前调用；主题上下文也以同一个值接手。
 export function applyInitialThemeClass(search: string): void {
-  const { theme } = parseBootSurfaceHints(search);
-  const dark = theme === null ? window.matchMedia("(prefers-color-scheme: dark)").matches : theme === "dark";
-  document.documentElement.classList.toggle("dark", dark);
+  document.documentElement.classList.toggle("dark", initialSurfaceTheme(search) === "dark");
 }
 
 function Block({ shape = "line" }: { shape?: string }) {

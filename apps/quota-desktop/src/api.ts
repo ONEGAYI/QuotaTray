@@ -1,5 +1,5 @@
 // IPC 封装：全部后端交互收敛于此，组件不直接触碰 invoke。
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import type { MainPanel } from "./mainPanelView";
 import type { CenterMessage } from "./components/messageCenterView";
 import type {
@@ -85,7 +85,12 @@ export const api = {
   /** 按完整 id 顺序重排条目（卡片拖拽排序落库；集合不一致时后端拒绝）。 */
   reorderProviders: (ids: string[]): Promise<void> => invoke("reorder_providers", { ids }),
   takePendingInstanceNotice: (): Promise<boolean> => invoke("take_pending_instance_notice"),
-  scheduleReorderProviders: (ids: string[]): Promise<void> => invoke("schedule_reorder_providers", { ids }),
+  /** 同步送入 Rust 队列，Promise 等待实际落盘；关窗不依赖 JS 继续运行。 */
+  scheduleReorderProviders: (ids: string[], baseIds?: string[]): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const receipt = new Channel<boolean>(saved => saved ? resolve() : reject(new Error("reorder-not-saved")));
+      void invoke("schedule_reorder_providers", { ids, baseIds, receipt }).catch(reject);
+    }),
   listNativeMetas: (): Promise<NativeMeta[]> => invoke("list_native_metas"),
   catalogStatus: (): Promise<CatalogStatus> => invoke("catalog_status"),
   catalogUpdate: (): Promise<CatalogUpdateResult> => invoke("catalog_update"),

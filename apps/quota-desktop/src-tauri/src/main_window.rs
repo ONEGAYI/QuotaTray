@@ -239,6 +239,7 @@ pub(crate) fn save_on_close(window: &Window) {
     let Some(state) = window.try_state::<AppState>() else {
         return;
     };
+    // 退出可能跟在 CloseRequested 之后；两处均排空，空队列不会等配置屏障。
     crate::commands::flush_pending_reorder(window.app_handle(), &state);
     if !first_close {
         return;

@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ComponentProps, PropsWithChildren } from "react";
+import { StrictMode, type ComponentProps, type PropsWithChildren } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { useSessionMessages } from "./useSessionMessages";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import HoverPanel from "./components/HoverPanel";
@@ -33,7 +35,7 @@ vi.mock("./api", () => ({
     getSettings: vi.fn(async () => ({
       language: "zh", refresh_interval_minutes: 1, usage_comparison_series: [], hover_panel_mode: "single",
     })),
-    setAppForeground: async () => [],
+    setAppForeground: vi.fn(async () => []),
     getQueryingProviders: vi.fn(async () => []),
     getMessageCenterState: vi.fn(async () => ({ messages: [], seen: [] })),
     markMessageCenterSeen: vi.fn(),
@@ -84,6 +86,20 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.clearAllMocks();
+});
+
+it("Android StrictMode 两次挂载只移交一次，首次读取的两张恢复卡都可见", async () => {
+  const reads = vi.mocked(api.setAppForeground);
+  const notices = ["A","B"].map((id) => ({kind:"balance-recovered" as const, provider_id:id, name:id, remaining_percent:90, at:sampleAt}));
+  let finish!: () => void;
+  reads.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(notices); }));
+  function Inbox() {
+    return <output>{useSessionMessages(false).messages.map(m => "name" in m ? m.name : "").join(",")}</output>;
+  }
+  render(<StrictMode><QueryClientProvider client={new QueryClient()}><Inbox /></QueryClientProvider></StrictMode>);
+  await act(async () => finish());
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("A,B")).toBeTruthy();
 });
 
 it("桌面主窗只消费共享结果；切页、收托盘、托盘刷新均不发起平台查询", async () => {

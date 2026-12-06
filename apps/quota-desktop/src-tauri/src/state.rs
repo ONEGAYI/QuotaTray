@@ -10,7 +10,9 @@ use std::sync::Mutex;
 use std::sync::RwLock;
 
 use quota_core::pricing::PeakKind;
-use quota_core::{AppConfig, HistoryStore, ProviderKind, QueryEngine, UsageData, Vault};
+use quota_core::{
+    AppConfig, HistoryStore, ProviderEntry, ProviderKind, QueryEngine, UsageData, Vault,
+};
 use serde::Serialize;
 
 use crate::settings::Settings;
@@ -102,6 +104,7 @@ impl ErrorInfo {
 pub struct EntryState {
     // 只驻留内存，不进入 cache.json 或前端 IPC。延后的快照写回也要核对来源。
     pub(crate) source: Option<std::sync::Arc<crate::commands::SourceFingerprint>>,
+    pub(crate) source_hash: Option<String>,
     pub data: Option<Vec<UsageData>>,
     /// 启动恢复的数据在本会话的首次查询结束前仍是快照。
     pub from_snapshot: bool,
@@ -117,6 +120,7 @@ impl EntryState {
         let tray_window_ids = tray_window_ids(&data, kind);
         Self {
             source: None,
+            source_hash: None,
             data: Some(data),
             from_snapshot: false,
             at: Some(at),
@@ -223,8 +227,9 @@ pub(crate) enum CommitTarget {
     Alert,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PendingBalanceAlert {
+    pub source: std::sync::Arc<crate::commands::SourceFingerprint>,
     pub ticket: QueryTicket,
     pub kind: crate::alert_state::BalanceNoticeKind,
     pub remaining_percent: f64,
@@ -291,6 +296,21 @@ impl EntryCommitTracker {
             entry.pending_alert = None;
         } else if let Some(alert) = &mut entry.pending_alert {
             alert.ticket.rev = entry.rev;
+        }
+    }
+
+    /// 同账户路由切换时重绑待发送边沿；不可把旧账户的边沿改签给新账户。
+    pub(crate) fn bump_route(&self, entry: &ProviderEntry) {
+        let mut guard = self.inner.lock().unwrap();
+        let order = guard.entries.entry(entry.id.clone()).or_default();
+        order.rev = order.rev.wrapping_add(1);
+        if let Some(alert) = order.pending_alert.as_mut() {
+            if entry.enabled && alert.source.same_account(entry) {
+                alert.ticket.rev = order.rev;
+                alert.source = std::sync::Arc::new(crate::commands::source_fingerprint(entry));
+            } else {
+                order.pending_alert = None;
+            }
         }
     }
 
@@ -366,18 +386,19 @@ impl EntryCommitTracker {
             .entries
             .get(id)?
             .pending_alert
+            .as_ref()
             .filter(|alert| alert.ticket == ticket)
+            .cloned()
     }
 
     /// 桌面在配置变更后补送保留的边沿；只复制票据，真正送达时仍须验票。
-    #[cfg(desktop)]
     pub(crate) fn pending_deliveries(&self, only_id: Option<&str>) -> Vec<(String, QueryTicket)> {
         let guard = self.inner.lock().unwrap();
         guard
             .entries
             .iter()
             .filter_map(|(id, entry)| {
-                let alert = entry.pending_alert?;
+                let alert = entry.pending_alert.as_ref()?;
                 (!alert.system_delivered && only_id.is_none_or(|wanted| wanted == id))
                     .then(|| (id.clone(), alert.ticket))
             })
@@ -873,8 +894,13 @@ impl BootGate {
         Self(Mutex::new(PortablePhase::Pending(mode)))
     }
 
-    pub(crate) fn ready(&self) -> bool {
-        matches!(*self.0.lock().unwrap(), PortablePhase::Ready)
+    /// 单次加锁读取待确认、正在初始化两种互斥状态。
+    pub(crate) fn portable_flags(&self) -> (bool, bool) {
+        match *self.0.lock().unwrap() {
+            PortablePhase::Pending(_) => (true, false),
+            PortablePhase::Initializing { .. } => (false, true),
+            PortablePhase::Ready => (false, false),
+        }
     }
 
     pub(crate) fn pending_mode(&self) -> Option<quota_core::RuntimeMode> {
@@ -933,8 +959,10 @@ fn portable_gate_closing_while_initializing_exits_only_on_failure() {
         root: "unused".into(),
     };
     let gate = BootGate::new(mode.clone());
+    assert_eq!(gate.portable_flags(), (true, false));
     assert!(gate.on_close(), "尚未确认时直接退出");
     let claimed = gate.claim().unwrap();
+    assert_eq!(gate.portable_flags(), (false, true));
     assert!(gate.claim().is_none());
     assert!(!gate.on_close(), "认领后等初始化结果");
     assert!(gate.finish(claimed, false), "失败且确认窗已关必须退出");
@@ -943,7 +971,7 @@ fn portable_gate_closing_while_initializing_exits_only_on_failure() {
     let claimed = gate.claim().unwrap();
     assert!(!gate.on_close());
     assert!(!gate.finish(claimed, true), "成功后由托盘驻留");
-    assert!(gate.ready());
+    assert_eq!(gate.portable_flags(), (false, false));
     assert!(!gate.on_close());
 }
 
@@ -1038,6 +1066,36 @@ pub(crate) fn build_engine(
     QueryEngine::with_query_channels(proxy.as_deref())
 }
 
+pub(crate) fn restore_snapshots(
+    paths: &DataPaths,
+    config: &AppConfig,
+) -> HashMap<String, EntryState> {
+    Snapshots::load(&paths.snapshot())
+        .entries
+        .into_iter()
+        .filter_map(|(id, snap)| {
+            let entry = config.providers.iter().find(|p| p.id == id)?;
+            let source = crate::commands::source_fingerprint(entry);
+            if snap
+                .source_hash
+                .as_ref()
+                .is_some_and(|hash| *hash != source.digest())
+            {
+                return None;
+            }
+            Some((
+                id,
+                EntryState {
+                    from_snapshot: true,
+                    source: Some(std::sync::Arc::new(source)),
+                    source_hash: snap.source_hash,
+                    ..EntryState::from_sample(snap.data, snap.at, Some(&entry.kind))
+                },
+            ))
+        })
+        .collect()
+}
+
 impl AppState {
     /// 初始化：按运行形态打开保险库（安装态 keyring / 便携态
     /// `Data/portable.key`）、构造引擎、恢复设置与快照。
@@ -1085,21 +1143,7 @@ impl AppState {
         // last_check 展示镜像从磁盘恢复（info 留空：启动后调度任务会补检）
         let last_check = settings.update_last_check;
         let config = AppConfig::load(&paths.config()).unwrap_or_default();
-        let results = Snapshots::load(&paths.snapshot())
-            .entries
-            .into_iter()
-            .filter_map(|(id, snap)| {
-                let entry = config.providers.iter().find(|p| p.id == id)?;
-                let state = EntryState {
-                    from_snapshot: true,
-                    source: Some(std::sync::Arc::new(crate::commands::source_fingerprint(
-                        entry,
-                    ))),
-                    ..EntryState::from_sample(snap.data, snap.at, Some(&entry.kind))
-                };
-                Some((id, state))
-            })
-            .collect();
+        let results = restore_snapshots(&paths, &config);
         // 历史库（M5）非关键：打开失败降级内存库，不阻断启动
         let history = match HistoryStore::open(&paths.history()) {
             Ok(store) => store,

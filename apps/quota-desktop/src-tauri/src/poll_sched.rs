@@ -125,9 +125,17 @@ struct Scheduled {
     tx: Control,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum DiskChange {
+    Unchanged,
+    ListOnly,
+    Sources,
+}
+
 #[derive(Default)]
 pub(crate) struct PollScheduler {
     entries: Mutex<HashMap<String, Scheduled>>,
+    list_revision: Mutex<Option<u64>>,
 }
 
 impl PollScheduler {
@@ -201,14 +209,36 @@ impl PollScheduler {
         }
     }
 
+    /// 只留进程内的展示修订号，不在常驻调度器里另存整套头像或凭据。
+    fn observe_list(&self, providers: &[ProviderEntry]) -> bool {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        for p in providers {
+            (
+                &p.id,
+                &p.name,
+                &p.avatar,
+                &p.console_url,
+                &p.tray_window,
+                p.enabled,
+            )
+                .hash(&mut h);
+            serde_json::to_vec(&(&p.pricing, &p.primary_metric))
+                .unwrap()
+                .hash(&mut h);
+        }
+        let next = h.finish();
+        self.list_revision.lock().unwrap().replace(next) != Some(next)
+    }
+
     /// 对账与显式刷新共用同一轮差异计算；新计划自带首查，不能再唤醒一次。
     fn refresh_from_disk(
         &self,
         path: &std::path::Path,
         refresh: bool,
-        mut invalidate: impl FnMut(&str, bool),
+        mut invalidate: impl FnMut(&str, Option<&ProviderEntry>),
         mut start: impl FnMut(&ProviderEntry),
-    ) -> Result<bool, quota_core::config::ConfigError> {
+    ) -> Result<DiskChange, quota_core::config::ConfigError> {
         let cfg = quota_core::AppConfig::load(path)?;
         let mut missing: HashMap<_, _> = cfg
             .providers
@@ -230,12 +260,20 @@ impl PollScheduler {
             } else {
                 let same_account = missing
                     .get(id.as_str())
-                    .is_some_and(|p| plan.source.same_account(p));
+                    .copied()
+                    .filter(|p| plan.source.same_account(p));
                 retired.push((id.clone(), same_account));
                 false
             }
         });
-        let changed = !retired.is_empty() || !missing.is_empty();
+        let list_changed = self.observe_list(&cfg.providers);
+        let changed = if !retired.is_empty() || !missing.is_empty() {
+            DiskChange::Sources
+        } else if list_changed {
+            DiskChange::ListOnly
+        } else {
+            DiskChange::Unchanged
+        };
         for (id, same_account) in retired {
             invalidate(&id, same_account);
         }
@@ -252,6 +290,7 @@ fn interval(minutes: u32) -> Duration {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop {
+    use super::DiskChange;
     use crate::state::AppState;
     use quota_core::{AppConfig, ProviderEntry};
     use tauri::{AppHandle, Manager};
@@ -284,6 +323,7 @@ mod desktop {
         state.poll_scheduler.clear();
         match AppConfig::load(&state.paths.config()) {
             Ok(cfg) => {
+                state.poll_scheduler.observe_list(&cfg.providers);
                 for entry in cfg.providers {
                     sync_entry(app, state, &entry, false);
                 }
@@ -294,6 +334,7 @@ mod desktop {
 
     pub(crate) fn sync_disk(app: &AppHandle, refresh: bool) {
         let state = app.state::<AppState>();
+        let mut rebound = Vec::new();
         let result = state.commit_guard.with_config_write(|| {
             state.poll_scheduler.refresh_from_disk(
                 &state.paths.config(),
@@ -301,9 +342,17 @@ mod desktop {
                 |id, same_account| {
                     let lock = state.commit_guard.tracker.entry_lock(id);
                     let _entry = lock.lock().unwrap_or_else(|p| p.into_inner());
-                    state.commit_guard.tracker.bump_entry_rev(id, same_account);
                     state.results.write().unwrap().remove(id);
-                    if !same_account {
+                    if let Some(entry) = same_account {
+                        state.commit_guard.tracker.bump_route(entry);
+                        rebound.push(id.to_owned());
+                    } else {
+                        state.commit_guard.tracker.bump_entry_rev(id, false);
+                        state
+                            .message_center
+                            .lock()
+                            .unwrap()
+                            .retain_balance_groups(|group| group != id);
                         crate::commands::clear_balance_alerts_for_entries(
                             &state.paths.alert_state(),
                             &[id],
@@ -313,12 +362,20 @@ mod desktop {
                 |p| sync_entry(app, &state, p, false),
             )
         });
+        for id in rebound {
+            crate::commands::redispatch_pending_alerts(app, &state, Some(&id));
+        }
         match result {
-            Ok(true) => {
+            Ok(DiskChange::Sources) => {
+                crate::message_center::changed(app);
                 crate::commands::after_state_change(app, &state);
                 let _ = tauri::Emitter::emit(app, "providers-changed", ());
             }
-            Ok(false) => {}
+            Ok(DiskChange::ListOnly) => {
+                crate::tray::rebuild(app, &state);
+                crate::commands::emit_provider_list_changed(app);
+            }
+            Ok(DiskChange::Unchanged) => {}
             Err(e) => log::warn!("读取轮询配置失败：{e}"),
         }
     }
@@ -462,8 +519,14 @@ mod tests {
         step(1).await;
         let mut cfg = quota_core::AppConfig::load(&path).unwrap();
         cfg.providers[0].name = "只改名".into();
+        cfg.providers[0].avatar = Some("brand:deepseek".into());
+        cfg.providers[0].pricing = Some(quota_core::PricingConfig {
+            model: Some("display-only".into()),
+            ..Default::default()
+        });
         cfg.save(&path).unwrap();
-        sync(false);
+        assert_eq!(sync(false), DiskChange::ListOnly, "展示变更也须通知窗口");
+        assert_eq!(sync(false), DiskChange::Unchanged, "同一版展示只通知一次");
         step(1).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(invalidated.borrow().is_empty());

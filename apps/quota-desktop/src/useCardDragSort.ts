@@ -62,7 +62,8 @@ export interface CardDragSortOptions {
   /** 当前列表 id 顺序（与渲染顺序一致）。 */
   ids: string[];
   /** 拖拽/键盘调序完成后提交新顺序（同步数据更新；异步落库由调用方自理）。 */
-  onCommit: (orderedIds: string[]) => void;
+  onCommit: (orderedIds: string[], baseIds: string[]) => void;
+  onDragChange?: (active: boolean) => void;
 }
 
 export interface DragHandleProps {
@@ -94,6 +95,8 @@ export function useCardDragSort(options: CardDragSortOptions): CardDragSort {
   idsRef.current = ids;
   const onCommitRef = useRef(options.onCommit);
   onCommitRef.current = options.onCommit;
+  const onDragChange = useRef(options.onDragChange);
+  onDragChange.current = options.onDragChange;
   const phaseRef = useRef<DragPhase>("idle");
   phaseRef.current = phase;
 
@@ -151,10 +154,11 @@ export function useCardDragSort(options: CardDragSortOptions): CardDragSort {
         session.idsSnapshot.every((id, index) => id === idsRef.current[index]);
       if (commit && idsUnchanged && session.targetIndex !== session.dragIndex) {
         flushSync(() => {
-          onCommitRef.current(reorderIds(idsRef.current, session.dragIndex, session.targetIndex));
+          onCommitRef.current(reorderIds(session.idsSnapshot, session.dragIndex, session.targetIndex), session.idsSnapshot);
         });
       }
       clearCardInline(session.card);
+      onDragChange.current?.(false);
       setDragId(null);
       setShifts({});
       setPhase("idle");
@@ -244,6 +248,7 @@ export function useCardDragSort(options: CardDragSortOptions): CardDragSort {
         reducedMotion: window.matchMedia("(prefers-reduced-motion: reduce)").matches,
       };
       sessionRef.current = session;
+      onDragChange.current?.(true);
       // 跟手卡片 inline 直写（React 不知道这些 style，收尾负责清除）
       card.style.transition = "none";
       card.style.zIndex = "10";
@@ -360,7 +365,7 @@ export function useCardDragSort(options: CardDragSortOptions): CardDragSort {
             if (to == null) return;
             event.preventDefault();
             // 键盘调序无直写残留，走普通提交即可
-            onCommitRef.current(reorderIds(idsRef.current, index, to));
+            onCommitRef.current(reorderIds(idsRef.current, index, to), idsRef.current);
             // commit 后卡片 DOM 换位，把手元素重建——下一帧找回焦点保持键盘操作连续
             requestAnimationFrame(() => {
               // CSS.escape 防御导入配置可携带的任意字符 id（本机生成的

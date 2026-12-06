@@ -50,7 +50,6 @@ impl CenterMessage {
         }
     }
 
-    #[cfg(any(desktop, test))]
     fn balance_group(&self) -> Option<&str> {
         match self {
             Self::LowBalance { provider_id, .. } | Self::BalanceRecovered { provider_id, .. } => {
@@ -157,6 +156,15 @@ impl MessageCenterState {
         changed
     }
 
+    /// 配置提交内同时清卡和防乱序记录；已关闭的卡也可能仍有序号。
+    pub(crate) fn retain_balance_groups(&mut self, keep: impl Fn(&str) -> bool) {
+        self.messages
+            .retain(|m| m.balance_group().is_none_or(&keep));
+        #[cfg(any(desktop, test))]
+        self.newest.retain(|id, _| keep(id));
+        self.converge_seen();
+    }
+
     fn mark_all_seen(&mut self) {
         self.seen
             .extend(self.messages.iter().map(CenterMessage::id));
@@ -187,7 +195,7 @@ impl MessageCenterState {
     }
 }
 
-fn changed(app: &AppHandle) {
+pub(crate) fn changed(app: &AppHandle) {
     // 只发失效信号：跨线程事件即使交错，窗口重读的也是当前权威快照。
     let _ = app.emit(CHANGED, ());
 }
@@ -325,9 +333,14 @@ mod tests {
         );
         disk.save(&paths.alert_state()).unwrap();
         let mut snapshots = Snapshots::default();
-        snapshots
-            .entries
-            .insert(id.clone(), SnapshotEntry { data: vec![], at });
+        snapshots.entries.insert(
+            id.clone(),
+            SnapshotEntry {
+                data: vec![],
+                at,
+                source_hash: None,
+            },
+        );
         snapshots.save(&paths.snapshot()).unwrap();
         crate::settings::Settings {
             theme: "dark".into(),
@@ -430,6 +443,26 @@ mod tests {
     }
 
     /// 旧移交不能覆盖新边沿；24 小时到点不入列，不能挤掉现存卡片。
+    #[test]
+    fn round2_forgetting_balance_removes_seen_sequences_but_preserves_update() {
+        let mut center = MessageCenterState::default();
+        center.merge_message(CenterMessage::UpdateReady {
+            version: "2".into(),
+        });
+        center.accept_balance_notices(
+            [&recovered("a", 10, Some(7)), &recovered("b", 10, Some(5))],
+            10,
+        );
+        center.mark_all_seen();
+        center.dismiss("balance-recovered:b"); // 卡片已关，但仍留有防乱序记录
+        center.retain_balance_groups(|_| false);
+        assert_eq!(center.snapshot().seen, ["update-ready:2"]);
+        assert_eq!(center.snapshot().messages.len(), 1);
+        for id in ["a", "b"] {
+            assert!(center.accept_balance_notices([&recovered(id, 11, Some(1))], 11));
+        }
+    }
+
     #[test]
     fn session_order_and_historical_ttl_precede_merge() {
         let mut center = MessageCenterState::default();

@@ -153,7 +153,8 @@ fn live_background_entry<'a>(
     cfg.providers.iter().find(|live| {
         live.id == baseline.id
             && live.enabled
-            && !crate::commands::query_source_changed(baseline, live)
+            && crate::commands::source_fingerprint(baseline)
+                == crate::commands::source_fingerprint(live)
     })
 }
 
@@ -217,7 +218,7 @@ where
             recovery_threshold: live_settings.balance_recovery_threshold_percent,
             at,
         });
-        if remember_balance_alert(guard, &live_entry.id, ticket, action, at) {
+        if remember_balance_alert(guard, baseline_entry, ticket, action, at) {
             fresh.push(NotificationCandidate {
                 id: live_entry.id.clone(),
                 ticket,
@@ -1172,7 +1173,7 @@ mod tests {
         let to_invalidate = guard.tracker.issue_ticket(pid);
         assert!(remember_balance_alert(
             &guard,
-            pid,
+            &base_entry,
             to_invalidate,
             BalanceAlertAction::LowNotify {
                 remaining_percent: 8.0

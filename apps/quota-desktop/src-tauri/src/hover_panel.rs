@@ -296,13 +296,15 @@ impl HoverLifecycle {
         (!inside).then_some(self.generation)
     }
 
+    fn remaining_hidden(&self, delay: Duration) -> Duration {
+        self.hidden_since
+            .map_or(delay, |since| delay.saturating_sub(since.elapsed()))
+    }
+
     fn arm_idle(&mut self, delay: Duration) -> Timer {
         self.idle_destroy_generation += 1;
-        let since = self.hidden_since.get_or_insert_with(Instant::now);
-        Timer::new(
-            self.idle_destroy_generation,
-            delay.saturating_sub(since.elapsed()),
-        )
+        self.mark_hidden();
+        Timer::new(self.idle_destroy_generation, self.remaining_hidden(delay))
     }
 
     fn can_destroy(&self, ticket: u64, visible: bool) -> bool {
@@ -858,7 +860,10 @@ fn keep_alive(app: &AppHandle) {
     }
     let timer = with_life(app, |life| life.arm_idle(idle_destroy_delay()));
     if !timer.delay.is_zero() {
-        crate::webview_memory::on_hover_hidden(app.clone());
+        let remaining = with_life(app, |life| {
+            life.remaining_hidden(Duration::from_millis(400))
+        });
+        crate::webview_memory::on_hover_hidden(app.clone(), remaining);
     }
     after(app, timer, |app, ticket| {
         if let Some(window) = app.get_webview_window(LABEL) {
@@ -949,11 +954,14 @@ pub fn set_hover_panel_busy(app: AppHandle, busy: bool) {
     let Some(window) = app.get_webview_window(LABEL) else {
         return;
     };
-    let hidden = !busy && matches!(window.is_visible(), Ok(false));
+    let hidden = matches!(window.is_visible(), Ok(false));
     let rearm = with_life(&app, |life| life.set_busy(busy, hidden));
     if busy {
         // 忙通知可能晚于隐藏；同时撤销已经投递的 400 ms 挂起任务。
         cancel_pending_suspend(&app);
+        if hidden {
+            crate::webview_memory::on_hover_busy_hidden(&window);
+        }
     } else if rearm {
         keep_alive(&app);
     }
@@ -1233,6 +1241,10 @@ mod tests {
         life.set_busy(true, true);
         tokio::time::advance(Duration::from_secs(297)).await;
         assert!(life.set_busy(false, true));
+        assert_eq!(
+            life.remaining_hidden(Duration::from_millis(400)),
+            Duration::ZERO
+        );
         assert_eq!(
             life.arm_idle(Duration::from_secs(300)).delay,
             Duration::from_secs(3)

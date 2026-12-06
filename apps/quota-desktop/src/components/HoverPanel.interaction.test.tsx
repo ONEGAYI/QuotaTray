@@ -279,6 +279,28 @@ describe("刷新（T-31）", () => {
     await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenLastCalledWith(false));
   });
 
+  it("重叠的全刷和单刷共享忙态回执，最后一个查询结束才释放", async () => {
+    let ready!: () => void;
+    apiMock.setHoverPanelBusy.mockImplementationOnce(() => new Promise(resolve => { ready = resolve; }));
+    const replies: (() => void)[] = [];
+    ctx.queryOutcome = () => new Promise(resolve => replies.push(() => resolve({ok:true, data:[], at, error:null})));
+    render(<HoverPanel />);
+    fireEvent.click(rowButton("账户乙"));
+    const all = document.querySelector<HTMLButtonElement>(".qt-hover-actions button")!;
+    const one = within(drawer()).getByLabelText("刷新");
+    act(() => { all.click(); one.click(); });
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenCalledWith(true));
+    expect(apiMock.queryProvider).not.toHaveBeenCalled();
+    await act(async () => ready());
+    await waitFor(() => expect(replies).toHaveLength(2));
+    await act(async () => replies[1]());
+    expect(apiMock.setHoverPanelBusy.mock.calls).toEqual([[true]]);
+    await act(async () => replies[0]());
+    await waitFor(() => expect(replies).toHaveLength(3));
+    await act(async () => replies[2]());
+    await waitFor(() => expect(apiMock.setHoverPanelBusy.mock.calls).toEqual([[true],[false]]));
+  });
+
   it("头部全量刷新串行调用全部启用条目，失败汇总带账户名", async () => {
     ctx.queryOutcome = async (id) =>
       id === "b"

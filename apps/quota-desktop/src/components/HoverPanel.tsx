@@ -740,8 +740,25 @@ function HoverPanelInner() {
     [mode, openId, enabledProviders],
   );
 
+  // 忙态是查询的前置条件。重叠刷新共享同一份回执，释放后的新认领也按 IPC 顺序执行。
+  const busyLease = useRef({ count: 0, edge: Promise.resolve() });
+  async function whileRefreshing<T>(work: () => Promise<T>): Promise<T> {
+    const lease = busyLease.current;
+    const transition = (busy: boolean) => {
+      lease.edge = lease.edge.catch(() => {}).then(() => api.setHoverPanelBusy(busy));
+      return lease.edge;
+    };
+    if (lease.count++ === 0) transition(true);
+    try {
+      await lease.edge;
+      return await work();
+    } finally {
+      if (--lease.count === 0) await transition(false);
+    }
+  }
+
   const refreshOne = useMutation({
-    mutationFn: (id: string) => api.queryProvider(id),
+    mutationFn: (id: string) => whileRefreshing(() => api.queryProvider(id)),
     // 新一次尝试立即清掉上次错误：成功后不能残留「刷新失败」
     onMutate: () => setActionError(null),
     onSuccess: (outcome, id) => {
@@ -767,7 +784,7 @@ function HoverPanelInner() {
   // 单条失败不中断后续。平台查询失败以 QueryOutcome.ok=false 正常返回，
   // 必须按业务失败计入汇总，否则最常见的失败路径不会出现在横幅里。
   const refreshAll = useMutation({
-    mutationFn: async (ids: string[]) => {
+    mutationFn: (ids: string[]) => whileRefreshing(async () => {
       const { failed } = await refreshSequentially(
         ids,
         (id) => api.queryProvider(id),
@@ -785,7 +802,7 @@ function HoverPanelInner() {
           byId,
         );
       }
-    },
+    }),
     onError: (error) =>
       setBatchFailure({
         message: errorText(error),
@@ -848,9 +865,7 @@ function HoverPanelInner() {
   });
 
   const refreshBusy = refreshAll.isPending || refreshOne.isPending;
-  useEffect(() => {
-    void api.setHoverPanelBusy(refreshBusy).catch((e) => console.warn("同步悬停面板刷新状态失败：", e));
-  }, [refreshBusy]);
+
   const refresh = () => {
     setActionError(null);
     setBatchFailure(null);

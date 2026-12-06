@@ -39,6 +39,13 @@ const EditDialog = lazy(() => import("./components/EditDialog").then((m) => ({ d
 const SettingsDialog = lazy(() => import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })));
 const AvatarDialog = lazy(() => import("./components/AvatarDialog").then((m) => ({ default: m.AvatarDialog })));
 
+function inOrder(rows: ProviderEntry[] | undefined, ids: string[] | null): ProviderEntry[] | undefined {
+  if (!rows || !ids || rows.length !== ids.length) return rows;
+  const byId = new Map(rows.map(p => [p.id, p]));
+  const sorted = ids.map(id => byId.get(id));
+  return sorted.every((p): p is ProviderEntry => p !== undefined) ? sorted : rows;
+}
+
 function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
   platform: RuntimePlatform; initialTab: MainPanel; instanceAlreadyRunning?: boolean;
 }) {
@@ -126,32 +133,49 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
   const threshold = settings.data?.low_balance_remaining_percent ?? 20;
 
   const listRef = useRef<HTMLDivElement>(null);
-  const providerIds = useMemo(
-    () => (providers.data ?? []).map((entry) => entry.id),
-    [providers.data],
-  );
-  const commitDragOrder = useCallback(
-    (orderedIds: string[]) => {
-      const current = providers.data;
-      // 与当前列表对不上（拖拽中并发增删）：放弃乐观更新并跳过落库，
-      // 等待变更来源自身的刷新给出正确状态（后端集合校验保留作纵深防御）
-      if (!current || current.length !== orderedIds.length) return;
-      const byId = new Map(current.map((entry) => [entry.id, entry]));
-      const reordered = orderedIds
-        .map((id) => byId.get(id))
-        .filter((entry): entry is ProviderEntry => entry != null);
-      if (reordered.length !== orderedIds.length) return;
-      qc.setQueryData(["providers"], reordered);
-      void api.scheduleReorderProviders(orderedIds).catch(() => {
-        void qc.invalidateQueries({ queryKey: ["providers"] });
-      });
-    },
-    [providers.data, qc],
-  );
+  // providers 缓存只存已经读盘或写盘确认的顺序；拖动的乐观序是独立叠层。
+  const [previewOrder, setPreviewOrder] = useState<string[] | null>(null);
+  const [reorderFailed, setReorderFailed] = useState(false);
+  const order = useRef({ submitted: 0, confirmed: 0, dragging: false, afterDrag: null as (() => void) | null });
+  const displayed = useMemo(() => inOrder(providers.data, previewOrder), [providers.data, previewOrder]);
+  const providerIds = useMemo(() => displayed?.map(p => p.id) ?? [], [displayed]);
+  const commitDragOrder = useCallback((orderedIds: string[], baseIds: string[]) => {
+    const seq = ++order.current.submitted;
+    order.current.afterDrag = null;
+    setReorderFailed(false);
+    setPreviewOrder(orderedIds);
+    const whenCurrentAndIdle = (apply: () => void) => {
+      if (order.current.submitted !== seq) return;
+      if (order.current.dragging) order.current.afterDrag = () => whenCurrentAndIdle(apply);
+      else apply();
+    };
+    const save = runtime.mobile ? api.reorderProviders(orderedIds) : api.scheduleReorderProviders(orderedIds, baseIds);
+    void save.then(() => {
+      if (seq > order.current.confirmed) {
+        order.current.confirmed = seq;
+        qc.setQueryData<ProviderEntry[]>(["providers"], rows => inOrder(rows, orderedIds));
+      }
+      if (seq === order.current.submitted) setPreviewOrder(null);
+    }, () => whenCurrentAndIdle(() => {
+      setPreviewOrder(null); // 立即恢复最近确认序；CLI 可能在拖动期间另外改过磁盘。
+      setReorderFailed(true);
+      void api.listProviders().then(rows => whenCurrentAndIdle(() => {
+        qc.setQueryData(["providers"], rows);
+      }), () => { /* 补读失败时仍展示确认序和操作错误。 */ });
+    }));
+  }, [qc, runtime.mobile]);
   const dragSort = useCardDragSort({
     containerRef: listRef,
     ids: providerIds,
     onCommit: commitDragOrder,
+    onDragChange: (active) => {
+      order.current.dragging = active;
+      if (!active) {
+        const apply = order.current.afterDrag;
+        order.current.afterDrag = null;
+        apply?.();
+      }
+    },
   });
   const handleEdit = useCallback((provider: ProviderEntry, usageCurrency?: string) => {
     setEditing(provider);
@@ -246,6 +270,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
               runtime.mobile ? <div className="qt-loading-card">{t("app.loading")}</div>
                 : <div role="status" aria-label={t("app.loading")} aria-busy="true"><AccountCardsSkeleton /></div>
             )}
+            {reorderFailed && <p className="qt-inline-error" role="alert">{t("app.reorderFailed")}</p>}
             {providers.isError && (
               <p className="qt-inline-error">
                 {t("app.configError", { msg: String(providers.error) })}
@@ -261,7 +286,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
               ref={listRef}
               className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
             >
-              {!waitingForSamples && (providers.data ?? []).map((entry) => {
+              {!waitingForSamples && (displayed ?? []).map((entry) => {
                 const nativeProviderId =
                   entry.kind.type === "native" ? entry.kind.provider : undefined;
                 return (
@@ -370,9 +395,20 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
 function BootLayer() {
   const [bootHints] = useState(() => parseBootSurfaceHints(window.location.search));
   const boot = useBootState();
+  const waiting = Boolean(boot.data?.pendingPortableInit || boot.data?.portableInitInProgress);
+  const refetch = boot.refetch;
+  useEffect(() => {
+    if (!waiting) return;
+    let active = true;
+    const refresh = () => { if (active) void refetch(); };
+    const stop = listen("portable-init-finished", refresh);
+    // 补上首次读状态与监听注册之间已结束的初始化。
+    void stop.then(refresh).catch(console.error);
+    return () => { active = false; void stop.then(off => off(), () => {}); };
+  }, [waiting, refetch]);
   if (boot.isLoading) return <MainWindowSkeleton tab={bootHints.tab} platform={bootHints.platform} />;
-  if (boot.data?.pendingPortableInit) {
-    return <PortableInitGate onDone={() => void boot.refetch()} />;
+  if (waiting) {
+    return <PortableInitGate inProgress={Boolean(boot.data?.portableInitInProgress)} onDone={() => void refetch()} />;
   }
   return <AppInner platform={boot.data?.platform ?? bootHints.platform} initialTab={bootHints.tab}
     instanceAlreadyRunning={boot.data?.instanceAlreadyRunning} />;

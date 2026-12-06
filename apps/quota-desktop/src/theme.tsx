@@ -18,7 +18,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "./api";
 import { useSettings } from "./queries";
 import { applyThemeTransition, themeTriggerOrigin } from "./themeTransition";
-import { parseBootSurfaceHints } from "./components/Skeleton";
+import { cacheThemePreference, initialSurfaceTheme } from "./components/Skeleton";
 
 export type ResolvedTheme = "light" | "dark";
 
@@ -39,13 +39,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   const settings = useSettings();
   const setting = settings.data?.theme;
   const [resolved, setResolved] = useState<ResolvedTheme>(
-    () => parseBootSurfaceHints(window.location.search).theme ?? systemTheme(),
+    () => initialSurfaceTheme(window.location.search),
   );
 
   // 三态解析；system 时跟随系统变化（mq change）——系统变色同样从主题按钮
   // 位置圆形扩散（themeTriggerOrigin，按钮不在才回退视口中心）
   useEffect(() => {
     if (!setting) return; // 设置未到：沿用原生窗口传入的首帧主题。
+    cacheThemePreference(setting);
     const apply = () => setResolved(resolveSetting(setting));
     apply();
     if (setting !== "system") return;

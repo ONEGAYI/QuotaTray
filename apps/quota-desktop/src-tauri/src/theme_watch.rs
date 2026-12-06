@@ -69,13 +69,29 @@ pub(crate) fn sync_with_fallback(app: &AppHandle, state: &AppState, fallback: bo
 #[cfg_attr(mobile, allow(dead_code))]
 pub(crate) fn spawn(_app: AppHandle) {}
 
+#[cfg(any(windows, test))]
+fn retry_delay(attempt: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(match attempt {
+        0 => 5,
+        1 => 15,
+        _ => 60,
+    })
+}
+
 #[cfg(windows)]
 pub(crate) fn spawn(app: AppHandle) {
     if let Err(e) = std::thread::Builder::new()
         .name("tray-theme".into())
         .spawn(move || {
-            if let Err(e) = watch(&app) {
-                log::warn!("Windows 系统主题监听已退出：{e}");
+            let mut attempt = 0usize;
+            while let Err(e) = watch(&app, || attempt = 0) {
+                let delay = retry_delay(attempt);
+                log::warn!(
+                    "Windows 系统主题监听暂不可用，{} 秒后重试：{e}",
+                    delay.as_secs()
+                );
+                std::thread::sleep(delay);
+                attempt = attempt.saturating_add(1);
             }
         })
     {
@@ -84,7 +100,7 @@ pub(crate) fn spawn(app: AppHandle) {
 }
 
 #[cfg(windows)]
-fn watch(app: &AppHandle) -> std::io::Result<()> {
+fn watch(app: &AppHandle, mut registered: impl FnMut()) -> std::io::Result<()> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use tauri::Manager;
     use windows_sys::Win32::{
@@ -118,6 +134,7 @@ fn watch(app: &AppHandle) -> std::io::Result<()> {
         if err != ERROR_SUCCESS {
             return Err(std::io::Error::from_raw_os_error(err as i32));
         }
+        registered();
         if state.settings.read().unwrap().theme == "system" {
             sync_resolved_theme(app, &state);
         }
@@ -132,6 +149,12 @@ mod tests {
     use super::*;
 
     /// 显式设置优先；系统档和未知值都跟随原生深浅色。
+    #[test]
+    fn round2_registry_retry_is_bounded_and_never_spins() {
+        let delays = [0, 1, 2, 3, usize::MAX].map(|attempt| retry_delay(attempt).as_secs());
+        assert_eq!(delays, [5, 15, 60, 60, 60]);
+    }
+
     #[test]
     fn explicit_theme_overrides_system_and_unknown_follows_it() {
         for system in [false, true] {

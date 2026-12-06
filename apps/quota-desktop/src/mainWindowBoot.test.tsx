@@ -79,6 +79,8 @@ it("二次唤起从原主题和统计页骨架接到真实页；提示三秒，�
 
 function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => false, samples: Record<string, unknown> = {}) {
   const reorder = vi.fn();
+  const immediate = vi.fn();
+
   const close = vi.fn();
   mockIPC((cmd, args) => {
     switch (cmd) {
@@ -86,7 +88,12 @@ function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => 
       case "take_pending_instance_notice": return takeNotice();
       case "get_settings": return { theme: "light", language: "zh", usage_comparison_series: [] };
       case "list_providers": return ids.map((id) => ({ id, name: id, enabled: true, kind: { type: "native", provider: "deepseek" } }));
-      case "schedule_reorder_providers": return reorder(args);
+      case "schedule_reorder_providers": {
+        const { ids, baseIds, receipt } = args as {ids: string[]; baseIds: string[]; receipt: {onmessage: (saved: boolean) => void}};
+        void Promise.resolve(reorder({ids, baseIds})).then(() => receipt.onmessage(true), () => receipt.onmessage(false));
+        return;
+      }
+      case "reorder_providers": return immediate(args);
       case "plugin:window|close": return close();
       case "get_message_center_state": return { messages: [], seen: [] };
       case "get_snapshots": case "get_provider_states": return samples[cmd] ?? {};
@@ -94,7 +101,7 @@ function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => 
       case "plugin:window|is_maximized": return false;
     }
   }, { shouldMockEvents: true });
-  return { reorder, close };
+  return { reorder, immediate, close };
 }
 
 it.each(["get_snapshots", "get_provider_states"])("账户已返回时仍显示骨架，首份 %s 读数到达立即显示", async (first) => {
@@ -154,14 +161,98 @@ it("每次键盘重排立即托管给 Rust，关闭、F5 卸载都不补写或�
   const handle = container.querySelector("[data-card-id='A'] .qt-drag-handle")!;
   vi.stubGlobal("requestAnimationFrame", () => 0);
   fireEvent.keyDown(handle, { key: "ArrowDown" });
-  expect(reorder).toHaveBeenNthCalledWith(1, { ids: ["B", "A", "C"] });
+  expect(reorder).toHaveBeenNthCalledWith(1, { ids: ["B", "A", "C"], baseIds: ["A", "B", "C"] });
   await waitFor(() => expect(container.querySelector("[data-card-id]")?.getAttribute("data-card-id")).toBe("B"));
   fireEvent.keyDown(handle, { key: "ArrowDown" });
-  expect(reorder).toHaveBeenNthCalledWith(2, { ids: ["B", "C", "A"] });
+  expect(reorder).toHaveBeenNthCalledWith(2, { ids: ["B", "C", "A"], baseIds: ["B", "A", "C"] });
   await act(async () => { await emit("tauri://close-requested"); });
   fireEvent(window, new Event("pagehide"));
   unmount();
   await act(async () => save.resolve());
   expect(close).not.toHaveBeenCalled();
   expect(reorder).toHaveBeenCalledTimes(2);
+});
+
+it("Android 排序立即写盘；旧失败不回滚新拖动，最新失败才回到确认序并提示", async () => {
+  const { reorder, immediate } = mockMain(Promise.resolve({ platform: "android" }), ["A","B","C"]);
+  let rejectFirst!: (e: Error) => void;
+  let rejectLast!: (e: Error) => void;
+  immediate.mockImplementationOnce(() => new Promise((_, no) => { rejectFirst = no; }))
+    .mockImplementationOnce(() => new Promise((_, no) => { rejectLast = no; }));
+  const { container } = await mountWindow();
+  await screen.findByText("A");
+  vi.stubGlobal("requestAnimationFrame", () => 0);
+  const order = () => [...container.querySelectorAll("[data-card-id]")].map(n => n.getAttribute("data-card-id")).join("");
+  const down = () => fireEvent.keyDown(container.querySelector("[data-card-id='A'] .qt-drag-handle")!, {key:"ArrowDown"});
+  down();
+  await waitFor(() => expect(order()).toBe("BAC"));
+  down();
+  await waitFor(() => expect(order()).toBe("BCA"));
+  expect(immediate).toHaveBeenNthCalledWith(2, { ids: ["B","C","A"] });
+  expect(reorder).not.toHaveBeenCalled();
+  await act(async () => rejectFirst(new Error("private-path")));
+  expect(order()).toBe("BCA");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => rejectLast(new Error("private-path")));
+  await waitFor(() => expect(order()).toBe("ABC"));
+  expect((await screen.findByRole("alert")).textContent).toMatch(/排序|顺序/);
+  expect(container.textContent).not.toContain("private-path");
+});
+
+it("失败补读晚于下一次提交返回时，不覆盖已确认的新排序", async () => {
+  const { reorder } = mockMain(Promise.resolve({ platform: "desktop" }), ["A","B","C"]);
+  const { container } = await mountWindow();
+  await screen.findByText("A");
+  const { api } = await import("./api");
+  const obsolete = pending<Awaited<ReturnType<typeof api.listProviders>>>();
+  const read = vi.spyOn(api, "listProviders").mockReturnValueOnce(obsolete.promise);
+  reorder.mockRejectedValueOnce(new Error("private-path")).mockResolvedValueOnce(undefined);
+  vi.stubGlobal("requestAnimationFrame", () => 0);
+  const key = (id: string) => fireEvent.keyDown(container.querySelector(`[data-card-id='${id}'] .qt-drag-handle`)!, { key:"ArrowDown" });
+  const order = () => [...container.querySelectorAll("[data-card-id]")].map(n => n.getAttribute("data-card-id")).join("");
+  key("A");
+  await screen.findByRole("alert");
+  expect(read).toHaveBeenCalledOnce();
+  key("B");
+  await waitFor(() => expect(order()).toBe("ACB"));
+  await act(async () => obsolete.resolve(["B","C","A"].map(id => ({id,name:id,enabled:true,kind:{type:"native",provider:"deepseek"}}))));
+  expect(order()).toBe("ACB");
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it.each([true,false])("初始化中的重开窗口禁止操作，完成事件刷新到 ready=%s", async (success) => {
+  let flags = { pendingPortableInit:false, portableInitInProgress:true, ready:false };
+  mockIPC((cmd) => {
+    if (cmd === "get_boot_state") return { platform:"desktop", ...flags };
+    if (cmd === "get_settings") return { theme:"light", language:"zh" };
+    if (cmd === "get_message_center_state") return {messages:[], seen:[]};
+    if (["list_providers","list_native_metas","get_querying_providers","set_app_foreground"].includes(cmd)) return [];
+    return null;
+  }, { shouldMockEvents:true });
+  await mountWindow();
+  const button = await screen.findByRole("button", { name:/初始化中/ });
+  expect((button as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name:zh["portable.cancel"] }) as HTMLButtonElement).disabled).toBe(true);
+  flags = { ready:success, pendingPortableInit:!success, portableInitInProgress:false };
+  await act(async () => { await emit("portable-init-finished"); });
+  if (success) expect(await screen.findByText(zh["app.emptyTitle"])).toBeTruthy();
+  else await waitFor(() => expect((screen.getByRole("button", {name:zh["portable.cancel"]}) as HTMLButtonElement).disabled).toBe(false));
+});
+
+it("Android 缓存显式主题，静态 URL 从首帧到设置到达前都保持深色", async () => {
+  mockIPC(cmd => cmd === "get_settings" ? { theme:"dark",language:"zh" } : new Promise(() => {}), { shouldMockEvents:true });
+  const first = await mountWindow();
+  await waitFor(() => expect(document.documentElement.classList.contains("dark")).toBe(true));
+  first.unmount();
+  vi.resetModules();
+  document.documentElement.classList.remove("dark");
+  applyInitialThemeClass("");
+  expect(document.documentElement.classList.contains("dark")).toBe(true);
+  applyInitialThemeClass("?theme=light");
+  expect(document.documentElement.classList.contains("dark")).toBe(false);
+  mockIPC(() => new Promise(() => {}), { shouldMockEvents:true });
+  applyInitialThemeClass("");
+  await mountWindow();
+  expect(document.documentElement.classList.contains("dark")).toBe(true);
+  localStorage.clear();
 });

@@ -17,4 +17,4 @@
 - 骨架本身首帧直接可见。扫光是独立的业务长动画（`1.35s linear infinite`），只移动高光，不改变占位尺寸。数据就绪时替换骨架，给**真实内容**挂 `.qt-skeleton-reveal`，用 `--qt-dur-2` 淡入。开启 `prefers-reduced-motion: reduce` 时移除扫光与入场动画，只留静态柔和底纹，内容直接出现。
 - 容器标 `aria-busy="true"`；纯装饰骨架块标 `aria-hidden="true"`。不生成可聚焦或可点击的假控件，不使用原生 `title=`（见 [T-001](tooltip.md)）。
 
-**代码锚点**：`apps/quota-desktop/src/components/Skeleton.tsx` 导出 `parseBootSurfaceHints`、`applyInitialThemeClass`、`HoverPanelSkeleton` 和 `MainWindowSkeleton`。接线时在外部模块入口、首次渲染前同步应用 URL 主题（缺省跟随系统）；不在 `index.html` 内联脚本。样式见 `apps/quota-desktop/src/index.css` 的 `.qt-skeleton-block`、`qt-skeleton-shimmer` 与 `.qt-skeleton-reveal`。
+**代码锚点**：`apps/quota-desktop/src/components/Skeleton.tsx` 导出 `parseBootSurfaceHints`、`applyInitialThemeClass`、`HoverPanelSkeleton` 和 `MainWindowSkeleton`。首次渲染前在外部模块入口同步应用 URL 主题；无主题参数的静态窗口沿用本机缓存的显式偏好，系统档或缓存不可读时跟随系统。主题上下文以同一初始值接手；不在 `index.html` 内联脚本。样式见 `apps/quota-desktop/src/index.css` 的 `.qt-skeleton-block`、`qt-skeleton-shimmer` 与 `.qt-skeleton-reveal`。

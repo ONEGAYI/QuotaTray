@@ -99,7 +99,11 @@ pub struct Settings {
     #[serde(default)]
     pub usage_marker_lines: Option<Vec<u64>>,
     /// 主窗口正常态几何、最大化意图和页签；仅存本机，不随配置迁移。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "window_geometry::deserialize_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub main_window_state: Option<MainWindowState>,
 }
 
@@ -346,19 +350,31 @@ impl Settings {
         saved: MainWindowState,
     ) -> std::io::Result<()> {
         self.main_window_state = Some(saved);
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let mut disk: serde_json::Map<String, serde_json::Value> =
-                    serde_json::from_slice(&bytes)?;
-                disk.insert(
-                    "main_window_state".into(),
-                    serde_json::to_value(&self.main_window_state)?,
-                );
-                save_json(path, &disk)
+        self.save_field(path, "main_window_state", &self.main_window_state)
+    }
+
+    pub(crate) fn save_comparison_series(
+        &mut self,
+        path: &Path,
+        value: Option<Vec<quota_core::UsageComparisonSeries>>,
+    ) -> std::io::Result<()> {
+        let value = value.map(quota_core::sanitize_usage_comparison_series);
+        self.save_field(path, "usage_comparison_series", &value)?;
+        self.usage_comparison_series = value;
+        Ok(())
+    }
+
+    /// 已有文件只改所属字段。只有文件不存在时才以会话设置为初始值。
+    fn save_field(&self, path: &Path, key: &str, value: &impl Serialize) -> std::io::Result<()> {
+        let mut disk: serde_json::Map<String, serde_json::Value> = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                serde_json::from_value(serde_json::to_value(self)?)?
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.save(path),
-            Err(e) => Err(e),
-        }
+            Err(e) => return Err(e),
+        };
+        disk.insert(key.to_owned(), serde_json::to_value(value)?);
+        save_json(path, &disk)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), std::io::Error> {
@@ -465,6 +481,18 @@ mod tests {
         assert_eq!(
             serde_json::to_value(loaded).unwrap()["main_window_state"],
             serde_json::json!({"width":900,"height":700,"maximized":true,"last_tab":"accounts"})
+        );
+    }
+
+    #[test]
+    fn round2_bad_geometry_isolated_from_theme_language_and_proxy() {
+        let json = r#"{"main_window_state":{"width":-1},"theme":"dark","language":"en","update_proxy_host":"localhost","update_proxy_port":7890}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.main_window_state, None);
+        assert_eq!((s.theme.as_str(), s.language.as_str()), ("dark", "en"));
+        assert_eq!(
+            (s.update_proxy_host.as_deref(), s.update_proxy_port),
+            (Some("localhost"), Some(7890))
         );
     }
 

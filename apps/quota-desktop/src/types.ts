@@ -384,6 +384,7 @@ export interface BootStateDto {
   ready: boolean;
   /** 便携首启待确认（ready=false 时的唯一成因）。 */
   pendingPortableInit: boolean;
+  portableInitInProgress: boolean;
   /** 重建主窗的单实例提示；后端只交付一次。 */
   instanceAlreadyRunning?: boolean;
   /** UI 壳层平台：Android 使用触摸优先布局，其余目标沿用桌面布局。 */

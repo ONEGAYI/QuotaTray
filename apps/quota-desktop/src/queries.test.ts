@@ -107,19 +107,23 @@ describe("Provider 跨窗口变更事件", () => {
     ]);
   });
 
-  it("头像变更只刷新列表，不打断正在等待的额度查询", async () => {
+  it.each([
+    ["provider-avatar-changed", "p1"],
+    ["providers-changed", { listOnly: true }],
+  ] as const)("%s 展示变更只刷新列表，不动快照和额度查询", async (name, payload) => {
     const qc = new QueryClient();
     const queryProvider = vi.fn(() => new Promise<number>(() => {}));
     const observer = new QueryObserver(qc, { queryKey: ["provider", "p1"], queryFn: queryProvider });
     const unsubscribe = observer.subscribe(() => {});
     let notifyAvatarChanged = () => {};
     vi.mocked(listen).mockImplementation(async (event, handler) => {
-      if (event === "provider-avatar-changed") {
-        notifyAvatarChanged = () => handler({ event, id: 1, payload: "p1" });
+      if (event === name) {
+        notifyAvatarChanged = () => handler({ event, id: 1, payload });
       }
       return () => {};
     });
-    vi.mocked(api.listProviders).mockResolvedValue([]);
+    vi.mocked(api.listProviders).mockClear().mockResolvedValue([]);
+    const invalidate = vi.spyOn(qc, "invalidateQueries");
     const { result, unmount } = renderHook(() => useProviders(), {
       wrapper: ({ children }: PropsWithChildren) => createElement(QueryClientProvider, { client: qc }, children),
     });
@@ -127,6 +131,7 @@ describe("Provider 跨窗口变更事件", () => {
     try {
       await waitFor(() => expect(result.current.isSuccess).toBe(true));
       act(notifyAvatarChanged);
+      expect(invalidate.mock.calls.map(([filter]) => filter?.queryKey)).toEqual([["providers"]]);
       await waitFor(() => expect(api.listProviders).toHaveBeenCalledTimes(2));
       expect(queryProvider).toHaveBeenCalledTimes(1);
     } finally {
