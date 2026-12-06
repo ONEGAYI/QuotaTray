@@ -1,5 +1,6 @@
 // IPC 封装：全部后端交互收敛于此，组件不直接触碰 invoke。
 import { invoke } from "@tauri-apps/api/core";
+import type { MainPanel } from "./mainPanelView";
 import type { CenterMessage } from "./components/messageCenterView";
 import type {
   BootStateDto,
@@ -36,6 +37,7 @@ export interface MessageCenterSnapshot {
 export const api = {
   /** 启动状态：pendingPortableInit=true 时前端渲染便携首启确认页。 */
   getBootState: (): Promise<BootStateDto> => invoke("get_boot_state"),
+  setMainWindowTab: (tab: MainPanel): Promise<void> => invoke("set_main_window_tab", { tab }),
   /** 便携首启确认：创建主密钥并补齐后端启动（用户已显式确认）。 */
   confirmPortableInit: (): Promise<void> => invoke("confirm_portable_init"),
   /** 便携首启取消：清理 Data（仅 WebView2 缓存）并退出应用。 */

@@ -3,7 +3,7 @@
 //! 职责（GUI-spec §1：GUI 是薄层，业务在 core）：
 //! - 组装 Tauri：单实例（首位注册）、自启、托盘、悬停浮窗、窗口事件、IPC 命令；
 //! - 初始化 [`AppState`]（保险库 / 引擎 / 设置 / 快照恢复）；
-//! - 窗口关闭 = 隐藏收托盘，退出只走托盘菜单（退出时清理托盘图标）。
+//! - 桌面主窗按需创建，关闭释放 WebView；托盘与后台会话继续运行。
 
 #[cfg(target_os = "android")]
 mod apk_install;
@@ -28,6 +28,8 @@ mod hover_panel;
 #[path = "hover_panel_mobile.rs"]
 mod hover_panel;
 mod i18n;
+#[cfg(desktop)]
+mod main_window;
 mod message_center;
 /// Android 系统通知设置页 JNI 桥（消息中心二阶）。
 #[cfg(target_os = "android")]
@@ -52,6 +54,13 @@ mod webview_memory;
 
 use quota_core::{RuntimeMode, SecretStore};
 use tauri::Manager;
+
+#[cfg(desktop)]
+use main_window::request_app_exit;
+#[cfg(mobile)]
+fn request_app_exit(app: &tauri::AppHandle) {
+    app.exit(0);
+}
 
 /// 数据目录调试参数：`--data-dir <path>` 覆盖 `~/.quotatray`（烟测隔离用）。
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -171,15 +180,31 @@ fn finish_setup(
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn activate_main(app: &tauri::AppHandle) {
+    let exists = app.get_webview_window(main_window::LABEL).is_some();
+    if !exists {
+        // 建窗之前登记：新页面可能在 show/focus 返回前就已读取启动状态。
+        app.state::<main_window::MainWindowLifecycle>()
+            .queue_instance_notice();
+    }
     tray::show_main(app);
-    let _ = tauri::Emitter::emit(app, "instance-already-running", ());
+    if exists {
+        let _ = tauri::Emitter::emit_to(app, main_window::LABEL, "instance-already-running", ());
+    }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn mark_startup_ready(app: &tauri::AppHandle) {
-    if app.state::<startup::StartupActivation>().mark_ready() {
-        activate_main(app);
+#[cfg(desktop)]
+fn open_startup_window(app: &tauri::AppHandle, requires_confirmation: bool) -> tauri::Result<()> {
+    let activated = app.state::<startup::StartupActivation>().mark_ready();
+    if activated {
+        app.state::<main_window::MainWindowLifecycle>()
+            .queue_instance_notice();
     }
+    if activated
+        || startup::should_open_main_on_startup(std::env::args().skip(1), requires_confirmation)
+    {
+        main_window::ensure_main_window(app)?;
+    }
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -247,17 +272,6 @@ pub fn run() {
         None
     };
     let context = tauri::generate_context!();
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let context = {
-        let mut context = context;
-        // 在窗口创建前隐藏，避免自启时先闪出主页面再收托盘。
-        startup::configure_main_window(
-            context.config_mut(),
-            std::env::args().skip(1),
-            pending_portable_init,
-        );
-        context
-    };
     let builder = startup_builder::prepare(
         tauri::Builder::default(),
         hover_panel::HoverPanelState::default(),
@@ -265,6 +279,7 @@ pub fn run() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = builder
         .manage(startup::StartupActivation::default())
+        .manage(main_window::MainWindowLifecycle::default())
         // 单实例必须首位注册：第二实例启动即回调后退出。
         // 取舍：插件 Windows 实现是会话命名空间 mutex（{identifier}-sim），
         // 非 spec 提及的 Global\ 跨会话形态——同机同用户单 GUI 的目标场景下
@@ -273,7 +288,15 @@ pub fn run() {
             startup::activate_existing(argv.iter().skip(1), || {
                 // 主窗口可能尚未创建；早到的手动请求等 setup 完成后补发。
                 if app.state::<startup::StartupActivation>().request_manual() {
-                    activate_main(app);
+                    // Windows 插件在同步 WM_COPYDATA 栈上回调。先退栈，
+                    // 再从线程池投递 UI 任务；各平台都只在主线程查找/建窗。
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let app = handle.clone();
+                        if let Err(e) = handle.run_on_main_thread(move || activate_main(&app)) {
+                            log::warn!("无法调度单实例唤起：{e}");
+                        }
+                    });
                 }
             });
         }))
@@ -284,7 +307,7 @@ pub fn run() {
         );
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let builder = builder.plugin(tauri_plugin_fs::init());
-    builder
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -312,7 +335,7 @@ pub fn run() {
                     pending: std::sync::Mutex::new(Some(mode)),
                 });
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                mark_startup_ready(app.handle());
+                open_startup_window(app.handle(), true)?;
                 return Ok(());
             }
             let state = match state::AppState::init(mode.clone()) {
@@ -334,13 +357,7 @@ pub fn run() {
             };
             finish_setup(app.handle(), state)?;
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            mark_startup_ready(app.handle());
-            #[cfg(desktop)]
-            if let Some(main) = app.get_webview_window("main")
-                && matches!(main.is_visible(), Ok(false))
-            {
-                webview_memory::on_main_started_hidden(main);
-            }
+            open_startup_window(app.handle(), false)?;
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if !tauri::is_dev() && matches!(mode, RuntimeMode::Installed { data_dir: None }) {
                 // 安装/升级可能删除执行项；配置中的开启意图不能只靠开关
@@ -360,26 +377,31 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                // 便携首启门控期间无托盘：放行关闭 = 真退出
-                // （否则隐藏后成无图标僵尸进程，只能再启动一次唤回）
-                let gating = window
-                    .app_handle()
-                    .try_state::<state::BootGate>()
-                    .is_some_and(|gate| gate.pending.lock().unwrap().is_some());
-                if gating {
-                    window.app_handle().exit(0);
-                    return;
+            #[cfg(desktop)]
+            if window.label() == main_window::LABEL {
+                match event {
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                        main_window::track_geometry(window)
+                    }
+                    tauri::WindowEvent::CloseRequested { .. } => {
+                        if window
+                            .try_state::<state::BootGate>()
+                            .is_some_and(|g| g.pending.lock().unwrap().is_some())
+                        {
+                            main_window::request_app_exit(window.app_handle());
+                        } else {
+                            main_window::save_on_close(window);
+                        }
+                        // 不拦截关闭；Tauri 销毁 main，下次按同一 label 重建。
+                    }
+                    _ => {}
                 }
-                // 关闭按钮 = 隐藏收托盘；真正退出只走托盘菜单
-                if window.hide().is_ok()
-                    && window.label() == "main"
-                    && let Some(main) = window.get_webview_window("main")
-                {
-                    webview_memory::on_main_hidden(&main);
-                }
+            } else if window.label() == hover_panel::LABEL
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                // 阶梯二悬停窗仍复用实例。
                 api.prevent_close();
+                hover_panel::hide(window.app_handle());
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let _ = (window, event);
@@ -419,6 +441,7 @@ pub fn run() {
             commands::set_resolved_theme,
             commands::get_snapshots,
             commands::get_boot_state,
+            commands::set_main_window_tab,
             commands::confirm_portable_init,
             commands::cancel_portable_init,
             commands::open_update_dir,
@@ -445,6 +468,19 @@ pub fn run() {
             hover_panel::hide_hover_panel,
             hover_panel::open_main_window,
         ])
-        .run(context)
+        .build(context)
         .expect("QuotaTray 启动失败");
+    app.run(|app, event| {
+        #[cfg(desktop)]
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+            if code.is_none() && !main_window::exit_allowed(app) {
+                api.prevent_exit();
+            } else if let Some(main) = app.get_webview_window(main_window::LABEL) {
+                // 托盘退出/启动安装包不会先派发主窗 CloseRequested。
+                main_window::save_on_close(&main.as_ref().window());
+            }
+        }
+        #[cfg(mobile)]
+        let _ = (app, event);
+    });
 }

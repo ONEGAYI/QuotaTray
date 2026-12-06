@@ -2816,15 +2816,14 @@ fn persist_usage_comparison_settings(
     state: &AppState,
     value: Option<Vec<quota_core::UsageComparisonSeries>>,
 ) -> Result<(), String> {
-    let mut settings = state.settings.read().unwrap().clone();
-    settings.usage_comparison_series = value;
-    settings.sanitize();
-    let lang = Lang::parse(&settings.language);
-    settings
-        .save(&state.paths.settings())
-        .map_err(|e| lang.err_settings_save(&e))?;
-    *state.settings.write().unwrap() = settings;
-    Ok(())
+    let mut current = state.settings.write().unwrap();
+    let lang = Lang::parse(&current.language);
+    current
+        .save_change(&state.paths.settings(), |s| {
+            s.usage_comparison_series = value;
+            s.sanitize();
+        })
+        .map_err(|e| lang.err_settings_save(&e))
 }
 
 /// 设置落盘的共用副作用核心（save_settings / patch_settings 共用）。
@@ -2838,8 +2837,12 @@ fn persist_usage_comparison_settings(
 fn persist_settings(
     app: &AppHandle,
     state: &AppState,
-    mut settings: Settings,
+    edit: impl FnOnce(&mut Settings),
 ) -> Result<(), String> {
+    // 与主窗关闭、托盘/后台写入共用同一写锁；不持锁调用原生托盘或引擎。
+    let mut current = state.settings.write().unwrap();
+    let mut settings = Settings::load(&state.paths.settings());
+    edit(&mut settings);
     let lang = Lang::parse(&settings.language);
     settings.sanitize();
     // 阈值组合硬门禁（#132）：非法组合阻止落盘（前端已就地拦截，此处
@@ -2852,25 +2855,20 @@ fn persist_settings(
     ) {
         return Err(lang.err_recovery_threshold_conflict());
     }
-    let old_autostart = state.settings.read().unwrap().autostart;
-
-    let (old_proxy_port, old_proxy_host) = {
-        let s = state.settings.read().unwrap();
-        (s.update_proxy_port, s.update_proxy_host.clone())
-    };
+    let old_autostart = current.autostart;
+    let (old_proxy_port, old_proxy_host) =
+        (current.update_proxy_port, current.update_proxy_host.clone());
     settings
         .save(&state.paths.settings())
         .map_err(|e| lang.err_settings_save(&e))?;
-    {
-        let mut current = state.settings.write().unwrap();
-        #[cfg(desktop)]
-        if current.refresh_interval_minutes != settings.refresh_interval_minutes {
-            state
-                .poll_scheduler
-                .set_interval(settings.refresh_interval_minutes);
-        }
-        *current = settings.clone();
+    #[cfg(desktop)]
+    if current.refresh_interval_minutes != settings.refresh_interval_minutes {
+        state
+            .poll_scheduler
+            .set_interval(settings.refresh_interval_minutes);
     }
+    *current = settings.clone();
+    drop(current);
     // Android：后台刷新调度随设置落盘即时同步（开关/周期变更生效，
     // UPDATE 策略见 background.rs；失败仅日志，不影响保存结果）。
     // 置于 autostart 分支之前——其失败路径 return Err 提前退出，后置
@@ -2910,24 +2908,22 @@ fn persist_settings(
     };
     if let Err(e) = autostart_result {
         // 回滚 autostart 意图（磁盘 + 内存）：保持「重按保存即重试」语义
-        settings.autostart = old_autostart;
-        if let Err(io) = settings.save(&state.paths.settings()) {
+        let mut current = state.settings.write().unwrap();
+        current.autostart = old_autostart;
+        if let Err(io) = current.save(&state.paths.settings()) {
             eprintln!("自启失败后回滚 settings.json 失败：{io}");
         }
-        *state.settings.write().unwrap() = settings;
         return Err(lang.err_autostart_apply(&e));
     }
     Ok(())
 }
 
-/// GUI 全量设置表单不编辑 CLI 可旁路写入的字段；保存前以磁盘值覆盖陈旧前端值，
-/// 避免常驻 GUI 在 CLI 导入后把比较组合或更新节流时间戳写回旧状态。
-/// `tray_icon_entry_id` 同属表单不拥有的字段：设置对话框打开期间，托盘菜单
-/// 或悬停面板的 on/off 环可能已改写显示目标，全量保存不得把旧值写回。
-fn merge_cli_owned_settings(incoming: &mut Settings, disk: &Settings) {
+/// 表单不拥有这些字段：CLI、托盘、主窗生命周期均可独立更新。
+fn preserve_non_form_settings(incoming: &mut Settings, disk: &Settings) {
     incoming.update_last_check = disk.update_last_check;
     incoming.usage_comparison_series = disk.usage_comparison_series.clone();
     incoming.tray_icon_entry_id = disk.tray_icon_entry_id.clone();
+    incoming.main_window_state = disk.main_window_state.clone();
 }
 
 /// 全量保存设置（设置对话框「保存」按钮）。
@@ -2937,9 +2933,10 @@ pub fn save_settings(
     state: State<'_, AppState>,
     mut settings: Settings,
 ) -> Result<(), String> {
-    let disk = Settings::load(&state.paths.settings());
-    merge_cli_owned_settings(&mut settings, &disk);
-    persist_settings(&app, &state, settings)
+    persist_settings(&app, &state, |disk| {
+        preserve_non_form_settings(&mut settings, disk);
+        *disk = settings;
+    })
 }
 
 /// 局部更新设置：后端读现值 → 应用 patch → 走统一的落盘副作用。
@@ -2950,9 +2947,9 @@ pub fn patch_settings(
     patch: SettingsPatch,
 ) -> Result<(), String> {
     // 磁盘是跨进程权威状态：CLI 可能在 GUI 常驻期间更新比较组合或节流时间戳。
-    let mut current = Settings::load(&state.paths.settings());
-    apply_settings_patch(&mut current, &patch);
-    persist_settings(&app, &state, current)
+    persist_settings(&app, &state, |current| {
+        apply_settings_patch(current, &patch)
+    })
 }
 
 /// 前端推送解析后的实际主题（theme context 解析三态的结果）。
@@ -3038,6 +3035,7 @@ pub fn get_snapshots(state: State<'_, AppState>) -> Result<BTreeMap<String, Snap
 #[serde(rename_all = "camelCase")]
 pub struct BootStateDto {
     pub ready: bool,
+    pub instance_already_running: bool,
     /// 便携首启待确认（ready=false 时的唯一成因）。
     pub pending_portable_init: bool,
     /// 前端壳层平台；Android 必须使用触摸优先交互，不能依赖 hover。
@@ -3105,9 +3103,24 @@ pub fn get_boot_state(app: AppHandle) -> BootStateDto {
         .is_some_and(|g| g.pending.lock().unwrap().is_some());
     BootStateDto {
         ready,
+        #[cfg(desktop)]
+        instance_already_running: app
+            .state::<crate::main_window::MainWindowLifecycle>()
+            .take_pending_instance_notice(),
+        #[cfg(mobile)]
+        instance_already_running: false,
         pending_portable_init: pending,
         platform: runtime_platform_for(std::env::consts::OS),
     }
+}
+
+#[tauri::command]
+pub fn set_main_window_tab(app: AppHandle, tab: String) {
+    #[cfg(desktop)]
+    app.state::<crate::main_window::MainWindowLifecycle>()
+        .set_tab(tab);
+    #[cfg(mobile)]
+    let _ = (app, tab);
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -3247,7 +3260,7 @@ pub fn cancel_portable_init(app: AppHandle) -> Result<(), String> {
         // WebView2 进程存活期间句柄锁定，删除尽力而为
         let _ = std::fs::remove_dir_all(root.join("WebView2"));
     }
-    app.exit(0);
+    crate::request_app_exit(&app);
     Ok(())
 }
 
@@ -3447,7 +3460,7 @@ pub fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
     crate::update_ctl::run_installer(&state, lang)?;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(400));
-        app.exit(0);
+        crate::request_app_exit(&app);
     });
     Ok(())
 }
@@ -6197,11 +6210,19 @@ mod tests {
             }]),
             // 设置对话框打开期间由托盘/on-off 环改写的显示目标
             tray_icon_entry_id: Some("TARGET".into()),
+            main_window_state: Some(crate::settings::MainWindowState {
+                last_tab: "usage".into(),
+                ..Default::default()
+            }),
             ..Settings::default()
         };
 
-        merge_cli_owned_settings(&mut incoming, &disk);
+        preserve_non_form_settings(&mut incoming, &disk);
 
+        assert_eq!(
+            incoming.main_window_state, disk.main_window_state,
+            "旧表单不能覆盖本机窗口记忆"
+        );
         assert_eq!(incoming.update_last_check, Some(20));
         assert_eq!(
             incoming.usage_comparison_series,
@@ -6213,6 +6234,87 @@ mod tests {
             "显示目标以磁盘为准，全量保存不回滚"
         );
         assert_eq!(incoming.theme, "dark", "GUI 表单拥有的字段保持提交值");
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn main_window_close_merges_disk_fields_and_keeps_session_state_on_io_error() {
+        let path = transfer_path("main-window-merge", "settings.json");
+        let mut stale = Settings::default();
+        let saved = crate::settings::MainWindowState {
+            last_tab: "usage".into(),
+            ..Default::default()
+        };
+        std::fs::write(
+            &path,
+            r#"{"update_last_check":12345,"theme":"dark","other_version":17}"#,
+        )
+        .unwrap();
+        stale.remember_main_window(&path, saved.clone()).unwrap();
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["main_window_state"]["last_tab"], "usage");
+        assert_eq!(disk["update_last_check"], 12345);
+        assert_eq!(disk["theme"], "dark");
+        assert_eq!(disk["other_version"], 17);
+
+        std::fs::write(&path, b"{broken").unwrap();
+        let latest = crate::settings::MainWindowState::default();
+        assert!(stale.remember_main_window(&path, latest.clone()).is_err());
+        assert_eq!(stale.main_window_state, Some(latest));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn configuration_export_excludes_local_main_window_state() {
+        let config = transfer_path("local-window", "config.json");
+        let dir = config.parent().unwrap();
+        let bundle = dir.join("backup.qtray-export");
+        let settings_path = dir.join("settings.json");
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+        AppConfig::default().save(&config).unwrap();
+        let mut settings = Settings {
+            usage_comparison_series: Some(Vec::new()),
+            ..Settings::default()
+        };
+        let export = |settings: &Settings| {
+            settings.save(&settings_path).unwrap();
+            export_configuration_at(
+                &config,
+                &bundle,
+                &vault,
+                None,
+                settings.usage_comparison_series.as_deref(),
+                &quota_core::ExportOptions::Convenient,
+            )
+            .unwrap();
+            std::fs::metadata(&bundle).unwrap().len()
+        };
+        let without_window = export(&settings);
+        settings.main_window_state = Some(crate::settings::MainWindowState {
+            x: Some(-1200),
+            y: Some(48),
+            width: Some(900),
+            height: Some(640),
+            maximized: true,
+            last_tab: "usage".into(),
+        });
+        // 密文内容随机，长度不随机：不能在密文里 grep 字段名来断言未导出。
+        assert_eq!(export(&settings), without_window);
+        assert_eq!(
+            Settings::load(&settings_path).main_window_state,
+            settings.main_window_state
+        );
+        let imported = import_configuration_at(
+            &bundle,
+            &dir.join("imported.json"),
+            &vault,
+            &legacy_overwrite_options(),
+        )
+        .unwrap();
+        assert_eq!(imported.usage_comparison_series, Some(Vec::new()));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

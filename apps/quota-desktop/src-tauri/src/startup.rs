@@ -1,4 +1,4 @@
-//! 桌面启动边界：系统自启参数、窗口初始可见性与自启意图同步。
+//! 桌面启动边界：系统自启参数、是否创建主窗与自启意图同步。
 
 pub(crate) const AUTOSTART_ARG: &str = "--autostart";
 
@@ -108,20 +108,13 @@ where
     false
 }
 
-/// 在 Tauri 创建窗口前配置；便携首启确认页必须可见。
-pub(crate) fn configure_main_window<I, S>(
-    config: &mut tauri::Config,
-    args: I,
-    requires_confirmation: bool,
-) where
+/// 自启只启动后台服务；手动启动和便携首启确认才需要主窗。
+pub(crate) fn should_open_main_on_startup<I, S>(args: I, requires_confirmation: bool) -> bool
+where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let visible = requires_confirmation || !is_autostart(args);
-    if let Some(main) = config.app.windows.iter_mut().find(|w| w.label == "main") {
-        main.visible = visible;
-        main.focus = visible;
-    }
+    requires_confirmation || !is_autostart(args)
 }
 
 /// 第二实例的手动启动唤起已有窗口，系统自启保持已有窗口状态。
@@ -157,33 +150,32 @@ pub(crate) fn sync_autostart<E>(
 mod tests {
     use super::*;
 
-    fn config() -> tauri::Config {
-        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap()
+    #[test]
+    fn only_android_declares_a_static_main_window() {
+        let desktop: tauri::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let android: tauri::Config =
+            serde_json::from_str(include_str!("../tauri.android.conf.json")).unwrap();
+        assert!(desktop.app.windows.is_empty(), "桌面自启不能预建任何窗口");
+        assert_eq!(android.app.windows[0].label, "main");
     }
 
     #[test]
-    fn system_autostart_creates_main_hidden_and_unfocused() {
-        let mut config = config();
-        configure_main_window(&mut config, [AUTOSTART_ARG], false);
-        let main = &config.app.windows[0];
-        assert!(!main.visible, "系统自启不能创建可见主窗口");
-        assert!(!main.focus, "系统自启不能抢占焦点");
+    fn system_autostart_does_not_create_main() {
+        assert!(!should_open_main_on_startup([AUTOSTART_ARG], false));
     }
 
     #[test]
-    fn manual_launch_keeps_main_visible() {
-        let mut config = config();
-        configure_main_window(&mut config, std::iter::empty::<&str>(), false);
-        assert!(config.app.windows[0].visible);
-        assert!(config.app.windows[0].focus);
+    fn manual_launch_creates_main() {
+        assert!(should_open_main_on_startup(
+            std::iter::empty::<&str>(),
+            false
+        ));
     }
 
     #[test]
     fn portable_confirmation_stays_visible_even_with_autostart_argument() {
-        let mut config = config();
-        configure_main_window(&mut config, [AUTOSTART_ARG], true);
-        assert!(config.app.windows[0].visible);
-        assert!(config.app.windows[0].focus);
+        assert!(should_open_main_on_startup([AUTOSTART_ARG], true));
     }
 
     #[test]

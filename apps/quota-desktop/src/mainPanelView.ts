@@ -13,11 +13,9 @@ export type MainPanelAction =
   | { type: "select"; panel: MainPanel }
   | { type: "animation-end" };
 
-export const initialMainPanelState: MainPanelState = {
-  visible: "accounts",
-  target: "accounts",
-  phase: "idle",
-};
+export function initialMainPanelState(panel: MainPanel): MainPanelState {
+  return { visible: panel, target: panel, phase: "idle" };
+}
 
 /**
  * 面板内容只在 blurring 动画结束（即最大模糊点）时替换。

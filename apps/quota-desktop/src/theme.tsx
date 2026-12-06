@@ -18,6 +18,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "./api";
 import { useSettings } from "./queries";
 import { applyThemeTransition, themeTriggerOrigin } from "./themeTransition";
+import { parseBootSurfaceHints } from "./components/Skeleton";
 
 export type ResolvedTheme = "light" | "dark";
 
@@ -36,12 +37,15 @@ const ThemeContext = createContext<ResolvedTheme>("light");
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const settings = useSettings();
-  const setting = settings.data?.theme ?? "system";
-  const [resolved, setResolved] = useState<ResolvedTheme>(systemTheme);
+  const setting = settings.data?.theme;
+  const [resolved, setResolved] = useState<ResolvedTheme>(
+    () => parseBootSurfaceHints(window.location.search).theme ?? systemTheme(),
+  );
 
   // 三态解析；system 时跟随系统变化（mq change）——系统变色同样从主题按钮
   // 位置圆形扩散（themeTriggerOrigin，按钮不在才回退视口中心）
   useEffect(() => {
+    if (!setting) return; // 设置未到：沿用原生窗口传入的首帧主题。
     const apply = () => setResolved(resolveSetting(setting));
     apply();
     if (setting !== "system") return;
@@ -64,6 +68,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   // 根 class + 原生 titlebar + 托盘图标主题推送（缺失通知不阻断 UI）
   useEffect(() => {
     document.documentElement.classList.toggle("dark", resolved === "dark");
+    if (!setting) return;
     const win = getCurrentWindow();
     void win
       .setTheme(setting === "system" ? null : resolved)

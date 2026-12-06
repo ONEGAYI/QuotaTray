@@ -85,7 +85,7 @@ export function HoverPanelSkeleton({
   );
 }
 
-function AccountCards() {
+export function AccountCardsSkeleton() {
   return (
     <div className="qt-provider-list">
       {[0, 1, 2].map((card) => (
@@ -103,7 +103,7 @@ function AccountCards() {
   );
 }
 
-function UsageChart() {
+export function UsageChartSkeleton() {
   return (
     <div className="qt-usage-chart-card">
       <div className="qt-usage-chart-head">
@@ -133,7 +133,7 @@ export function MainWindowSkeleton({ tab = "accounts" }: Partial<Pick<BootSurfac
           </div>
           <div className="qt-page-actions"><Block shape="button" /><Block shape="button" /></div>
         </div>
-        {tab === "accounts" ? <AccountCards /> : <UsageChart />}
+        {tab === "accounts" ? <AccountCardsSkeleton /> : <UsageChartSkeleton />}
       </div>
     </div>
   );

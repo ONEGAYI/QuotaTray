@@ -358,7 +358,6 @@ export interface SettingsPatch {
   background_refresh_interval_minutes?: number;
   usage_comparison_series?: UsageComparisonSeries[];
   usage_marker_lines?: number[];
-  main_window_state?: MainWindowState | null;
 }
 
 /** 错误双轨（kind 对齐 CLI --json 约定）。 */
@@ -385,6 +384,8 @@ export interface BootStateDto {
   ready: boolean;
   /** 便携首启待确认（ready=false 时的唯一成因）。 */
   pendingPortableInit: boolean;
+  /** 重建主窗的单实例提示；后端只交付一次。 */
+  instanceAlreadyRunning?: boolean;
   /** UI 壳层平台：Android 使用触摸优先布局，其余目标沿用桌面布局。 */
   platform: "desktop" | "android";
 }

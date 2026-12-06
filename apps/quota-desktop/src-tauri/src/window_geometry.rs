@@ -2,9 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-// 与 tauri.conf.json 的主窗口一致；只有这些配置尺寸是逻辑像素。
+// 只有默认大小和原生最小尺寸是逻辑像素。
 const DEFAULT_LOGICAL_SIZE: (f64, f64) = (780.0, 640.0);
-const MIN_LOGICAL_SIZE: (f64, f64) = (560.0, 420.0);
+pub(crate) const MIN_LOGICAL_SIZE: (f64, f64) = (560.0, 420.0);
 const MIN_VISIBLE_WIDTH: u32 = 120;
 const TITLE_BAND_HEIGHT: u32 = 48;
 
@@ -75,10 +75,6 @@ pub(crate) fn sanitize_main_window_state(state: &mut MainWindowState) {
 
 /// 只用完整、合法的正常态采样替换上一次外框。最小化优先于最大化；
 /// 若状态通知稍晚于哨兵坐标到达，同样保留整份还原几何和最大化意图。
-#[cfg_attr(
-    all(desktop, not(test)),
-    expect(dead_code, reason = "T-39 集成时接入窗口事件")
-)]
 pub(crate) fn capture_window_geometry(
     prev: Option<&MainWindowState>,
     pos: (i32, i32),
@@ -185,10 +181,6 @@ impl WorkArea {
 
 /// 找不到可用的旧外框时，在主屏生成新的正常态外框；保留最大化意图，
 /// 这样最大化启动后点「还原」也不会回到已拔掉的副屏。
-#[cfg_attr(
-    all(desktop, not(test)),
-    expect(dead_code, reason = "T-39 集成时接入窗口恢复")
-)]
 pub(crate) fn resolve_main_window_placement(
     saved: Option<&MainWindowState>,
     monitors: &[WorkArea],

@@ -1,16 +1,7 @@
-//! 桌面窗口显隐与 WebView2 内存策略。
+//! 常驻悬停窗的 WebView2 显隐内存策略。主窗关闭即销毁。
 
-#[cfg_attr(
-    not(any(windows, test)),
-    allow(dead_code, reason = "非 Windows 不执行 COM，决策仍参与各平台单测")
-)]
+#[cfg(any(windows, test))]
 mod policy {
-    #[derive(Clone, Copy)]
-    pub(super) enum WindowRole {
-        Main,
-        Hover,
-    }
-
     pub(super) enum Transition {
         Showing,
         Hidden,
@@ -19,7 +10,6 @@ mod policy {
 
     #[derive(Debug, PartialEq, Eq)]
     pub(super) enum MemoryAction {
-        None,
         SetLow,
         SetNormal,
         Suspend,
@@ -34,14 +24,12 @@ mod policy {
         }
     }
 
-    pub(super) fn actions(role: WindowRole, transition: Transition) -> &'static [MemoryAction] {
+    pub(super) fn actions(transition: Transition) -> &'static [MemoryAction] {
         use MemoryAction::*;
-        match (role, transition) {
-            (_, Transition::Superseded) => &[None],
-            (WindowRole::Main, Transition::Hidden) => &[SetLow],
-            (WindowRole::Main, Transition::Showing) => &[SetNormal],
-            (WindowRole::Hover, Transition::Hidden) => &[SetLow, Suspend],
-            (WindowRole::Hover, Transition::Showing) => &[Resume, SetNormal],
+        match transition {
+            Transition::Superseded => &[],
+            Transition::Hidden => &[SetLow, Suspend],
+            Transition::Showing => &[Resume, SetNormal],
         }
     }
 }
@@ -51,7 +39,7 @@ pub(crate) use platform::*;
 
 #[cfg(windows)]
 mod platform {
-    use super::policy::{MemoryAction, Transition, WindowRole, actions, after_delay};
+    use super::policy::{MemoryAction, Transition, actions, after_delay};
     use crate::hover_panel::{HoverPanelState, LABEL};
     use std::sync::atomic::Ordering;
     use std::time::Duration;
@@ -66,24 +54,6 @@ mod platform {
     };
     use windows_core::Interface;
 
-    pub(crate) fn on_main_hidden(window: &WebviewWindow) {
-        apply(window, WindowRole::Main, Transition::Hidden);
-    }
-
-    pub(crate) fn on_main_shown(window: &WebviewWindow) {
-        apply(window, WindowRole::Main, Transition::Showing);
-    }
-
-    pub(crate) fn on_main_started_hidden(window: WebviewWindow) {
-        // Win32 父窗初始不可见时，控制器仍可能报告可见；先同步 DOM，首轮查询后再降内存。
-        hide_initial_controller(&window);
-        after(window, Duration::from_secs(8), |window| {
-            if matches!(window.is_visible(), Ok(false)) {
-                on_main_hidden(window);
-            }
-        });
-    }
-
     pub(crate) fn on_hover_created(window: WebviewWindow) {
         hide_initial_controller(&window);
         // 第零代只属于从未显示过的悬停窗。
@@ -95,7 +65,7 @@ mod platform {
             .state::<HoverPanelState>()
             .memory_generation
             .fetch_add(1, Ordering::SeqCst);
-        apply(window, WindowRole::Hover, Transition::Showing);
+        apply(window, Transition::Showing);
     }
 
     pub(crate) fn on_hover_hidden(app: AppHandle) {
@@ -116,11 +86,7 @@ mod platform {
                     .state::<HoverPanelState>()
                     .memory_generation
                     .load(Ordering::SeqCst);
-                apply(
-                    window,
-                    WindowRole::Hover,
-                    after_delay(ticket, current, visible),
-                );
+                apply(window, after_delay(ticket, current, visible));
             }
         });
     }
@@ -187,19 +153,13 @@ mod platform {
         }
     }
 
-    fn apply(window: &WebviewWindow, role: WindowRole, transition: Transition) {
-        let showing = matches!(transition, Transition::Showing);
-        let plan = actions(role, transition);
-        if plan == [MemoryAction::None] {
+    fn apply(window: &WebviewWindow, transition: Transition) {
+        let plan = actions(transition);
+        if plan.is_empty() {
             return;
         }
         // 所有 COM 接口只在 with_webview 的 UI 线程回调内使用，不跨线程保存。
         with_controller(window, move |label, controller| unsafe {
-            if matches!(role, WindowRole::Main) {
-                // 仅隐藏 Win32 父窗不会改变 document.visibilityState。同步控制器才能让
-                // 统计页退场；与 TrySuspend 不同，主窗的账户轮询继续运行。
-                checked(label, "SetIsVisible", controller.SetIsVisible(showing));
-            }
             let webview = checked(label, "CoreWebView2", controller.CoreWebView2());
             for action in plan {
                 match action {
@@ -234,7 +194,6 @@ mod platform {
                         // 即使旧运行时不支持 Resume，也要恢复控制器可见性。
                         checked(label, "SetIsVisible(true)", controller.SetIsVisible(true));
                     }
-                    MemoryAction::None => {}
                 }
             }
         });
@@ -246,9 +205,6 @@ mod platform {
 mod platform {
     use tauri::{AppHandle, WebviewWindow};
 
-    pub(crate) fn on_main_hidden(_: &WebviewWindow) {}
-    pub(crate) fn on_main_shown(_: &WebviewWindow) {}
-    pub(crate) fn on_main_started_hidden(_: WebviewWindow) {}
     pub(crate) fn on_hover_created(_: WebviewWindow) {}
     pub(crate) fn on_hover_shown(_: &WebviewWindow) {}
     pub(crate) fn on_hover_hidden(_: AppHandle) {}
@@ -257,24 +213,16 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::policy::*;
-    use MemoryAction::{None, Resume, SetLow, SetNormal, Suspend};
-    use WindowRole::{Hover, Main};
-
-    #[test]
-    fn main_keeps_polling_even_when_hidden() {
-        // 主窗持有账户轮询；普通收托盘与自启隐藏都不能挂起脚本。
-        assert_eq!(actions(Main, Transition::Hidden), &[SetLow]);
-        assert_eq!(actions(Main, Transition::Showing), &[SetNormal]);
-    }
+    use MemoryAction::{Resume, SetLow, SetNormal, Suspend};
 
     #[test]
     fn hover_suspends_only_after_a_current_hidden_check() {
-        assert_eq!(actions(Hover, after_delay(0, 0, false)), &[SetLow, Suspend]);
-        assert_eq!(actions(Hover, after_delay(3, 3, false)), &[SetLow, Suspend]);
-        assert_eq!(actions(Hover, Transition::Showing), &[Resume, SetNormal]);
+        assert_eq!(actions(after_delay(0, 0, false)), &[SetLow, Suspend]);
+        assert_eq!(actions(after_delay(3, 3, false)), &[SetLow, Suspend]);
+        assert_eq!(actions(Transition::Showing), &[Resume, SetNormal]);
         // 已重新显示、或显示后又隐藏：旧任务都不能越过新的 400ms 清理期。
-        assert_eq!(actions(Hover, after_delay(0, 1, true)), &[None]);
-        assert_eq!(actions(Hover, after_delay(1, 3, false)), &[None]);
-        assert_eq!(actions(Hover, after_delay(3, 3, true)), &[None]);
+        assert!(actions(after_delay(0, 1, true)).is_empty());
+        assert!(actions(after_delay(1, 3, false)).is_empty());
+        assert!(actions(after_delay(3, 3, true)).is_empty());
     }
 }

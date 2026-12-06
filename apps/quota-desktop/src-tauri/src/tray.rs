@@ -685,13 +685,15 @@ fn build_icon_source_submenu(
 /// 磁盘/内存/UI 三方不分裂）。
 fn set_icon_entry(app: &AppHandle, id: Option<String>) {
     let state = app.state::<AppState>();
-    let mut updated = state.settings.read().unwrap().clone();
-    updated.tray_icon_entry_id = id;
-    if let Err(e) = updated.save(&state.paths.settings()) {
+    if let Err(e) = state
+        .settings
+        .write()
+        .unwrap()
+        .save_change(&state.paths.settings(), |s| s.tray_icon_entry_id = id)
+    {
         eprintln!("图标显示设置写入失败：{e}");
         return;
     }
-    *state.settings.write().unwrap() = updated; // 写锁即取即释，rebuild 内部读不冲突
     rebuild(app, &state);
 }
 
@@ -703,7 +705,7 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
             if let Some(tray) = app.tray_by_id(TRAY_ID) {
                 let _ = tray.set_visible(false);
             }
-            app.exit(0);
+            crate::main_window::request_app_exit(app);
         }
         _ => {
             if id == ICON_SRC_AUTO_ID {
@@ -746,11 +748,8 @@ fn emit_refresh(app: &AppHandle) {
 /// 显示并聚焦主窗口（托盘左键 / 单实例回调 / 菜单项共用）。
 pub fn show_main(app: &AppHandle) {
     crate::hover_panel::hide(app);
-    if let Some(w) = app.get_webview_window("main") {
-        crate::webview_memory::on_main_shown(&w);
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
+    if let Err(e) = crate::main_window::ensure_main_window(app) {
+        log::warn!("打开主窗口失败：{e}");
     }
 }
 

@@ -134,6 +134,7 @@ QuotaTray/
         │   ├── main.tsx                  # React 入口
         │   ├── mainPanelView.test.ts     # 面板切换测试
         │   ├── mainPanelView.ts          # 面板切换状态机
+        │   ├── mainWindowBoot.test.tsx   # 主窗重建首帧与页签契约
         │   ├── queries.test.ts           # queries hooks 测试
         │   ├── queries.ts                # React Query hooks
         │   ├── runtimeView.test.ts       # 跨端界面策略测试
@@ -175,6 +176,7 @@ QuotaTray/
         │   │   ├── i18n.rs                 # 托盘/命令双语文案
         │   │   ├── lib.rs                  # 跨端Tauri装配
         │   │   ├── main.rs                 # 薄壳入口
+        │   │   ├── main_window.rs          # 按需主窗与本机状态恢复
         │   │   ├── message_center.rs       # 后端会话消息中心
         │   │   ├── notification_android.rs # Android通知JNI桥
         │   │   ├── poll_sched.rs           # 桌面条目周期轮询与在途计数
@@ -188,7 +190,7 @@ QuotaTray/
         │   │   ├── tray.rs                 # 托盘菜单与图标
         │   │   ├── tray_mobile.rs          # 移动托盘空实现
         │   │   ├── update_ctl.rs           # 更新检测控制
-        │   │   ├── webview_memory.rs       # 窗口显隐与内存策略
+        │   │   ├── webview_memory.rs       # 悬停窗显隐与内存策略
         │   │   └── window_geometry.rs      # 主窗本机几何与多屏恢复纯函数
         │   ├── tauri.android.conf.json # Android Tauri配置
         │   ├── tauri.conf.json         # Tauri配置

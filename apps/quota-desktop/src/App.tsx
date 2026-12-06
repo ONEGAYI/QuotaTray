@@ -1,5 +1,5 @@
 // 主窗口：供应商列表 + 添加/设置入口。
-// 关闭窗口 = 隐藏收托盘（Rust 侧处理），React 不参与退出逻辑。
+// 桌面主窗关闭即销毁，后台会话由 Rust 托管。
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { Plus, Settings as SettingsIcon } from "lucide-react";
@@ -7,6 +7,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, us
 import { api } from "./api";
 import { kindLabel } from "./display";
 import { PortableInitGate } from "./components/PortableInitGate";
+import { AccountCardsSkeleton, MainWindowSkeleton, parseBootSurfaceHints, UsageChartSkeleton } from "./components/Skeleton";
 import { MainPanelTabs } from "./components/MainPanelTabs";
 import { MobileBottomNavigation, MobileTopBar } from "./components/MobileChrome";
 import { ProviderCard } from "./components/ProviderCard";
@@ -28,7 +29,7 @@ import {
 } from "./queries";
 import type { ProviderEntry } from "./types";
 import { Button } from "./components/ui";
-import { initialMainPanelState, reduceMainPanelTransition } from "./mainPanelView";
+import { initialMainPanelState, reduceMainPanelTransition, type MainPanel } from "./mainPanelView";
 import { useCardDragSort } from "./useCardDragSort";
 import { runtimeUiPolicy, type RuntimePlatform } from "./runtimeView";
 
@@ -38,7 +39,9 @@ const EditDialog = lazy(() => import("./components/EditDialog").then((m) => ({ d
 const SettingsDialog = lazy(() => import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })));
 const AvatarDialog = lazy(() => import("./components/AvatarDialog").then((m) => ({ default: m.AvatarDialog })));
 
-function AppInner({ platform }: { platform: RuntimePlatform }) {
+function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
+  platform: RuntimePlatform; initialTab: MainPanel; instanceAlreadyRunning?: boolean;
+}) {
   const { t, lang } = useLang();
   const runtime = runtimeUiPolicy(platform);
   useRefreshNow(runtime.backendPolling);
@@ -48,20 +51,16 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
   }, [runtime.mobile]);
   // 同机互斥提示：第二实例启动被 single-instance 拦截后聚焦本窗，
   // 顶部短暂 toast 让用户明白「为什么新点的没有打开」
-  const [instanceToast, setInstanceToast] = useState(false);
-  // 连续触发（用户连点 exe）时从最后一次起算 3 秒：重设计时器
-  const toastTimer = useRef<number | null>(null);
+  const [instanceToast, setInstanceToast] = useState(instanceAlreadyRunning ? 1 : 0);
   useEffect(() => {
-    const unlisten = listen("instance-already-running", () => {
-      setInstanceToast(true);
-      if (toastTimer.current != null) window.clearTimeout(toastTimer.current);
-      toastTimer.current = window.setTimeout(() => setInstanceToast(false), 3000);
-    });
-    return () => {
-      if (toastTimer.current != null) window.clearTimeout(toastTimer.current);
-      void unlisten.then((fn) => fn());
-    };
+    const unlisten = listen("instance-already-running", () => setInstanceToast((n) => n + 1));
+    return () => { void unlisten.then((fn) => fn()); };
   }, []);
+  useEffect(() => {
+    if (!instanceToast) return;
+    const timer = window.setTimeout(() => setInstanceToast(0), 3000);
+    return () => window.clearTimeout(timer);
+  }, [instanceToast]);
   const qc = useQueryClient();
   const { isPageVisible, messages, messageSeen, onMessagesSeen, dismissMessage } = useSessionMessages(!runtime.mobile);
   const observe = runtime.backendPolling && isPageVisible;
@@ -102,8 +101,14 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
   };
   const [mainPanel, dispatchMainPanel] = useReducer(
     reduceMainPanelTransition,
+    runtime.mobile ? "accounts" : initialTab,
     initialMainPanelState,
   );
+  const selectPanel = (panel: MainPanel) => {
+    if (panel === mainPanel.target) return;
+    dispatchMainPanel({ type: "select", panel });
+    if (!runtime.mobile) void api.setMainWindowTab(panel).catch((e) => console.warn("记录主窗口页签失败：", e));
+  };
 
   const intervalMinutes = settings.data?.refresh_interval_minutes ?? 5;
   // T-21 起为剩余语义阈值（默认 20）；高亮方向翻转属 T-22，此处仅同步取值。
@@ -176,8 +181,8 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
   };
 
   return (
-    <div className={`qt-app-shell ${runtime.mobile ? "is-mobile" : "is-desktop"}`}>
-      {instanceToast && (
+    <div className={`qt-app-shell ${runtime.mobile ? "is-mobile" : "is-desktop qt-skeleton-reveal"}`}>
+      {instanceToast > 0 && (
         <div className="qt-toast" role="status">{t("app.instanceRunning")}</div>
       )}
       {runtime.titleBar ? (
@@ -210,7 +215,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
                 accountsLabel={t("app.accounts")}
                 usageLabel={t("app.usageStats")}
                 ariaLabel={t("app.viewTabs")}
-                onSelect={(panel) => dispatchMainPanel({ type: "select", panel })}
+                onSelect={selectPanel}
               />
             )}
             <p>
@@ -245,8 +250,9 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
         >
           {/* 切页保留卡片展开状态；Android 卡片同时持有前台轮询。 */}
           <div className="qt-panel-page" hidden={mainPanel.visible !== "accounts"}>
-            {providers.isLoading && (
-              <div className="qt-loading-card">{t("app.loading")}</div>
+            {providers.isLoading && providers.data == null && (
+              runtime.mobile ? <div className="qt-loading-card">{t("app.loading")}</div>
+                : <div role="status" aria-label={t("app.loading")} aria-busy="true"><AccountCardsSkeleton /></div>
             )}
             {providers.isError && (
               <p className="qt-inline-error">
@@ -261,7 +267,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
             )}
             <div
               ref={listRef}
-              className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
+              className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}${!runtime.mobile && providers.data ? " qt-skeleton-reveal" : ""}`}
             >
               {(providers.data ?? []).map((entry) => {
                 const nativeProviderId =
@@ -299,7 +305,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
           </div>
           {mainPanel.visible === "usage" && isPageVisible && (
             <div className="qt-panel-page">
-              <Suspense fallback={null}>
+              <Suspense fallback={runtime.mobile ? null : <div role="status" aria-label={t("app.loading")} aria-busy="true"><UsageChartSkeleton /></div>}>
                 <UsageStatsPage
                   providers={providers.data ?? []}
                   providersLoading={providers.isLoading}
@@ -318,7 +324,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
           accountsLabel={t("app.accounts")}
           usageLabel={t("app.usageStats")}
           ariaLabel={t("app.viewTabs")}
-          onSelect={(panel) => dispatchMainPanel({ type: "select", panel })}
+          onSelect={selectPanel}
         />
       )}
 
@@ -370,12 +376,14 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
  * 确认补齐后端后再挂载主界面（期间主界面 hooks 依赖 AppState，
  * 提前挂载只会得到整屏错误）。 */
 function BootLayer() {
+  const [bootHints] = useState(() => parseBootSurfaceHints(window.location.search));
   const boot = useBootState();
-  if (boot.isLoading) return null;
+  if (boot.isLoading) return <MainWindowSkeleton tab={bootHints.tab} />;
   if (boot.data?.pendingPortableInit) {
     return <PortableInitGate onDone={() => void boot.refetch()} />;
   }
-  return <AppInner platform={boot.data?.platform ?? "desktop"} />;
+  return <AppInner platform={boot.data?.platform ?? "desktop"} initialTab={bootHints.tab}
+    instanceAlreadyRunning={boot.data?.instanceAlreadyRunning} />;
 }
 
 export default function App() {

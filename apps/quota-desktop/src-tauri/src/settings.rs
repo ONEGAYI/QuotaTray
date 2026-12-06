@@ -324,22 +324,62 @@ impl Settings {
         }
     }
 
-    /// 原子保存（tmp + rename，与 core AppConfig 同一模式）。
-    /// tmp 名含进程内递增序号：同进程并发保存（多查询同时触发收尾）不互踩。
-    pub fn save(&self, path: &Path) -> Result<(), std::io::Error> {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })?;
+    /// 持有 AppState.settings 写锁调用；只在写盘成功后提交内存。
+    pub(crate) fn save_change(
+        &mut self,
+        path: &Path,
+        edit: impl FnOnce(&mut Self),
+    ) -> std::io::Result<()> {
+        let mut next = self.clone();
+        edit(&mut next);
+        next.save(path)?;
+        *self = next;
         Ok(())
     }
+
+    /// 关闭窗口不应以过期快照重写其他设置（包括新版 CLI 写入的未知字段）。
+    /// 文件不可读时保留原件；本会话仍可从内存恢复位置。
+    #[cfg(desktop)]
+    pub(crate) fn remember_main_window(
+        &mut self,
+        path: &Path,
+        saved: MainWindowState,
+    ) -> std::io::Result<()> {
+        self.main_window_state = Some(saved);
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let mut disk: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_slice(&bytes)?;
+                disk.insert(
+                    "main_window_state".into(),
+                    serde_json::to_value(&self.main_window_state)?,
+                );
+                save_json(path, &disk)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.save(path),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), std::io::Error> {
+        save_json(path, self)
+    }
+}
+
+/// 原子保存（tmp + rename）；tmp 名含进程内递增序号，独立写入不互踩。
+fn save_json(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
 }
 
 /// 旧版低余额阈值字段名（已用语义，≥ 触发；T-21 前的 settings.json）。

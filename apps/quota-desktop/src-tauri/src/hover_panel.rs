@@ -189,10 +189,18 @@ fn cursor_anchored_position(
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<crate::state::AppState>();
+    let mode = state.settings.read().unwrap().hover_panel_mode.clone();
+    let theme = if *state.resolved_theme.read().unwrap() {
+        "dark"
+    } else {
+        "light"
+    };
     let window = WebviewWindowBuilder::new(
         app,
         LABEL,
-        WebviewUrl::App("index.html?view=tray-hover".into()),
+        // 初建用常规高度；显示时仍按光标所在屏幕的工作区决定是否紧凑。
+        WebviewUrl::App(format!("index.html?view=tray-hover&theme={theme}&mode={mode}").into()),
     )
     .title("QuotaTray")
     .inner_size(PANEL_WIDTH, PANEL_HEIGHT)
@@ -522,9 +530,12 @@ pub fn hide_hover_panel(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn open_main_window(app: AppHandle) {
-    hide(&app);
-    crate::tray::show_main(&app);
+pub async fn open_main_window(app: AppHandle) -> Result<(), String> {
+    // 同步 IPC 栈内 run_on_main_thread 会直执并卡死 WebView2 初始化。
+    // async 命令在线程池投递，原 IPC 返回消息泵后才创建主窗。
+    let handle = app.clone();
+    app.run_on_main_thread(move || crate::tray::show_main(&handle))
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

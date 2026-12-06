@@ -430,15 +430,14 @@ pub async fn run_check(
         }
     }
 
-    // settings 节流时间戳落盘（磁盘权威顺序：clone → 改 → save 成功 → 写回内存）
+    // 与关闭窗口等设置写入串行，避免用旧快照覆盖刚保存的几何。
+    if let Err(e) = state
+        .settings
+        .write()
+        .unwrap()
+        .save_change(&state.paths.settings(), |s| s.update_last_check = Some(now))
     {
-        let mut s = state.settings.read().unwrap().clone();
-        s.update_last_check = Some(now);
-        match s.save(&state.paths.settings()) {
-            Ok(()) => *state.settings.write().unwrap() = s,
-            // 非关键失败：仅节流精度回退（下次可能多检一次），不阻断
-            Err(e) => eprintln!("更新检测时间戳写入失败：{e}"),
-        }
+        eprintln!("更新检测时间戳写入失败：{e}");
     }
     *state.update_ctl.write().unwrap() = inner.clone();
     RunCheckOutcome {

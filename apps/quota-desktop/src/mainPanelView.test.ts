@@ -5,8 +5,9 @@ import {
 } from "./mainPanelView";
 
 describe("主窗口面板切换", () => {
+  const accounts = initialMainPanelState("accounts");
   it("在最大模糊点替换内容，再让目标面板上浮变清晰", () => {
-    const blurring = reduceMainPanelTransition(initialMainPanelState, {
+    const blurring = reduceMainPanelTransition(accounts, {
       type: "select",
       panel: "usage",
     });
@@ -31,7 +32,7 @@ describe("主窗口面板切换", () => {
   });
 
   it("模糊过程中连续点击时以最后选择为准", () => {
-    const blurring = reduceMainPanelTransition(initialMainPanelState, {
+    const blurring = reduceMainPanelTransition(accounts, {
       type: "select",
       panel: "usage",
     });
@@ -49,10 +50,10 @@ describe("主窗口面板切换", () => {
 
   it("重复选择当前面板时不启动动画", () => {
     expect(
-      reduceMainPanelTransition(initialMainPanelState, {
+      reduceMainPanelTransition(accounts, {
         type: "select",
         panel: "accounts",
       }),
-    ).toBe(initialMainPanelState);
+    ).toBe(accounts);
   });
 });
