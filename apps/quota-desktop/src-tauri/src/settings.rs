@@ -7,6 +7,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(not(any(desktop, test)), allow(dead_code))]
+#[path = "window_geometry.rs"]
+pub(crate) mod window_geometry;
+pub use window_geometry::MainWindowState;
+
 /// 应用设置。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
@@ -93,6 +98,9 @@ pub struct Settings {
     /// 迁移包。
     #[serde(default)]
     pub usage_marker_lines: Option<Vec<u64>>,
+    /// 主窗口正常态几何、最大化意图和页签；仅存本机，不随配置迁移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_window_state: Option<MainWindowState>,
 }
 
 /// 定位线上限：与前端 `usageChartView.ts` 的 `USAGE_MARKER_LIMIT` 同值，
@@ -180,6 +188,7 @@ impl Default for Settings {
             background_refresh_interval_minutes: default_background_interval(),
             usage_comparison_series: None,
             usage_marker_lines: None,
+            main_window_state: None,
             auto_update_pricing_catalog: default_true(),
         }
     }
@@ -277,6 +286,9 @@ impl Settings {
                 cleaned.drain(..cleaned.len() - MAX_USAGE_MARKER_LINES);
             }
             self.usage_marker_lines = Some(cleaned);
+        }
+        if let Some(state) = &mut self.main_window_state {
+            window_geometry::sanitize_main_window_state(state);
         }
     }
 
@@ -398,6 +410,33 @@ mod tests {
         p
     }
 
+    /// 有记忆时，读取只清理坏几何和未知页签。
+    #[test]
+    fn main_window_state_load_sanitizes_without_losing_other_settings() {
+        let path = temp_path("main-window-state");
+        std::fs::write(
+            &path,
+            r#"{"theme":"dark","main_window_state":{"x":-32000,"y":10,"width":900,"height":700,"maximized":true,"last_tab":"typo"}}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(
+            serde_json::to_value(loaded).unwrap()["main_window_state"],
+            serde_json::json!({"width":900,"height":700,"maximized":true,"last_tab":"accounts"})
+        );
+    }
+
+    #[test]
+    fn main_window_state_defaults_missing_tab_without_inventing_geometry() {
+        let settings: Settings = serde_json::from_str(r#"{"main_window_state":{}}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(settings).unwrap()["main_window_state"],
+            serde_json::json!({"maximized": false, "last_tab": "accounts"})
+        );
+    }
+
     /// 契约：保存后加载 roundtrip 无损（含 M4 字段）。
     #[test]
     fn save_load_roundtrip() {
@@ -428,6 +467,14 @@ mod tests {
                 metric: None,
             }]),
             usage_marker_lines: Some(vec![1_700_000_000_000, 1_700_086_000_000]),
+            main_window_state: Some(MainWindowState {
+                x: Some(-1100),
+                y: Some(64),
+                width: Some(920),
+                height: Some(680),
+                maximized: true,
+                last_tab: "usage".into(),
+            }),
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path), s, "完整设置 roundtrip 无损");
@@ -479,6 +526,7 @@ mod tests {
             "旧版/首次运行等待前端自动初始化"
         );
         assert_eq!(s.usage_marker_lines, None, "默认没有定位线");
+        assert_eq!(s.main_window_state, None, "首次启动没有窗口记忆");
     }
 
     /// 契约：悬停面板模式只接受 multi/single，手改文件的未知值回落 multi。
@@ -637,6 +685,14 @@ mod tests {
         );
         assert_eq!(s.background_refresh_interval_minutes, 30);
         assert_eq!(s.usage_marker_lines, None, "老版本配置缺定位线字段回退默认");
+        assert_eq!(s.main_window_state, None);
+        assert!(
+            serde_json::to_value(&s)
+                .unwrap()
+                .get("main_window_state")
+                .is_none(),
+            "保存旧设置不凭空写入窗口记忆"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -686,6 +742,7 @@ mod tests {
             background_refresh_interval_minutes: 9999,
             usage_comparison_series: None,
             usage_marker_lines: None,
+            main_window_state: None,
         };
         s.sanitize();
         assert_eq!(s.refresh_interval_minutes, 1);
