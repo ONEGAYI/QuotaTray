@@ -4,10 +4,8 @@
 // 卡片文案已明示「退出并自动重启」后果，点击即确认，不叠加系统
 // confirm）；update-available 仅移动端产生（无自动下载，引导到设置·
 // 更新页）；low-balance / balance-recovered 两端共用（纯展示，同条目
-// 互斥只留最新状态卡片）。每张卡片右上角可关闭（onDismiss，App 层
-// removeMessage 移除，已读标记由收敛 effect 派生剔除）；恢复消息另有
-// 自动退场（App 层周期 tick 调 pruneRecovered：已读且卡片事件后该
-// 条目又有一次成功查询，或入列达到 TTL）。
+// 互斥只留最新状态卡片）。已读、关闭与恢复卡自动退场由会话所有者处理；
+// 桌面是 Rust 主进程，Android 是前台页面。
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Bell, X } from "lucide-react";
 import { useState } from "react";

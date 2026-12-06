@@ -419,6 +419,8 @@ export interface DownloadProgress {
 
 /** 查询结果（含 keep-last-good 保留的旧值）。 */
 export interface QueryOutcome {
+  /** 仅冷启动恢复、尚未取得本会话首次查询结果的行携带。 */
+  from_snapshot?: boolean;
   ok: boolean;
   data: UsageData[] | null;
   error: ErrorInfo | null;

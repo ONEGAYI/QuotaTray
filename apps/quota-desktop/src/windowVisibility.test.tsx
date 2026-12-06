@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { PropsWithChildren } from "react";
+import type { ComponentProps, PropsWithChildren } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import HoverPanel from "./components/HoverPanel";
 import { api } from "./api";
+import { zh } from "./i18n/zh";
+import type { MessageCenterSnapshot } from "./api";
 
 // 让 React 在 jsdom 中与 WebView2 一样订阅标准 animationend 事件。
 vi.hoisted(() => { vi.stubGlobal("AnimationEvent", Event); });
@@ -29,6 +31,10 @@ vi.mock("./api", () => ({
       language: "zh", refresh_interval_minutes: 1, usage_comparison_series: [], hover_panel_mode: "single",
     })),
     setAppForeground: async () => [],
+    getQueryingProviders: vi.fn(async () => []),
+    getMessageCenterState: vi.fn(async () => ({ messages: [], seen: [] })),
+    markMessageCenterSeen: vi.fn(),
+    dismissMessageCenterItem: vi.fn(),
     listNativeMetas: async () => [],
     getSnapshots: vi.fn(async () => ({ p: { at: sampleAt, data: [{ remaining: 10, unit: "CNY" }] } })),
     getProviderStates: vi.fn(async () => ({})),
@@ -37,7 +43,11 @@ vi.mock("./api", () => ({
   },
 }));
 vi.mock("./theme", () => ({ ThemeProvider: ({ children }: PropsWithChildren) => children }));
-vi.mock("./components/TitleBar", () => ({ TitleBar: () => null }));
+vi.mock("./components/TitleBar", async () => {
+  const { MessageCenter } = await import("./components/MessageCenter");
+  return { TitleBar: (p: ComponentProps<typeof import("./components/TitleBar").TitleBar>) =>
+    <MessageCenter messages={p.messages} seen={p.messageSeen} onSeenAll={p.onMessagesSeen} onDismiss={p.onDismissMessage} /> };
+});
 const dialogs = vi.hoisted(() => ({
   edit: vi.fn(() => null), settings: vi.fn(() => null), avatar: vi.fn(() => null),
 }));
@@ -73,9 +83,13 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-it("主窗只在可见统计页读取历史；切页和收托盘都保留账户轮询", async () => {
+it("桌面主窗只消费共享结果；切页、收托盘、托盘刷新均不发起平台查询", async () => {
   render(<App />);
-  await waitFor(() => expect(api.queryProvider).toHaveBeenCalledTimes(1));
+  await screen.findByText("账户甲");
+  await waitFor(() => expect(api.getProviderStates).toHaveBeenCalled());
+  expect(api.getQueryingProviders).toHaveBeenCalledOnce();
+  expect(api.getMessageCenterState).toHaveBeenCalledOnce();
+  expect(api.queryProvider).not.toHaveBeenCalled();
   const card = document.querySelector("[data-card-id='p']");
   expect(card).not.toBeNull();
   expect(api.getHistory).not.toHaveBeenCalled();
@@ -90,17 +104,43 @@ it("主窗只在可见统计页读取历史；切页和收托盘都保留账户�
   await emit("provider-state-changed");
   expect(api.getHistory).toHaveBeenCalledTimes(1);
   expect(api.getSnapshots).not.toHaveBeenCalled();
-  expect(api.queryProvider).toHaveBeenCalledTimes(2);
+  await emit("refresh-now");
+  expect(api.queryProvider).not.toHaveBeenCalled();
 
   changeVisibility("visible");
   await waitFor(() => expect(api.getHistory).toHaveBeenCalledTimes(2));
-  expect(api.getSnapshots).toHaveBeenCalledTimes(1);
   selectPanel("accounts");
   await emit("provider-state-changed");
   expect(api.getHistory).toHaveBeenCalledTimes(2);
   expect(document.querySelector("[data-card-id='p']")).toBe(card);
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-  expect(api.getSnapshots).toHaveBeenCalledTimes(2);
+  expect(api.queryProvider).not.toHaveBeenCalled();
+});
+
+it("主窗重挂只读后端卡片与已读态，按铃和关闭分别写回会话中心", async () => {
+  const item = { kind: "update-ready", version: "2.1" } as const;
+  let session: MessageCenterSnapshot = { messages: [item], seen: [] };
+  vi.mocked(api.getMessageCenterState).mockImplementation(async () => session);
+  vi.mocked(api.markMessageCenterSeen).mockImplementation(async () => (session = { ...session, seen: ["update-ready:2.1"] }));
+  vi.mocked(api.dismissMessageCenterItem).mockImplementation(async () => (session = { messages: [], seen: [] }));
+  const view = render(<App />);
+  await waitFor(() => expect(document.querySelector(".qt-msg-dot")).not.toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: zh["titlebar.messages"] }));
+  expect(await screen.findByText(zh["msgCenter.updateReadyTitle"])).toBeTruthy();
+  await waitFor(() => expect(document.querySelector(".qt-msg-dot")).toBeNull());
+  expect(api.markMessageCenterSeen).toHaveBeenCalledOnce();
+  view.unmount();
+  await act(async () => { render(<App />); });
+  expect(api.getMessageCenterState).toHaveBeenCalledTimes(2);
+  expect(document.querySelector(".qt-msg-dot")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: zh["titlebar.messages"] }));
+  fireEvent.click(await screen.findByRole("button", { name: zh["msgCenter.dismiss"] }));
+  await screen.findByText(zh["msgCenter.empty"]);
+  expect(api.dismissMessageCenterItem).toHaveBeenCalledWith("update-ready:2.1");
+  session = { messages: [item], seen: [] };
+  await emit("message-center-changed");
+  await waitFor(() => expect(document.querySelector(".qt-msg-dot")).not.toBeNull());
+  expect(api.queryProvider).not.toHaveBeenCalled();
 });
 
 it("悬停隐藏时不走时钟和结果事件；唤起即校时并补取整表与设置", async () => {

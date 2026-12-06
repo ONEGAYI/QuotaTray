@@ -739,6 +739,7 @@ fn handle_tray_event(app: &AppHandle, event: &TrayIconEvent) {
 }
 
 fn emit_refresh(app: &AppHandle) {
+    crate::poll_sched::refresh_all_now(app);
     let _ = app.emit("refresh-now", ());
 }
 

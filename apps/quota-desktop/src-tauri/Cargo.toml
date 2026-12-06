@@ -61,6 +61,8 @@ winreg = "0.55" # 冷启动只修复 Run 执行项，保留任务管理器的禁
 windows-sys = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging", # 悬停面板 show 后重插 topmost 组顶（压过隐藏托盘 flyout）
   "Win32_Foundation",
+  "Win32_System_Registry", # 程序主题注册表键的原生变更通知
+  "Win32_System_Threading", "Win32_Security", # 等待注册表通知的自动复位事件
 ] }
 
 [dev-dependencies]

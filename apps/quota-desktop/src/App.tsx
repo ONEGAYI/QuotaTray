@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/reac
 import { listen } from "@tauri-apps/api/event";
 import { Plus, Settings as SettingsIcon } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
-import { api, type BalanceNotice } from "./api";
+import { api } from "./api";
 import { kindLabel } from "./display";
 import { PortableInitGate } from "./components/PortableInitGate";
 import { MainPanelTabs } from "./components/MainPanelTabs";
@@ -12,20 +12,16 @@ import { MobileBottomNavigation, MobileTopBar } from "./components/MobileChrome"
 import { ProviderCard } from "./components/ProviderCard";
 import type { SettingsTab } from "./components/settingsView";
 import { TitleBar } from "./components/TitleBar";
-import type { CenterMessage } from "./components/messageCenterView";
-import {
-  acceptBalanceNotices,
-  mergeMessage,
-  messageId,
-  pruneRecovered,
-  removeMessage,
-} from "./components/messageCenterView";
+import { useSessionMessages } from "./useSessionMessages";
 import { LangProvider, useLang } from "./i18n";
 import { ThemeProvider } from "./theme";
 import {
   useBootState,
   useNativeMetas,
   useProviders,
+  useProviderStates,
+  useProviderStateEvents,
+  useQueryingProviders,
   useRefreshNow,
   useSettings,
   useSnapshots,
@@ -43,9 +39,9 @@ const SettingsDialog = lazy(() => import("./components/SettingsDialog").then((m)
 const AvatarDialog = lazy(() => import("./components/AvatarDialog").then((m) => ({ default: m.AvatarDialog })));
 
 function AppInner({ platform }: { platform: RuntimePlatform }) {
-  useRefreshNow();
   const { t, lang } = useLang();
   const runtime = runtimeUiPolicy(platform);
+  useRefreshNow(runtime.backendPolling);
   useEffect(() => {
     document.body.classList.toggle("qt-mobile-runtime", runtime.mobile);
     return () => document.body.classList.remove("qt-mobile-runtime");
@@ -66,129 +62,15 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
       void unlisten.then((fn) => fn());
     };
   }, []);
-  // 消息中心保存会话内卡片。余额边沿来自实时事件或回前台的待发移交；
-  // 跨重启恢复消息作为移交的历史部分读取一次（#132）。
-  const [messages, setMessages] = useState<CenterMessage[]>([]);
-  const [messageSeen, setMessageSeen] = useState<ReadonlySet<string>>(() => new Set());
-  // 退场 tick 在函数式更新内消费已读现值：闭包捕获的 state 会滞留
-  // 旧值，经 ref 取最新（欠修剪最坏延迟一拍，下一 tick 自愈）
-  const messageSeenRef = useRef(messageSeen);
-  useEffect(() => {
-    messageSeenRef.current = messageSeen;
-  }, [messageSeen]);
-  // 已读集合收敛：已读标记随现存消息派生——消息被移除（手动关闭/
-  // 自动退场/同组替换）后剔除对应标记，同 id 重播作为新消息重新点亮
-  // 红点。与移除来源解耦；无变化返回原引用不触发重渲。
-  useEffect(() => {
-    const alive = new Set(messages.map(messageId));
-    setMessageSeen((seen) => {
-      let changed = false;
-      const kept = new Set<string>();
-      for (const id of seen) {
-        if (alive.has(id)) kept.add(id);
-        else changed = true;
-      }
-      return changed ? kept : seen;
-    });
-  }, [messages]);
-  const newestBalanceNotice = useRef(new Map<string, number>());
-  const enqueueBalanceNotices = useCallback((items: BalanceNotice[]) => {
-    const fresh = acceptBalanceNotices(items, newestBalanceNotice.current, Date.now());
-    if (fresh.length > 0) setMessages((prev) => fresh.reduce(mergeMessage, prev));
-  }, []);
-  useEffect(() => {
-    const ready = listen<{ version: string }>("update-ready", (event) => {
-      setMessages((prev) =>
-        mergeMessage(prev, { kind: "update-ready", version: event.payload.version }),
-      );
-    });
-    const available = listen<{ version: string }>("update-available", (event) => {
-      setMessages((prev) =>
-        mergeMessage(prev, { kind: "update-available", version: event.payload.version }),
-      );
-    });
-    const lowBalance = listen<BalanceNotice>("low-balance", (event) =>
-      enqueueBalanceNotices([event.payload]),
-    );
-    const balanceRecovered = listen<BalanceNotice>("balance-recovered", (event) =>
-      enqueueBalanceNotices([event.payload]),
-    );
-    return () => {
-      for (const unlisten of [ready, available, lowBalance, balanceRecovered]) {
-        void unlisten.then((fn) => fn());
-      }
-    };
-  }, [enqueueBalanceNotices]);
-  const onMessagesSeen = useCallback(() => {
-    setMessageSeen((prev) => {
-      const next = new Set(prev);
-      for (const message of messages) next.add(messageId(message));
-      return next;
-    });
-  }, [messages]);
-  // 卡片级关闭（A）：移除单张卡片（已读标记由收敛 effect 同步剔除，
-  // 同 id 消息重播重新点亮红点）
-  const dismissMessage = useCallback((id: string) => {
-    setMessages((prev) => removeMessage(prev, id));
-  }, []);
-  // 前后台状态同步（Android 消息通知发射条件：后台才补发系统通知）。
-  // 两端统一挂载：回前台接收待发余额边沿；Android 退后台 WebView
-  // 定时器冻结前 visibilitychange 先行触发（时机属真机验收项）。
-  // 回前台时顺带失效通知权限缓存——「去系统设置」手动改权限后返回，
-  // 设置页权限行必须能取到新值（否则恒显未授权）。
   const qc = useQueryClient();
-  const [isPageVisible, setIsPageVisible] = useState(() => document.visibilityState === "visible");
-  useEffect(() => {
-    const sync = () => {
-      const visible = document.visibilityState === "visible";
-      setIsPageVisible(visible);
-      void api.setAppForeground(visible).then(enqueueBalanceNotices);
-      if (visible) void qc.invalidateQueries({ queryKey: ["notification-permission"] });
-    };
-    sync();
-    document.addEventListener("visibilitychange", sync);
-    return () => document.removeEventListener("visibilitychange", sync);
-  }, [qc, enqueueBalanceNotices]);
-  // 恢复消息自动退场 tick（C-2/C-3）：直接向后端取共享结果表现值
-  // （get_snapshots 为内存读，60s 一次成本可忽略）——不走 ["snapshots"]
-  // 查询缓存：那是启动首屏快照（spec §5，staleTime Infinity、仅条目
-  // 变更时失效），at 恒为启动时刻，C-2 判据（快照 at 晚于卡片 at）
-  // 在广播路径会恒不成立。共享结果表仅在成功查询时更新 at。函数式
-  // 更新保证与广播入列等并发更新按序合并（直接值写回会覆盖同批入队
-  // 的消息；丢失的是不重播的边沿事件消息，无自愈）。无移除时
-  // pruneRecovered 返回原引用，React bail out 不重渲；IPC 失败静默，
-  // 退场推迟到下一 tick。
-  const catchUpOnShow = useRef(false);
-  useEffect(() => {
-    if (!isPageVisible) {
-      catchUpOnShow.current = true;
-      return;
-    }
-    const tick = async () => {
-      let snapshotAt: ReadonlyMap<string, number>;
-      try {
-        const snapshots = await api.getSnapshots();
-        snapshotAt = new Map(
-          Object.entries(snapshots).map(([id, entry]) => [id, entry.at]),
-        );
-      } catch {
-        return;
-      }
-      setMessages((prev) =>
-        pruneRecovered(prev, messageSeenRef.current, snapshotAt, Date.now()),
-      );
-    };
-    // 首次可见启动已有首屏快照；只有从后台回来才额外立即补查。
-    if (catchUpOnShow.current) {
-      catchUpOnShow.current = false;
-      void tick();
-    }
-    const timer = window.setInterval(tick, 60_000);
-    return () => window.clearInterval(timer);
-  }, [isPageVisible]);
+  const { isPageVisible, messages, messageSeen, onMessagesSeen, dismissMessage } = useSessionMessages(!runtime.mobile);
+  const observe = runtime.backendPolling && isPageVisible;
+  const subscribed = useProviderStateEvents(observe);
+  const states = useProviderStates(subscribed);
+  const querying = useQueryingProviders(observe);
   const providers = useProviders();
   const settings = useSettings();
-  const snapshots = useSnapshots();
+  const snapshots = useSnapshots(!runtime.backendPolling);
   const nativeMetas = useNativeMetas();
   const [editOpen, setEditOpen] = useState(false);
   const [editing, setEditing] = useState<ProviderEntry | null>(null);
@@ -361,7 +243,7 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
             }
           }}
         >
-          {/* 账户卡片持有后台轮询与展开状态，切页和收托盘都不卸载。 */}
+          {/* 切页保留卡片展开状态；Android 卡片同时持有前台轮询。 */}
           <div className="qt-panel-page" hidden={mainPanel.visible !== "accounts"}>
             {providers.isLoading && (
               <div className="qt-loading-card">{t("app.loading")}</div>
@@ -389,6 +271,9 @@ function AppInner({ platform }: { platform: RuntimePlatform }) {
                     key={entry.id}
                     entry={entry}
                     intervalMinutes={intervalMinutes}
+                    backendPolling={runtime.backendPolling}
+                    outcome={states.data?.[entry.id]}
+                    backendFetching={querying.has(entry.id)}
                     thresholdPercent={threshold}
                     snapshot={snapshots.data?.[entry.id]}
                     nativeMeta={

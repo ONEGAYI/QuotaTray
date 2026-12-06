@@ -5,6 +5,7 @@ describe("runtimeUiPolicy", () => {
   it("Android 使用触摸优先壳层并裁掉桌面专属能力（更新页除外）", () => {
     expect(runtimeUiPolicy("android")).toEqual({
       mobile: true,
+      backendPolling: false,
       hover: false,
       titleBar: false,
       tray: false,
@@ -21,6 +22,7 @@ describe("runtimeUiPolicy", () => {
   it("桌面保留既有壳层和悬停能力", () => {
     expect(runtimeUiPolicy("desktop")).toEqual({
       mobile: false,
+      backendPolling: true,
       hover: true,
       titleBar: true,
       tray: true,

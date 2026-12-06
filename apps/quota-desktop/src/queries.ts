@@ -1,4 +1,4 @@
-// React Query hooks：轮询调度（GUI-spec §3 查询调度在前端实现）。
+// 桌面窗口订阅后端共享结果；Android 前台按条目轮询（GUI-spec §3）。
 import { type QueryClient, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -115,7 +115,7 @@ export function useProviderQuery(id: string, enabled: boolean, intervalMinutes: 
     queryKey: ["provider", id],
     queryFn: () => api.queryProvider(id),
     enabled,
-    refetchInterval: intervalMs,
+    refetchInterval: enabled ? intervalMs : false,
     refetchIntervalInBackground: true,
     staleTime: intervalMs,
     // 错误双轨已在 QueryOutcome 内表达，不启用框架层重试
@@ -177,6 +177,41 @@ export function useProviderStates(enabled = true) {
     enabled,
     retry: false,
   });
+}
+
+const NO_QUERIES: ReadonlySet<string> = new Set();
+
+/** 先订阅再读取整表。读取期间收到的边沿覆盖基线，避免首查很快结束时卡住刷新态。 */
+export function useQueryingProviders(enabled: boolean): ReadonlySet<string> {
+  const [ids, setIds] = useState(NO_QUERIES);
+  useEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    let pending: Map<string, boolean> | null = new Map();
+    const stop = listen<{ id: string; querying: boolean }>("provider-querying-changed", ({ payload: { id, querying } }) => {
+      if (!active) return;
+      pending?.set(id, querying);
+      setIds((prev) => {
+        if (prev.has(id) === querying) return prev;
+        const next = new Set(prev);
+        if (querying) next.add(id); else next.delete(id);
+        return next;
+      });
+    });
+    void stop.then(async () => {
+      if (!active) return;
+      const initial = new Set(await api.getQueryingProviders());
+      if (!active) return;
+      pending?.forEach((querying, id) => { if (querying) initial.add(id); else initial.delete(id); });
+      pending = null;
+      setIds(initial);
+    }).catch((err) => { pending = null; console.error("同步在途条目失败：", err); });
+    return () => {
+      active = false;
+      void stop.then((unlisten) => unlisten(), () => {});
+    };
+  }, [enabled]);
+  return enabled ? ids : NO_QUERIES;
 }
 
 export function historyFromNow(spanMs: number, nowMs: number = Date.now()): number {
@@ -244,16 +279,22 @@ export function useHistories(ids: string[], spanMs: number) {
 /** 后端任一查询完成后刷新对应共享结果与快照标签视图。 */
 export function useProviderStateEvents(enabled = true) {
   const qc = useQueryClient();
+  const [ready, setReady] = useState(false);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) { setReady(false); return; }
     let active = true;
     const unlisten = listen<string>("provider-state-changed", () => {
       if (!active) return;
-      // 多条目列表的整表视图：一次事件可能对应任一条目
+      // 首读尚无缓存时 invalidate 会复用旧 Promise，先取消旧回执再读当前结果。
+      void qc.cancelQueries({ queryKey: ["provider-states"], predicate: (q) => q.state.data === undefined });
       void qc.invalidateQueries({ queryKey: ["provider-states"] });
       void qc.invalidateQueries({ queryKey: ["snapshots"] });
+    }).then((off) => {
+      if (active) setReady(true);
+      return off;
     }).catch((err) => {
       console.error("provider-state-changed 事件监听失败：", err);
+      if (active) setReady(true); // 即使无法监听，也保留只读首屏。
       return () => {};
     });
     return () => {
@@ -261,6 +302,7 @@ export function useProviderStateEvents(enabled = true) {
       void unlisten.then((fn) => fn());
     };
   }, [enabled, qc]);
+  return enabled && ready;
 }
 
 export function useNativeMetas() {
@@ -273,10 +315,11 @@ export function useNativeMetas() {
 }
 
 /** 启动快照（spec §5：首屏先渲染上次成功结果，消除重启空窗）。 */
-export function useSnapshots() {
+export function useSnapshots(enabled = true) {
   return useQuery({
     queryKey: ["snapshots"],
     queryFn: api.getSnapshots,
+    enabled,
     // 快照只在重启后有意义；条目变更时由调用方主动失效
     staleTime: Infinity,
   });
@@ -333,12 +376,12 @@ export function useGithubAuthStatus() {
   });
 }
 
-/** 托盘「立即刷新」/ 悬停触发的事件：全量失效各条目查询与共享结果视图。 */
-export function useRefreshNow() {
+/** 桌面托盘已直接触发后端查询；窗口只同步共享结果，不再逐卡重复发请求。 */
+export function useRefreshNow(backendPolling: boolean) {
   const qc = useQueryClient();
   useEffect(() => {
     const unlisten = listen("refresh-now", () => {
-      void qc.invalidateQueries({ queryKey: ["provider"] });
+      if (!backendPolling) void qc.invalidateQueries({ queryKey: ["provider"] });
       // 悬停面板多条目列表消费的整表视图（无 provider 查询的窗口也要跟上）
       void qc.invalidateQueries({ queryKey: ["provider-states"] });
     }).catch((err) => {
@@ -349,7 +392,7 @@ export function useRefreshNow() {
     return () => {
       void unlisten.then((fn) => fn());
     };
-  }, [qc]);
+  }, [qc, backendPolling]);
 }
 
 /** 峰谷翻转感知时刻（#15）：后端每分钟检测到任一条目峰/谷翻转时广播，

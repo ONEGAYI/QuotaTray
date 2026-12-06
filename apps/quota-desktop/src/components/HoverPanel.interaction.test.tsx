@@ -70,6 +70,7 @@ vi.mock("../theme", () => ({
 }));
 vi.mock("../queries", () => ({
   useProviderStateEvents: () => {},
+  useQueryingProviders: () => new Set<string>(),
   useRefreshNow: () => {},
   useHoverPanelShown: () => {},
   useHoverPanelHidden: () => {},

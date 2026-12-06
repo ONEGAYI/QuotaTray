@@ -28,9 +28,11 @@ mod hover_panel;
 #[path = "hover_panel_mobile.rs"]
 mod hover_panel;
 mod i18n;
+mod message_center;
 /// Android 系统通知设置页 JNI 桥（消息中心二阶）。
 #[cfg(target_os = "android")]
 mod notification_android;
+mod poll_sched;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod ring;
 mod settings;
@@ -39,6 +41,7 @@ mod snapshot;
 mod startup;
 mod startup_builder;
 mod state;
+mod theme_watch;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod tray;
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -119,6 +122,10 @@ fn setup_surfaces(app: &tauri::AppHandle) -> Result<(), String> {
         // 托盘首屏即渲染快照（消除重启空窗）
         let state = app.state::<state::AppState>();
         tray::create(app, &state).map_err(|e| format!("托盘初始化失败：{e}"))?;
+        state
+            .commit_guard
+            .with_config_write(|| poll_sched::reload(app, &state));
+        theme_watch::spawn(app.clone());
         // 更新检测轮询调度：spawn 后立即首次判定，「启动时检测」由首判覆盖
         update_ctl::spawn_scheduler(app.clone());
     }
@@ -401,6 +408,10 @@ pub fn run() {
             commands::query_provider,
             commands::get_provider_state,
             commands::get_provider_states,
+            commands::get_querying_providers,
+            message_center::get_message_center_state,
+            message_center::mark_message_center_seen,
+            message_center::dismiss_message_center_item,
             commands::get_history,
             commands::get_settings,
             commands::save_settings,

@@ -42,6 +42,7 @@ vi.mock("../api", () => ({
 }));
 vi.mock("../queries", () => ({
   useProviderStateEvents: () => {},
+  useQueryingProviders: () => new Set<string>(),
   useRefreshNow: () => {},
   useHoverPanelShown: () => {},
   useHoverPanelHidden: () => {},

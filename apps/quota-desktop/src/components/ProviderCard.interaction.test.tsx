@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 // ProviderCard 交互契约（jsdom）：模型池 Tab 切换更新展示窗口、错误配置指引入口点击打开与关闭。
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { api } from "../api";
+import { useProviderQuery } from "../queries";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { zh } from "../i18n/zh";
 import type { NativeMeta, ProviderEntry, QueryOutcome } from "../types";
@@ -23,7 +25,7 @@ vi.mock("../i18n", () => ({
 }));
 
 vi.mock("../queries", () => ({
-  useProviderQuery: () => ({ data: mockState.outcome, isFetching: false }),
+  useProviderQuery: vi.fn(() => ({ data: mockState.outcome, isFetching: false })),
   usePeakFlipTick: () => Date.UTC(2026, 8, 26),
 }));
 
@@ -67,12 +69,15 @@ const agEntry: ProviderEntry = {
   enabled: true,
 };
 
-function renderCard(entry = agEntry) {
+function renderCard(entry = agEntry, mobile = false) {
   const client = new QueryClient();
   const result = render(
     <QueryClientProvider client={client}>
       <ProviderCard
         entry={entry}
+        mobile={mobile}
+        backendPolling={!mobile}
+        outcome={mobile ? undefined : mockState.outcome}
         nativeMeta={entry.kind.type === "native" ? agMeta : undefined}
         intervalMinutes={5}
         thresholdPercent={20}
@@ -89,9 +94,25 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 describe("ProviderCard 交互回归", () => {
+  it("桌面只在点击刷新时请求一次，并显示本地在途反馈", async () => {
+    const request = vi.spyOn(api, "queryProvider").mockImplementation(() => new Promise(() => {}));
+    renderCard();
+    expect(useProviderQuery).toHaveBeenLastCalledWith(agEntry.id, false, 5);
+    expect(request).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: zh["card.refresh"] }));
+    await waitFor(() => expect(request).toHaveBeenCalledWith(agEntry.id));
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText(zh["card.refreshing"])).toBeTruthy();
+  });
+
+  it("Android 启用条目仍以原间隔调用前端轮询", () => {
+    renderCard(agEntry, true);
+    expect(useProviderQuery).toHaveBeenLastCalledWith(agEntry.id, true, 5);
+  });
   it("来源随实际结果从 CLI 切换到桌面，失败时不显示上次来源", () => {
     const entry = { ...agEntry, prefer_antigravity_cli: true };
     const outcome = (source: "cli" | "desktop"): QueryOutcome => ({
@@ -108,7 +129,7 @@ describe("ProviderCard 交互回归", () => {
     const { client, rerender } = renderCard(entry);
     const renderUpdated = () => rerender(
       <QueryClientProvider client={client}>
-        <ProviderCard entry={entry} nativeMeta={agMeta} intervalMinutes={5} thresholdPercent={20} onEdit={() => {}} />
+        <ProviderCard entry={entry} outcome={mockState.outcome} nativeMeta={agMeta} intervalMinutes={5} thresholdPercent={20} onEdit={() => {}} />
       </QueryClientProvider>,
     );
     try {

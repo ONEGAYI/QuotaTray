@@ -186,6 +186,7 @@ export interface HoverRow {
 
 export interface HoverRowsInput {
   providers: ProviderEntry[];
+  querying?: ReadonlySet<string>;
   states: Record<string, QueryOutcome> | undefined;
   snapshots: Record<string, SnapshotEntry> | undefined;
   settings: Settings | undefined;
@@ -199,6 +200,7 @@ export interface HoverRowsInput {
  *  回退到启动快照。 */
 export function hoverRows({
   providers,
+  querying,
   states,
   snapshots,
   settings,
@@ -214,6 +216,7 @@ export function hoverRows({
     .map((entry) => {
       const view = deriveHoverCardState({
         enabled: true,
+        isFetching: querying?.has(entry.id),
         outcome: states?.[entry.id],
         snapshot: snapshots?.[entry.id],
         nowMs,

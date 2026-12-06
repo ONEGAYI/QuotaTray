@@ -3,9 +3,7 @@
 // - 解析结果挂/摘根 <html> 的 .dark class（Tailwind 4 custom variant，见 index.css）；
 // - 联动原生 titlebar：getCurrentWindow().setTheme('light'|'dark')，
 //   system 传 null 跟随系统（Tauri 2 API 契约，需 capability 放行）；
-// - 同步推送后端 set_resolved_theme——托盘圆环图标配色随解析后主题刷新
-//   （选前端推送而非 Rust 监听 WindowEvent::ThemeChanged 的理由见
-//   src-tauri/src/commands.rs 的 set_resolved_theme 注释）。
+// - 通过 set_resolved_theme 同步托盘配色；Windows 也会独立跟踪原生应用主题。
 // - 变色均走圆形扩散动效，圆心统一取主题按钮位置（themeTriggerOrigin）：
 //   用户在 TitleBar 切换与 system 跟随系统变色同源（themeTransition.ts）。
 import {

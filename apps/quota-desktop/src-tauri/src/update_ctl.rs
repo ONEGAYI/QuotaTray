@@ -189,13 +189,20 @@ pub fn should_notify_available(inner: &UpdateCtlState) -> Option<String> {
 #[cfg(target_os = "android")]
 pub fn notify_available_once(app: &AppHandle, state: &AppState) {
     let version = {
-        let inner = state.update_ctl.read().unwrap();
+        let mut inner = state.update_ctl.write().unwrap();
         let Some(version) = should_notify_available(&inner) else {
             return;
         };
+        inner.available_notified = Some(version.clone());
         version
     };
-    state.update_ctl.write().unwrap().available_notified = Some(version.clone());
+    crate::message_center::record_update(
+        app,
+        state,
+        crate::message_center::CenterMessage::UpdateAvailable {
+            version: version.clone(),
+        },
+    );
     let _ = app.emit(
         UPDATE_AVAILABLE_EVENT,
         UpdateAvailableEvent {
@@ -614,20 +621,21 @@ fn notify_ready_once(app: &AppHandle, state: &AppState) {
     let manual_update =
         update::AssetSelector::for_runtime(update::arch_label(), state.mode.is_portable())
             .requires_manual_update();
-    let (version, asset_name) = {
-        let inner = state.update_ctl.read().unwrap();
+    let version = {
+        let mut inner = state.update_ctl.write().unwrap();
         let Some(version) = should_notify_ready(manual_update, &inner) else {
             return;
         };
-        (
-            version,
-            inner.downloaded.as_ref().unwrap().asset_name.clone(),
-        )
+        inner.ready_notified = inner.downloaded.as_ref().map(|d| d.asset_name.clone());
+        version
     };
-    // 先置位后广播：与手动检测命令并发时，后到者读到已置位的
-    // ready_notified 直接短路——前端 mergeMessage 本就去重，此处防的是
-    // 用户可见的重复系统通知
-    state.update_ctl.write().unwrap().ready_notified = Some(asset_name);
+    crate::message_center::record_update(
+        app,
+        state,
+        crate::message_center::CenterMessage::UpdateReady {
+            version: version.clone(),
+        },
+    );
     let _ = app.emit(
         UPDATE_READY_EVENT,
         UpdateReadyEvent {
@@ -764,6 +772,10 @@ mod tests {
             settings: std::sync::RwLock::new(Settings::default()),
             results: std::sync::RwLock::new(HashMap::new()),
             commit_guard,
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Default::default(),
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(UpdateCtlState::default()),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),

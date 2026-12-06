@@ -140,6 +140,7 @@ QuotaTray/
         │   ├── themeTransition.ts        # 主题扩散动效
         │   ├── types.ts                  # 跨端IPC类型镜像
         │   ├── useCardDragSort.ts        # 卡片拖拽排序状态机
+        │   ├── useSessionMessages.ts     # 跨端消息订阅与会话读写
         │   ├── vite-env.d.ts             # Vite 资源类型声明
         │   └── windowVisibility.test.tsx # 双窗口显隐与轮询契约
         ├── src-tauri/          # Tauri Rust 后端
@@ -171,13 +172,16 @@ QuotaTray/
         │   │   ├── i18n.rs                 # 托盘/命令双语文案
         │   │   ├── lib.rs                  # 跨端Tauri装配
         │   │   ├── main.rs                 # 薄壳入口
+        │   │   ├── message_center.rs       # 后端会话消息中心
         │   │   ├── notification_android.rs # Android通知JNI桥
+        │   │   ├── poll_sched.rs           # 桌面条目周期轮询与在途计数
         │   │   ├── ring.rs                 # 托盘细环大字渲染
         │   │   ├── settings.rs             # settings.json 读写
         │   │   ├── snapshot.rs             # cache.json 快照
         │   │   ├── startup.rs              # 静默自启与注册恢复
         │   │   ├── startup_builder.rs      # 启动交互状态提前托管
         │   │   ├── state.rs                # AppState
+        │   │   ├── theme_watch.rs          # Windows 原生应用主题监听
         │   │   ├── tray.rs                 # 托盘菜单与图标
         │   │   ├── tray_mobile.rs          # 移动托盘空实现
         │   │   ├── update_ctl.rs           # 更新检测控制

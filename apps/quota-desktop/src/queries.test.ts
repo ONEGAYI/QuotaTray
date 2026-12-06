@@ -16,13 +16,16 @@ import {
   useGithubAuthStatus,
   useHistories,
   useProviderQuery,
+  useProviderStateEvents,
+  useProviderStates,
+  useQueryingProviders,
   useProviders,
 } from "./queries";
 import type { GithubAuthStatus, QueryOutcome } from "./types";
 
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
 vi.mock("./api", () => ({
-  api: { listProviders: vi.fn(), queryProvider: vi.fn(), getGithubAuthStatus: vi.fn(), getHistory: vi.fn() },
+  api: { listProviders: vi.fn(), queryProvider: vi.fn(), getProviderStates: vi.fn(), getQueryingProviders: vi.fn(), getGithubAuthStatus: vi.fn(), getHistory: vi.fn() },
 }));
 
 describe("Provider 跨窗口变更事件", () => {
@@ -190,7 +193,54 @@ describe("历史查询滚动时间窗", () => {
   });
 });
 
-describe("单条目轮询的计时语义", () => {
+describe("桌面在途集合", () => {
+  it("结果首读期间完成的首查不会被旧的只读回执覆盖", async () => {
+    const client = new QueryClient();
+    let notify!: () => void;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      notify = () => handler({ event, id: 1, payload: "p" });
+      return () => {};
+    });
+    let finishOld!: (v: Record<string, QueryOutcome>) => void;
+    const current = { p: { ok: true, at: 10, data: [], error: null } };
+    vi.mocked(api.getProviderStates).mockImplementationOnce(() => new Promise((resolve) => { finishOld = resolve; })).mockResolvedValue(current);
+    const view = renderHook(() => useProviderStates(useProviderStateEvents(true)), {
+      wrapper: ({ children }: PropsWithChildren) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await waitFor(() => expect(finishOld).toBeDefined());
+      await act(async () => { notify(); finishOld({}); });
+      await waitFor(() => expect(view.result.current.data).toEqual(current));
+    } finally {
+      view.unmount();
+      client.clear();
+    }
+  });
+
+  it("先订阅再同步，初始回执不能抹掉途中收到的开始和结束事件", async () => {
+    let emit!: (id: string, querying: boolean) => void;
+    const stop = vi.fn();
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      expect(event).toBe("provider-querying-changed");
+      emit = (id, querying) => handler({ event, id: 1, payload: { id, querying } });
+      return stop;
+    });
+    let resolve!: (ids: string[]) => void;
+    vi.mocked(api.getQueryingProviders).mockImplementation(() => new Promise((done) => { resolve = done; }));
+    const view = renderHook(({ enabled }) => useQueryingProviders(enabled), { initialProps: { enabled: false } });
+    expect(api.getQueryingProviders).not.toHaveBeenCalled();
+    view.rerender({ enabled: true });
+    await waitFor(() => expect(api.getQueryingProviders).toHaveBeenCalledOnce());
+    await act(async () => { emit("乙", true); emit("甲", false); resolve(["甲", "丙"]); });
+    expect(view.result.current).toEqual(new Set(["乙", "丙"]));
+    act(() => emit("乙", false));
+    expect(view.result.current).toEqual(new Set(["丙"]));
+    view.unmount();
+    await waitFor(() => expect(stop).toHaveBeenCalledOnce());
+  });
+});
+
+describe("Android 单条目轮询的计时语义", () => {
   const MINUTE = 60_000;
   const okOutcome: QueryOutcome = {
     ok: true,

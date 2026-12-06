@@ -2,6 +2,8 @@ export type RuntimePlatform = "desktop" | "android";
 
 export interface RuntimeUiPolicy {
   mobile: boolean;
+  /** 桌面由 Rust 常驻轮询；Android 仍由可见卡片与后台 Worker 分工。 */
+  backendPolling: boolean;
   hover: boolean;
   titleBar: boolean;
   tray: boolean;
@@ -23,6 +25,7 @@ export function runtimeUiPolicy(platform: RuntimePlatform): RuntimeUiPolicy {
   const mobile = platform === "android";
   return {
     mobile,
+    backendPolling: !mobile,
     hover: !mobile,
     titleBar: !mobile,
     tray: !mobile,

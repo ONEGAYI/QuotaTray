@@ -18,6 +18,7 @@ import {
   useNativeMetas,
   usePeakFlipTick,
   useProviderStateEvents,
+  useQueryingProviders,
   useProviderStates,
   useProviders,
   useRefreshNow,
@@ -514,14 +515,15 @@ function HoverPanelInner() {
     document.addEventListener("visibilitychange", sync);
     return () => document.removeEventListener("visibilitychange", sync);
   }, []);
-  useProviderStateEvents(visible);
-  useRefreshNow();
+  const subscribed = useProviderStateEvents(visible);
+  useRefreshNow(true);
+  const querying = useQueryingProviders(visible);
   const qc = useQueryClient();
   const { lang, t } = useLang();
   const providers = useProviders();
   const settings = useSettings();
   const snapshots = useSnapshots();
-  const states = useProviderStates();
+  const states = useProviderStates(subscribed);
   const nativeMetas = useNativeMetas();
   // 单次操作错误（切换目标/模型、抽屉刷新）：只属于当前抽屉动作
   const [actionError, setActionError] = useState<string | null>(null);
@@ -679,12 +681,13 @@ function HoverPanelInner() {
       hoverRows({
         providers: panelProviders,
         states: states.data,
+        querying,
         snapshots: snapshots.data,
         settings: settings.data,
         lang,
         nowMs,
       }),
-    [panelProviders, states.data, snapshots.data, settings.data, lang, nowMs],
+    [panelProviders, states.data, querying, snapshots.data, settings.data, lang, nowMs],
   );
   // 行集合提交后同步一份：关闭抽屉时据此留存退场内容（行已消失也有快照）。
   // 只在 effect 里写 ref，不触发渲染，也不违反并发渲染的纯函数约束。
@@ -736,7 +739,7 @@ function HoverPanelInner() {
     outcome: entry ? states.data?.[entry.id] : undefined,
     snapshot: entry ? snapshots.data?.[entry.id] : undefined,
     // 与升级前一致：首次取数/单条刷新在途时显示「查询中」而非「暂无数据」
-    isFetching: states.isFetching || refreshOne.isPending,
+    isFetching: states.isFetching || refreshOne.isPending || (entry != null && querying.has(entry.id)),
     nowMs,
   });
 

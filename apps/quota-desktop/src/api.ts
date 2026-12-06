@@ -1,5 +1,6 @@
 // IPC 封装：全部后端交互收敛于此，组件不直接触碰 invoke。
 import { invoke } from "@tauri-apps/api/core";
+import type { CenterMessage } from "./components/messageCenterView";
 import type {
   BootStateDto,
   ExportOptions,
@@ -26,6 +27,11 @@ export type BalanceNotice = RecoveryNotice & {
   /** 本进程的边沿顺序；跨重启恢复消息无序号。 */
   seq?: number;
 };
+
+export interface MessageCenterSnapshot {
+  messages: CenterMessage[];
+  seen: string[];
+}
 
 export const api = {
   /** 启动状态：pendingPortableInit=true 时前端渲染便携首启确认页。 */
@@ -108,6 +114,10 @@ export const api = {
       apiKey2: apiKey2 ?? undefined,
     }),
   queryProvider: (id: string): Promise<QueryOutcome> => invoke("query_provider", { id }),
+  getQueryingProviders: (): Promise<string[]> => invoke("get_querying_providers"),
+  getMessageCenterState: (): Promise<MessageCenterSnapshot> => invoke("get_message_center_state"),
+  markMessageCenterSeen: (): Promise<MessageCenterSnapshot> => invoke("mark_message_center_seen"),
+  dismissMessageCenterItem: (id: string): Promise<MessageCenterSnapshot> => invoke("dismiss_message_center_item", { id }),
   /** 一次读取结果表全部条目（多条目列表消费，避免 N 次 IPC；
    *  单条 `get_provider_state` 命令保留在后端，前端不再各自轮询）。 */
   getProviderStates: (): Promise<Record<string, QueryOutcome>> => invoke("get_provider_states"),

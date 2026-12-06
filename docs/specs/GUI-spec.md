@@ -81,7 +81,7 @@ Tauri 2 桌面应用：主窗口做配置管理，托盘做余额常驻展示。
   数据新鲜度由后台轮询与面板手动刷新按钮兜底（原「悬停全量刷新、
   10 秒节流」设计已移除——悬停看单条却全量打平台 API 属扩大化刷新）。
   多条目模式下头部刷新串行刷新全部启用条目、抽屉内提供单条刷新；
-  托盘菜单「立即刷新」经 `refresh-now` 事件同步作用于面板。
+  托盘菜单「立即刷新」直接唤醒所有启用条目的后端任务，`refresh-now` 仅通知窗口重读共享结果。
 - **悬停详情面板**：指针进入托盘同时在图标相邻位置显示无边框浮窗；内容模式由
   设置项「悬停面板内容」决定，升级后默认「全部账户」：
   - **全部账户（多条目）**：列出全部启用条目（顺序与主窗口一致）。每行含身份图标、
@@ -119,20 +119,22 @@ Tauri 2 桌面应用：主窗口做配置管理，托盘做余额常驻展示。
 
 ### 查询调度
 
-- React Query 轮询（默认 5 分钟，`refetchIntervalInBackground` 保证托盘态继续刷新）；
+- 桌面端建好托盘后，Rust 为每个启用条目立即首查、独立轮询，无主窗口也照常刷新。
+  新增、启用或换源立即重查；停用、删除和清空取消后续计划。非查询源编辑保留节奏，
+  导入后按生效配置重建任务。Android 前台仍用 React Query，后台沿用 WorkManager。
+  默认间隔 5 分钟；
   瞬时失败保留上次成功值展示（keep-last-good，10 分钟窗口），确定性失败立即透出。
 - **计时口径**：下一次轮询从上一次查询**结束**（成功、失败或超时）的时刻起算，
   间隔下限 1 分钟；查询在途期间到点的轮询并入在途那次，不积压。
-- **同一条目至多一个在途查询**：触发入口分属两个 WebView（主窗轮询与「立即
-  刷新」、悬停面板的单条/全量刷新），前端缓存层管不到彼此、IPC 也不可取消，
-  故由后端 `query_provider` 入口的单飞闸门保证——在途期间到达的触发并入在途
+- **同一条目至多一个同代次在途查询**：后端调度、托盘和两个窗口的手动查询
+  共用后端单飞闸门——在途期间到达的触发并入在途
   那次并复用其结果，不叠加第二个在途请求；先行者未能提交（如中途配置变更被
   票据拒收）时并入者得到同一个错误，不拿旧值充数；配置变更后的触发不并入旧
   配置的在途查询。
 - **单次查询超时按路径分档**：非 CLI 路径 15 秒；CLI 凭据型平台与 Antigravity
   官方 CLI 分支放宽到 30 秒档（后者的外层为「官方 CLI 30 秒 + 桌面兜底 8 秒」
   再加 1 秒余量），超时文案与实际秒数一致；瞬时失败仍在 2.5 秒后重试一次。
-- 调度策略在前端实现（core 冻结期不加调度 API）。
+- 保存新间隔时，等待中的任务从上次结束时刻重算截止时间；在途查询不被打断。
 
 ## 4. IPC 契约（tauri commands）
 
@@ -151,6 +153,8 @@ Tauri 2 桌面应用：主窗口做配置管理，托盘做余额常驻展示。
 | `write_assist_package` | 用户选定路径 + 已预览脱敏文本 → () | `update::write_atomic_bytes` |
 | `resolve_quota_cli_path` | → 安装包资源或开发产物中的真实 CLI 绝对路径 | `current_exe/resource_dir` 探测 |
 | `query_provider` | `id` → `UsageData[] / { kind, message }` | `QueryEngine::query` |
+| `get_provider_states / get_querying_providers` | → 结果整表 / 在途条目 ID 列表 | 桌面只读视图；分别监听 `provider-state-changed` / `provider-querying-changed` |
+| `get_message_center_state / mark_message_center_seen / dismiss_message_center_item` | 读取 / 全部已读 / 按 `id` 关闭 → `{ messages, seen }` | 桌面会话消息中心；变更广播 `message-center-changed` |
 | `get_settings / save_settings` | 设置对象 ↔ | desktop 自有存储 |
 | `export_configuration` | `path + options（档位/密码，缺省便捷档）` → `()`（导出无返回载荷，计数反馈在导入行）；Android `content://` 经 SAF 通道分流透传 | `export_config_to_path_with_options` |
 | `import_configuration` | `path + options（策略/密码，缺省整体替换现状语义）` → `provider_count + 新增/跳过计数`；按策略接线历史（合并幂等/覆盖清空重插；v1 老包未携带历史字段不清本机，与 CLI 同口径）与比较组合（并集/替换），清空旧结果/快照并广播刷新 | `import_config_to_path_with_options` + `HistoryStore::merge_rows/replace_rows` |

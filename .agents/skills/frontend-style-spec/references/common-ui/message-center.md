@@ -34,15 +34,16 @@
   按条目入列并点亮未读红点。同进程恢复及前台查询产生的余额消息，即使已发
   系统通知，也保留原序号用于替换消息中心的旧状态；迟到的移交不能覆盖较新的实时消息。
 - **恢复消息自动退场**（2026-09-27）：balance-recovered 是一次性事件
-  消息，不再常驻整个会话——App 层 60s tick 调 `pruneRecovered`（纯函数，
-  见 `messageCenterView.ts`）按两条规则移除：其一，卡片已读且该条目快照
+  消息，不再常驻整个会话。桌面由 Rust 在成功查询或快照读取时清理；
+  可见窗口在最近一张恢复卡 TTL 到点时补读。Android 在可见时每 60 秒检查一次。
+  两端均按以下规则移除：其一，卡片已读且该条目快照
   `at` 晚于卡片 `at`（快照仅在成功查询时更新，即「已读 + 又一次成功
   查询」的硬证据，恢复事件本身那一轮不算）；其二，入列达到 24h TTL
-  （≥，与已读无关，从不打开面板的用户同样生效）。tick 直取后端共享
+  （≥，与已读无关，从不打开面板的用户同样生效）。Android 的 tick 直取后端共享
   结果表现值（get_snapshots 内存读）——不走启动首屏的 ["snapshots"]
   查询缓存，其 at 恒为启动时刻，判据会恒不成立。启动补读入列时先
-  淘汰 TTL 已过期的历史事件。被移除消息的已读标记由收敛 effect
-  派生剔除。low-balance 是状态消息（互斥替换天然退场）、update-*
+  淘汰 TTL 已过期的历史事件。消息移除时一并剔除已读标记。
+  low-balance 是状态消息（互斥替换天然退场）、update-*
   是单例消息，均不受退场规则影响。
 
 **消息类型**（按 kind 分支渲染，事件源头按平台分流——UI 不做平台判定）：
@@ -60,12 +61,11 @@
   替换；两种 kind 合并计入上限 5 条（超限丢最旧），其余 kind 每类
   仅留最新一条。
 
-**实现机制**：消息列表与已读集合由 App 级 state 持有、props 下传
-`TitleBar` / `MobileTopBar` → `MessageCenter`；`update-ready` /
-`update-available` / `low-balance` / `balance-recovered` 四个后端事件驱动
-入列（合并语义见 `messageCenterView.ts` 的 `mergeMessage`，余额组替换
-见 `balanceGroupKey`）；回前台由 `api.setAppForeground` 接管待展示的余额
-消息，与实时余额事件进入同一去重入口。安装动作直调
+**实现机制**：桌面由 Rust 的 `message_center.rs` 持有卡片和已读集合；
+无主窗时照常接收消息，窗口挂载或收到 `message-center-changed` 后读取当前快照，
+标已读和关闭操作写回同一会话。Android 仍通过 `setAppForeground` 和
+`update-ready` / `update-available` / `low-balance` / `balance-recovered`
+接管消息，在 `messageCenterView.ts` 合并。两端共用铃铛与卡片。安装动作直调
 `api.installUpdate()`——卡片文案已明示「退出并自动重启」后果，点击即
 确认，不再叠加系统 confirm（与设置页安装按钮的 confirm 入口语境不同）。
 

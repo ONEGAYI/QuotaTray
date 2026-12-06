@@ -750,8 +750,14 @@ pub async fn import_configuration(
         )?;
         let outcome =
             finalize_import_bundle_locked(&state, before_cfg.as_ref(), &bundle, options.strategy);
+        #[cfg(desktop)]
+        crate::poll_sched::reload(&app, &state);
         (outcome, bundle.config.providers.len())
     };
+    #[cfg(desktop)]
+    if matches!(options.strategy, quota_core::ImportStrategy::Merge) {
+        redispatch_pending_alerts(&app, &state, None);
+    }
     after_state_change(&app, &state);
     if let Err(e) = app.emit("configuration-imported", provider_count) {
         log::warn!("配置导入事件发送失败：{e}");
@@ -817,30 +823,42 @@ pub fn upsert_provider(
             let preserve_pending = !source_changed
                 && entry.enabled
                 && existing.as_ref().is_some_and(|old| old.enabled);
+            #[cfg(desktop)]
+            let enabled = entry.enabled;
+            // 桌面纯展示编辑保留结果、票据和定时器。代理改变仍作废旧路由的票据。
+            let invalidate_ticket = !cfg!(desktop)
+                || !preserve_pending
+                || existing
+                    .as_ref()
+                    .is_some_and(|old| old.use_proxy != entry.use_proxy);
             match cfg.providers.iter_mut().find(|p| p.id == entry.id) {
                 Some(slot) => *slot = entry,
                 None => cfg.providers.push(entry),
             }
             cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
 
-            // 递增条目版本号，使改配置前发出的在途查询无法写回结果与告警态（#11）
-            state
-                .commit_guard
-                .tracker
-                .bump_entry_rev(&entry_id, preserve_pending);
-            // 条目已变，作废该条目的旧查询结果（其他条目的 keep-last-good 数据与快照保留）
-            state.results.write().unwrap().remove(&entry_id);
+            // 查询来源、启用状态或路由已变时拒收旧票据；Android 沿用原编辑契约。
+            if invalidate_ticket {
+                state
+                    .commit_guard
+                    .tracker
+                    .bump_entry_rev(&entry_id, preserve_pending);
+            }
+            if !cfg!(desktop) || !preserve_pending {
+                state.results.write().unwrap().remove(&entry_id);
+            }
             if source_changed {
                 // 查询源/账号凭据发生语义变更时清掉旧源遗留的告警跟踪窗口，避免新源永久沉默或误报恢复（#11）
                 clear_balance_alerts_for_entries(&state.paths.alert_state(), &[&entry_id]);
             }
+            #[cfg(desktop)]
+            crate::poll_sched::sync_entry(&app, &state, &entry_id, enabled, !preserve_pending);
             Ok(())
         })?;
+    #[cfg(desktop)]
+    redispatch_pending_alerts(&app, &state, Some(&entry_id));
     after_state_change(&app, &state);
-    // 携带条目 id 广播：主窗按条目失效查询缓存后由挂载的卡片即时重查
-    // （卡片常挂载，观察者不随页签/窗口显隐消失），悬停面板经
-    // provider-state-changed 回流。不在此处后端补查——前端失效驱动的
-    // 查询与后端补查会并发双查同一平台 API。
+    // 桌面刷新共享视图；Android 仍由前端失效驱动查询。
     emit_providers_changed(&app, &entry_id);
     Ok(())
 }
@@ -1057,6 +1075,8 @@ pub fn remove_provider(
             }
             cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
             state.commit_guard.tracker.bump_entry_rev(&id, false);
+            #[cfg(desktop)]
+            state.poll_scheduler.remove(&id);
             // 条目已删，历史随删（与快照孤儿过滤语义对齐）；失败仅告警
             if let Err(e) = state.history.lock().unwrap().clear(Some(&id)) {
                 eprintln!("清除条目历史失败：{e}");
@@ -1106,6 +1126,8 @@ pub(crate) fn clear_all_data_with_barrier(state: &AppState) -> Result<(), String
     }
     cfg.clear_user_data();
     cfg.save(&state.paths.config()).map_err(|e| e.to_string())?;
+    #[cfg(desktop)]
+    state.poll_scheduler.clear();
     if let Err(e) = persist_usage_comparison_settings(state, Some(Vec::new())) {
         eprintln!("清空统计比较组合失败：{e}");
     }
@@ -2233,6 +2255,14 @@ pub(crate) fn balance_notification_text(notice: &BalanceNotice, lang: Lang) -> (
     }
 }
 
+/// 配置写入保留下来的边沿可能已换发票据。离开配置锁再派发，沿用逐条验票与一次送达。
+#[cfg(desktop)]
+fn redispatch_pending_alerts(app: &AppHandle, state: &AppState, id: Option<&str>) {
+    for (id, ticket) in state.commit_guard.tracker.pending_deliveries(id) {
+        dispatch_foreground_balance_alert(app, &id, ticket);
+    }
+}
+
 fn dispatch_foreground_balance_alert(app: &AppHandle, id: &str, ticket: QueryTicket) {
     // 先入主线程再上提交锁：桌面查询窗口可见性不能一边持条目锁、一边等待主线程；
     // Android 系统通知经同步 JNI sink，不走等待 UI 线程的插件调用。
@@ -2259,16 +2289,21 @@ fn dispatch_foreground_balance_alert(app: &AppHandle, id: &str, ticket: QueryTic
                 BalanceNoticeKind::LowBalance => "low-balance",
                 BalanceNoticeKind::BalanceRecovered => "balance-recovered",
             };
-            let emitted = handle.emit(event, notice).is_ok();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
+                crate::message_center::record_balance(&handle, &state, notice);
+                let _ = handle.emit(event, notice);
                 let (title, body) = balance_notification_text(notice, lang_of(&state));
                 crate::update_ctl::notify_desktop(&handle, &state, &title, &body);
-            }
-            if emitted {
                 BalanceDelivery::MessageCenter
-            } else {
-                BalanceDelivery::NotDelivered
+            }
+            #[cfg(mobile)]
+            {
+                if handle.emit(event, notice).is_ok() {
+                    BalanceDelivery::MessageCenter
+                } else {
+                    BalanceDelivery::NotDelivered
+                }
             }
         });
     }) {
@@ -2461,7 +2496,7 @@ where
 /// 查询单条目并落入共享结果表：成功更新结果与快照并重建托盘；失败按
 /// 双轨分类透出，结果表保留最后一次成功数据（keep-last-good 数据源）。
 /// 完成后广播 provider-state-changed（悬停面板等只读视图回流）。
-async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, String> {
+pub(crate) async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, String> {
     let state = app.state::<AppState>();
     let lang = lang_of(&state);
     let ticket = state.commit_guard.tracker.issue_ticket(&id);
@@ -2472,6 +2507,12 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
         .find(|p| p.id == id && p.enabled)
         .ok_or_else(|| lang.err_entry_not_enabled(&id))?
         .clone();
+    let _activity = state.querying.enter(&id, |id, querying| {
+        let _ = app.emit(
+            "provider-querying-changed",
+            serde_json::json!({ "id": id, "querying": querying }),
+        );
+    });
 
     if let ProviderKind::Native { provider } = &entry.kind
         && mobile_cli_provider_blocked(std::env::consts::OS, provider)
@@ -2514,6 +2555,10 @@ async fn refetch_and_store(app: &AppHandle, id: String) -> Result<QueryOutcome, 
     }
 
     let (outcome, maybe_action) = query_and_commit(&state, &entry, ticket).await?;
+    #[cfg(desktop)]
+    if outcome.ok {
+        crate::message_center::prune(app, &state);
+    }
 
     if matches!(
         maybe_action,
@@ -2584,7 +2629,19 @@ async fn run_query_and_commit(
 /// 查询单条目（IPC 命令入口）：实现在 [`refetch_and_store`]。
 #[tauri::command]
 pub async fn query_provider(app: AppHandle, id: String) -> Result<QueryOutcome, String> {
-    refetch_and_store(&app, id).await
+    #[cfg(desktop)]
+    let plan = app.state::<AppState>().poll_scheduler.completion(&id);
+    let result = refetch_and_store(&app, id).await;
+    #[cfg(desktop)]
+    if let Some(plan) = plan {
+        plan.finish();
+    }
+    result
+}
+
+#[tauri::command]
+pub fn get_querying_providers(state: State<'_, AppState>) -> Vec<String> {
+    state.querying.ids()
 }
 
 /// 读取结果表中全部条目的当前状态（内存读，不发起网络请求）。
@@ -2804,14 +2861,25 @@ fn persist_settings(
     settings
         .save(&state.paths.settings())
         .map_err(|e| lang.err_settings_save(&e))?;
-    *state.settings.write().unwrap() = settings.clone();
+    {
+        let mut current = state.settings.write().unwrap();
+        #[cfg(desktop)]
+        if current.refresh_interval_minutes != settings.refresh_interval_minutes {
+            state
+                .poll_scheduler
+                .set_interval(settings.refresh_interval_minutes);
+        }
+        *current = settings.clone();
+    }
     // Android：后台刷新调度随设置落盘即时同步（开关/周期变更生效，
     // UPDATE 策略见 background.rs；失败仅日志，不影响保存结果）。
     // 置于 autostart 分支之前——其失败路径 return Err 提前退出，后置
     // 会让已落盘的后台刷新开关等下次保存/冷启动才同步调度
     #[cfg(target_os = "android")]
     crate::background::schedule_background_work(state);
-    tray::rebuild(app, state); // 阈值/语言/主题/每圈单位变化即时反映
+    if !crate::theme_watch::sync_resolved_theme(app, state) {
+        tray::rebuild(app, state); // 主题未变也要应用新的阈值、语言与每圈单位
+    }
     // 网络代理（主机/端口）变更即时生效：热重建查询引擎（读锁内查询
     // 继续用旧客户端跑完，写锁仅在换新实例的瞬间持有）
     if (old_proxy_port != settings.update_proxy_port
@@ -2889,31 +2957,36 @@ pub fn patch_settings(
 
 /// 前端推送解析后的实际主题（theme context 解析三态的结果）。
 ///
-/// 为什么走前端推送而非 Rust 侧监听 `WindowEvent::ThemeChanged`：
-/// 该事件反映窗口当前主题，在前端 `setTheme` 强制 light/dark 后不再随
-/// 系统变化，语义与「托盘圆环该用什么配色」不完全一致；前端 matchMedia
-/// 是 system 跟随的统一真源（主动设置与系统变化都汇入同一路径），
-/// 实现成本与跨平台一致性均更优。主题推送若缺失，托盘停留浅色
-/// （`AppState::resolved_theme` 初始 false），影响仅限图标配色。
+/// Windows 以保存的设置和原生主题为准，迟到的窗口推送不能覆盖它；
+/// 其他平台沿用 matchMedia 的解析值。
 #[tauri::command]
 pub fn set_resolved_theme(
     app: AppHandle,
     state: State<'_, AppState>,
     theme: String,
 ) -> Result<(), String> {
-    let dark = match theme.as_str() {
-        "dark" => true,
-        "light" => false,
-        _ => return Ok(()), // 未知值忽略（前端契约内不出现）
-    };
-    let changed = {
-        let mut guard = state.resolved_theme.write().unwrap();
-        let changed = *guard != dark;
-        *guard = dark;
-        changed
-    }; // 写锁先释放——rebuild 内部要读同字段
-    if changed {
-        tray::rebuild(&app, &state);
+    #[cfg(windows)]
+    {
+        if matches!(theme.as_str(), "dark" | "light") {
+            crate::theme_watch::sync_with_fallback(&app, &state, theme == "dark");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let dark = match theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => return Ok(()), // 未知值忽略（前端契约内不出现）
+        };
+        let changed = {
+            let mut guard = state.resolved_theme.write().unwrap();
+            let changed = *guard != dark;
+            *guard = dark;
+            changed
+        }; // 写锁先释放——rebuild 内部要读同字段
+        if changed {
+            tray::rebuild(&app, &state);
+        }
     }
     Ok(())
 }
@@ -3594,11 +3667,16 @@ pub fn set_app_foreground(
             .unwrap_or_else(|p| p.into_inner());
         crate::state::APP_FOREGROUND.store(foreground, std::sync::atomic::Ordering::Relaxed);
         crate::state::APP_FOREGROUND_CALIBRATED.store(true, std::sync::atomic::Ordering::Relaxed);
-        if foreground {
+        // 桌面实时边沿由派发者交给会话中心和系统通知，窗口唤起不抢先取走。
+        #[cfg(desktop)]
+        let notices = Vec::new();
+        #[cfg(mobile)]
+        let notices = if foreground {
             take_balance_alerts_locked(&state.commit_guard, &state.paths)
         } else {
             Vec::new()
-        }
+        };
+        notices
     };
     // 回前台补检（T-06）：磁盘重载（接收 CLI 写入）+ 到期网络检查；
     // 后台任务不阻塞命令返回。退后台不触发。
@@ -3660,6 +3738,14 @@ mod tests {
             guard.tracker.pending_alert(id, ticket).is_none(),
             "旧的送达票据必须失效"
         );
+        #[cfg(desktop)]
+        {
+            let rebound = guard.tracker.pending_deliveries(Some(id));
+            assert_eq!(rebound.len(), 1, "桌面调度器应能在无窗口时补送重绑的边沿");
+            assert_ne!(rebound[0].1, ticket);
+            assert_eq!(rebound[0].1.seq, ticket.seq);
+            assert!(guard.tracker.pending_alert(id, rebound[0].1).is_some());
+        }
         let _barrier = guard.barrier.write().unwrap();
         let notices = take_balance_alerts_locked(&guard, &paths);
         assert_eq!(notices.len(), 1, "同源改名不得吞掉待发低额");
@@ -6343,6 +6429,10 @@ mod tests {
             settings: std::sync::RwLock::new(crate::settings::Settings::default()),
             results: std::sync::RwLock::new(std::collections::HashMap::new()),
             commit_guard,
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Default::default(),
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
@@ -6515,6 +6605,10 @@ mod tests {
             settings: std::sync::RwLock::new(crate::settings::Settings::default()),
             results: std::sync::RwLock::new(std::collections::HashMap::new()),
             commit_guard,
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Default::default(),
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),

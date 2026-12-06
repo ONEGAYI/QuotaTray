@@ -101,6 +101,8 @@ impl ErrorInfo {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EntryState {
     pub data: Option<Vec<UsageData>>,
+    /// 启动恢复的数据在本会话的首次查询结束前仍是快照。
+    pub from_snapshot: bool,
     /// 最后一次成功时刻（epoch 毫秒）。
     pub at: Option<u64>,
     pub error: Option<ErrorInfo>,
@@ -113,6 +115,7 @@ impl EntryState {
         let tray_window_ids = tray_window_ids(&data, kind);
         Self {
             data: Some(data),
+            from_snapshot: false,
             at: Some(at),
             error: None,
             tray_window_ids,
@@ -122,6 +125,7 @@ impl EntryState {
     pub(crate) fn outcome(&self) -> QueryOutcome {
         QueryOutcome {
             ok: self.error.is_none(),
+            from_snapshot: self.from_snapshot && self.error.is_none(),
             data: self.data.clone(),
             error: self.error.clone(),
             at: self.at,
@@ -186,6 +190,8 @@ fn tray_window_ids(data: &[UsageData], kind: Option<&ProviderKind>) -> Vec<Strin
 /// 查询命令的 IPC 返回形状。
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct QueryOutcome {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub from_snapshot: bool,
     /// 本次查询是否成功。
     pub ok: bool,
     /// 保留的（可能是上一次成功的）用量数据。
@@ -360,6 +366,21 @@ impl EntryCommitTracker {
             .filter(|alert| alert.ticket == ticket)
     }
 
+    /// 桌面在配置变更后补送保留的边沿；只复制票据，真正送达时仍须验票。
+    #[cfg(desktop)]
+    pub(crate) fn pending_deliveries(&self, only_id: Option<&str>) -> Vec<(String, QueryTicket)> {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .entries
+            .iter()
+            .filter_map(|(id, entry)| {
+                let alert = entry.pending_alert?;
+                (!alert.system_delivered && only_id.is_none_or(|wanted| wanted == id))
+                    .then(|| (id.clone(), alert.ticket))
+            })
+            .collect()
+    }
+
     /// 回前台移交由 barrier 写锁覆盖整个取出动作，不与 Worker 验票送达交错。
     pub(crate) fn take_pending_alerts(&self) -> Vec<(String, PendingBalanceAlert)> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -395,9 +416,8 @@ impl ConfigGeneration {
 
 /// 条目在途查询单飞闸门：同一条目、同一配置代次任一时刻至多一个在途查询。
 ///
-/// 桌面端触发 `query_provider` 的入口很多——主窗 React Query 轮询、托盘
-/// 「立即刷新」（`invalidateQueries` 默认取消在途并重发）、悬停面板的单条/
-/// 全量刷新 mutation——它们分属两个 WebView 的缓存层，前端去重管不到彼此，
+/// 桌面周期轮询、托盘「立即刷新」、主窗与悬停面板的手动刷新共用此门。
+/// 各窗口的缓存独立，前端去重管不到彼此和后端调度器，
 /// IPC 也不可取消。后端在这里做硬保证：在途期间到达的触发**并入**在途那次
 /// （等它走完、复用其已提交的结果），不排队、不叠加第二个在途请求；查询
 /// 成功、失败、超时都算「走完」。查询预算放宽后（Antigravity CLI 优先分支
@@ -771,10 +791,11 @@ pub struct AppState {
     pub settings: RwLock<Settings>,
     pub results: RwLock<HashMap<String, EntryState>>,
     pub commit_guard: std::sync::Arc<DataDirCommitGuard>,
-    /// 解析后的实际主题（true = dark）。前端 theme context 解析三态后推送
-    /// （system 跟随 matchMedia 变化时同样推送），托盘圆环图标配色取用。
-    /// 初始 false：跨平台无轻量取系统主题的 Rust API，前端首帧即推送
-    /// 真实值，托盘首建的一帧浅色误差可接受（详见 commands::set_resolved_theme）。
+    #[cfg(desktop)]
+    pub(crate) poll_scheduler: crate::poll_sched::PollScheduler,
+    pub(crate) querying: crate::poll_sched::QueryActivity,
+    pub(crate) message_center: Mutex<crate::message_center::MessageCenterState>,
+    /// 托盘实际配色。Windows 直接解析设置与系统应用主题，不等待 WebView 首帧。
     pub resolved_theme: RwLock<bool>,
     /// 更新检测的展示状态（版本信息/上次检测/错误）；
     /// 节流判定权威源是 settings.update_last_check（磁盘），此处为展示镜像。
@@ -989,7 +1010,10 @@ impl AppState {
                     .iter()
                     .find(|entry| entry.id == id)
                     .map(|entry| &entry.kind);
-                let state = EntryState::from_sample(snap.data, snap.at, kind);
+                let state = EntryState {
+                    from_snapshot: true,
+                    ..EntryState::from_sample(snap.data, snap.at, kind)
+                };
                 (id, state)
             })
             .collect();
@@ -1020,6 +1044,16 @@ impl AppState {
             }
         );
         let commit_guard = commit_guard_for_path(paths.root());
+        let resolved_theme = crate::theme_watch::resolve_current_dark(&settings.theme);
+        let message_center = crate::message_center::MessageCenterState::default();
+        #[cfg(desktop)]
+        let message_center = {
+            let mut center = message_center;
+            let _barrier = commit_guard.barrier.write().unwrap();
+            let notices = crate::commands::take_balance_alerts_locked(&commit_guard, &paths);
+            center.accept_balance_notices(&notices, now_ms());
+            center
+        };
         Ok(Self {
             engine: std::sync::RwLock::new(engine),
             vault,
@@ -1028,7 +1062,11 @@ impl AppState {
             commit_guard,
             paths,
             mode,
-            resolved_theme: RwLock::new(false),
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Mutex::new(message_center),
+            resolved_theme: RwLock::new(resolved_theme),
             // last_check 展示镜像从磁盘恢复（info 留空：启动后调度任务会补检）
             update_ctl: RwLock::new(UpdateCtlState {
                 last_check,
@@ -1181,6 +1219,10 @@ mod tests {
             settings: RwLock::new(Settings::default()),
             results: RwLock::new(HashMap::new()),
             commit_guard,
+            #[cfg(desktop)]
+            poll_scheduler: Default::default(),
+            querying: Default::default(),
+            message_center: Default::default(),
             resolved_theme: RwLock::new(false),
             update_ctl: RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),

@@ -38,7 +38,7 @@ export function TitleBar({
   messages: CenterMessage[];
   messageSeen: ReadonlySet<string>;
   onMessagesSeen: () => void;
-  /** 卡片级关闭回调（App 层 removeMessage + 已读剔除，见 App.tsx）。 */
+  /** 按消息 ID 关闭会话中的卡片。 */
   onDismissMessage: (id: string) => void;
 }) {
   const { t } = useLang();

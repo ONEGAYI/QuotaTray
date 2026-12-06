@@ -1,0 +1,383 @@
+//! 每个启用条目独占一个等待循环。控制句柄只传递最新计划，不积压到点或刷新请求。
+#![cfg_attr(not(any(desktop, test)), allow(dead_code))]
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// 同一条目换源时可有不同代次的查询重叠；只有跨越零的边沿才广播。
+#[derive(Default)]
+pub(crate) struct QueryActivity {
+    counts: Mutex<BTreeMap<String, usize>>,
+}
+
+struct ActivityGuard<'a, F: Fn(&str, bool)> {
+    activity: &'a QueryActivity,
+    id: &'a str,
+    emit: F,
+}
+
+impl<F: Fn(&str, bool)> Drop for ActivityGuard<'_, F> {
+    fn drop(&mut self) {
+        let mut counts = self
+            .activity
+            .counts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let count = counts.get_mut(self.id).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(self.id);
+            (self.emit)(self.id, false);
+        }
+    }
+}
+
+impl QueryActivity {
+    pub(crate) fn ids(&self) -> Vec<String> {
+        self.counts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn enter<'a, F>(&'a self, id: &'a str, emit: F) -> impl Drop + 'a
+    where
+        F: Fn(&str, bool) + 'a,
+    {
+        let guard = ActivityGuard {
+            activity: self,
+            id,
+            emit,
+        };
+        let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
+        let count = counts.entry(id.to_owned()).or_default();
+        *count += 1;
+        if *count == 1 {
+            (guard.emit)(id, true);
+        }
+        guard
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    interval: Duration,
+    /// None 表示立即首查/刷新；Some 总是上一次结束时刻，而非下次固定节拍。
+    finished: Option<Instant>,
+}
+
+type Control = Arc<watch::Sender<Plan>>;
+
+/// 弱引用绑定到具体计划：删除或换源后，迟到的手动查询不能推迟新源的查询。
+pub(crate) struct Completion(Weak<watch::Sender<Plan>>);
+
+impl Completion {
+    pub(crate) fn finish(&self) -> bool {
+        let Some(tx) = self.0.upgrade() else {
+            return false;
+        };
+        tx.send_modify(|plan| plan.finished = Some(Instant::now()));
+        true
+    }
+}
+
+struct PollWorker {
+    changes: watch::Receiver<Plan>,
+    completion: Completion,
+}
+
+impl PollWorker {
+    async fn run<F: Future<Output = ()>>(mut self, mut query: impl FnMut() -> F) {
+        loop {
+            let plan = *self.changes.borrow_and_update();
+            if self.changes.has_changed().is_err() {
+                return;
+            }
+            if let Some(end) = plan.finished {
+                tokio::select! {
+                    biased;
+                    changed = self.changes.changed() => {
+                        if changed.is_err() { return; }
+                        continue;
+                    }
+                    _ = tokio::time::sleep_until(end + plan.interval) => {}
+                }
+            }
+            // 查询期间的刷新并入本轮；间隔可改，但不打断正在提交的查询。
+            query().await;
+            if !self.completion.finish() {
+                return;
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PollScheduler {
+    entries: Mutex<HashMap<String, Control>>,
+}
+
+impl PollScheduler {
+    fn upsert(
+        &self,
+        id: &str,
+        enabled: bool,
+        restart: bool,
+        minutes: u32,
+        spawn: impl FnOnce(PollWorker),
+    ) {
+        let mut entries = self.entries.lock().unwrap();
+        if !enabled {
+            entries.remove(id);
+        } else if restart || !entries.contains_key(id) {
+            let (tx, changes) = watch::channel(Plan {
+                interval: interval(minutes),
+                finished: None,
+            });
+            let tx = Arc::new(tx);
+            let completion = Completion(Arc::downgrade(&tx));
+            entries.insert(id.to_owned(), tx);
+            spawn(PollWorker {
+                changes,
+                completion,
+            });
+        }
+    }
+
+    pub(crate) fn completion(&self, id: &str) -> Option<Completion> {
+        self.entries
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|tx| Completion(Arc::downgrade(tx)))
+    }
+
+    pub(crate) fn remove(&self, id: &str) {
+        self.entries.lock().unwrap().remove(id);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.entries.lock().unwrap().clear();
+    }
+
+    pub(crate) fn set_interval(&self, minutes: u32) {
+        for tx in self.entries.lock().unwrap().values() {
+            tx.send_modify(|plan| plan.interval = interval(minutes));
+        }
+    }
+
+    fn refresh_all(&self) {
+        for tx in self.entries.lock().unwrap().values() {
+            tx.send_modify(|plan| plan.finished = None);
+        }
+    }
+}
+
+fn interval(minutes: u32) -> Duration {
+    Duration::from_secs(u64::from(minutes.max(1)) * 60)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod desktop {
+    use crate::state::AppState;
+    use quota_core::AppConfig;
+    use tauri::{AppHandle, Manager};
+
+    pub(crate) fn sync_entry(
+        app: &AppHandle,
+        state: &AppState,
+        id: &str,
+        enabled: bool,
+        restart: bool,
+    ) {
+        let settings = state.settings.read().unwrap();
+        state.poll_scheduler.upsert(
+            id,
+            enabled,
+            restart,
+            settings.refresh_interval_minutes,
+            |worker| {
+                let (app, id) = (app.clone(), id.to_owned());
+                tauri::async_runtime::spawn(worker.run(move || {
+                    let (app, id) = (app.clone(), id.clone());
+                    async move {
+                        let _ = crate::commands::refetch_and_store(&app, id).await;
+                    }
+                }));
+            },
+        );
+    }
+
+    /// 调用者持配置写锁或全局写屏障。合并导入必须读取生效配置，而非迁移包里的子集。
+    pub(crate) fn reload(app: &AppHandle, state: &AppState) {
+        state.poll_scheduler.clear();
+        match AppConfig::load(&state.paths.config()) {
+            Ok(cfg) => {
+                for entry in cfg.providers {
+                    sync_entry(app, state, &entry.id, entry.enabled, false);
+                }
+            }
+            Err(e) => log::warn!("读取轮询配置失败：{e}"),
+        }
+    }
+
+    pub(crate) fn refresh_all_now(app: &AppHandle) {
+        app.state::<AppState>().poll_scheduler.refresh_all();
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) use desktop::{refresh_all_now, reload, sync_entry};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::time::advance;
+
+    /// 走生产同一个任务循环；用虚拟时钟和计数器代替平台请求。
+    fn plan(
+        s: &PollScheduler,
+        id: &str,
+        enabled: bool,
+        new_source: bool,
+        minutes: u32,
+        work: u64,
+        count: &Arc<AtomicUsize>,
+    ) {
+        let count = count.clone();
+        s.upsert(id, enabled, new_source, minutes, |worker| {
+            tokio::spawn(worker.run(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(work))
+            }));
+        });
+    }
+
+    async fn step(seconds: u64) {
+        tokio::task::yield_now().await;
+        advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn independent_first_queries_and_completion_based_intervals() {
+        let s = PollScheduler::default();
+        let (slow, fast) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        plan(&s, "慢", true, false, 0, 150, &slow);
+        plan(&s, "快", true, false, 0, 5, &fast);
+        step(5).await;
+        assert_eq!(slow.load(Ordering::SeqCst), 1);
+        assert_eq!(fast.load(Ordering::SeqCst), 1);
+        step(59).await;
+        assert_eq!(fast.load(Ordering::SeqCst), 1);
+        step(1).await;
+        assert_eq!(fast.load(Ordering::SeqCst), 2);
+        step(85).await;
+        step(59).await;
+        assert_eq!(slow.load(Ordering::SeqCst), 1);
+        step(1).await;
+        assert_eq!(slow.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn edits_disable_remove_and_reload_replace_only_the_intended_plans() {
+        let s = PollScheduler::default();
+        let n = Arc::new(AtomicUsize::new(0));
+        plan(&s, "甲", true, false, 1, 1, &n);
+        step(10).await;
+        plan(&s, "甲", true, false, 1, 1, &n);
+        step(10).await;
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        plan(&s, "甲", true, true, 1, 1, &n);
+        step(1).await;
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        plan(&s, "甲", false, false, 1, 1, &n);
+        step(60).await;
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        plan(&s, "甲", true, false, 1, 1, &n);
+        step(1).await;
+        s.remove("甲");
+        step(60).await;
+        assert_eq!(n.load(Ordering::SeqCst), 3);
+        plan(&s, "乙", true, false, 1, 5, &n);
+        step(1).await;
+        s.clear();
+        plan(&s, "丙", true, false, 1, 1, &n);
+        step(5).await;
+        step(60).await;
+        assert_eq!(n.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interval_changes_and_immediate_refresh_use_latest_completion() {
+        let s = PollScheduler::default();
+        let n = Arc::new(AtomicUsize::new(0));
+        plan(&s, "甲", true, false, 2, 10, &n);
+        step(10).await;
+        step(40).await;
+        s.set_interval(1);
+        step(19).await;
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        step(1).await;
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        s.set_interval(3);
+        s.refresh_all();
+        step(10).await;
+        step(61).await;
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        s.refresh_all();
+        step(10).await;
+        assert_eq!(n.load(Ordering::SeqCst), 3);
+        step(179).await;
+        assert_eq!(n.load(Ordering::SeqCst), 3);
+        step(1).await;
+        assert_eq!(n.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn manual_finish_resets_only_its_own_generation() {
+        let s = PollScheduler::default();
+        let n = Arc::new(AtomicUsize::new(0));
+        plan(&s, "甲", true, false, 1, 1, &n);
+        step(1).await;
+        step(50).await;
+        let marker = s.completion("甲").unwrap();
+        marker.finish();
+        step(59).await;
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        step(1).await;
+        plan(&s, "甲", true, true, 1, 1, &n);
+        step(1).await;
+        step(59).await;
+        marker.finish();
+        step(1).await;
+        assert_eq!(n.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn activity_overlaps_emit_only_edges_even_on_unwind() {
+        let activity = QueryActivity::default();
+        let edges = std::cell::RefCell::new(Vec::new());
+        let emit = |id: &str, querying| edges.borrow_mut().push((id.to_owned(), querying));
+        let outer = activity.enter("甲", emit);
+        let inner = activity.enter("甲", emit);
+        drop(outer);
+        assert_eq!(activity.ids(), vec!["甲"]);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = inner;
+            panic!("模拟查询中断");
+        }));
+        assert!(activity.ids().is_empty());
+        assert_eq!(
+            *edges.borrow(),
+            vec![("甲".to_owned(), true), ("甲".to_owned(), false)]
+        );
+    }
+}
