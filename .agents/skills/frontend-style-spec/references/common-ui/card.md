@@ -24,6 +24,8 @@ visibility。禁止两类几何变化源：
 桌面主规则、窄屏 `@media (max-width: 700px)`、`body.qt-mobile-runtime`
 三处分支必须保持同一 visibility 语义，不得回退 display 互切。
 
+刷新进行中使用 `aria-disabled` 拦截重复激活，保留刷新按钮的键盘焦点与工具栏的 `:focus-within` 状态。
+
 **背景案例**（2026-09-05，PR #99）：悬停展开带模型下拉的卡片后鼠标
 压下边线疯狂抖动（动态实测 hover 每秒翻转 99 次）；两处几何源拆除后
 下边线 -2/-1/0/+1px 全稳定，重新注入旧 translateY 压力测试亦稳定。

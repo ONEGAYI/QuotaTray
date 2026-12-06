@@ -31,10 +31,10 @@ test("Android 宽视口仍以显式详情按钮控制卡片展开", () => {
   );
 });
 
-test("Android 通用文字按钮与图标按钮具有按压反馈", () => {
+test("Android 可用按钮有按压反馈，保留焦点的忙态按钮不反馈", () => {
   assert.match(
     css,
-    /body\.qt-mobile-runtime \.qt-btn:not\(:disabled\):active,[\s\S]*body\.qt-mobile-runtime \.qt-icon-btn:not\(:disabled\):active\s*\{[^}]*opacity:/,
+    /body\.qt-mobile-runtime \.qt-btn:not\(:disabled, \[aria-disabled="true"\]\):active,[\s\S]*body\.qt-mobile-runtime \.qt-icon-btn:not\(:disabled\):active\s*\{[^}]*opacity:/,
   );
 });
 

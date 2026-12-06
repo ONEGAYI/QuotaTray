@@ -65,6 +65,16 @@ import { formatPrice } from "./pricingDraft";
 import { Badge } from "./ui";
 
 const hoverQueryClient = new QueryClient();
+// 同一文档的重挂载共享在途刷新；整页重载才开始新的租期。
+const busyLease = { count: 0, nativeBusy: false, edge: Promise.resolve() };
+function setRefreshBusy(busy: boolean) {
+  busyLease.edge = busyLease.edge.catch(() => {}).then(async () => {
+    if (busy) busyLease.nativeBusy = true;
+    await api.setHoverPanelBusy(busy);
+    busyLease.nativeBusy = busy;
+  });
+  return busyLease.edge;
+}
 
 const panelPointerEvents = {
   onPointerEnter: () => void api.setHoverPanelPointerInside(true),
@@ -741,19 +751,22 @@ function HoverPanelInner() {
   );
 
   // 忙态是查询的前置条件。重叠刷新共享同一份回执，释放后的新认领也按 IPC 顺序执行。
-  const busyLease = useRef({ count: 0, edge: Promise.resolve() });
-  async function whileRefreshing<T>(work: () => Promise<T>): Promise<T> {
-    const lease = busyLease.current;
-    const transition = (busy: boolean) => {
-      lease.edge = lease.edge.catch(() => {}).then(() => api.setHoverPanelBusy(busy));
-      return lease.edge;
+  useEffect(() => {
+    if (busyLease.count === 0) void setRefreshBusy(false).catch(console.warn);
+    const release = () => {
+      // 文档可能来不及跑完 Promise 队列；现在发送，下一份文档挂载时再兜底。
+      if (busyLease.count || busyLease.nativeBusy) void api.setHoverPanelBusy(false).catch(console.warn);
     };
-    if (lease.count++ === 0) transition(true);
+    window.addEventListener("beforeunload", release);
+    return () => window.removeEventListener("beforeunload", release);
+  }, []);
+  async function whileRefreshing<T>(work: () => Promise<T>): Promise<T> {
+    if (busyLease.count++ === 0) void setRefreshBusy(true);
     try {
-      await lease.edge;
+      await busyLease.edge;
       return await work();
     } finally {
-      if (--lease.count === 0) await transition(false);
+      if (--busyLease.count === 0) await setRefreshBusy(false);
     }
   }
 

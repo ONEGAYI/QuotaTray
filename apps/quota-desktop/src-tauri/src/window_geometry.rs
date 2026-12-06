@@ -30,15 +30,16 @@ pub(super) fn deserialize_optional<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<MainWindowState>, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(
-        match serde_json::from_value::<Option<MainWindowState>>(value) {
-            Ok(saved) => saved,
-            Err(_) => {
-                log::warn!("主窗口几何字段无效，忽略窗口记忆");
-                None
-            }
-        },
-    )
+    if value.is_null() {
+        return Ok(None);
+    }
+    if value.is_object()
+        && let Ok(saved) = serde_json::from_value(value)
+    {
+        return Ok(Some(saved));
+    }
+    log::warn!("主窗口几何字段无效，忽略窗口记忆");
+    Ok(None)
 }
 
 fn default_last_tab() -> String {

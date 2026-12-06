@@ -256,6 +256,24 @@ describe("显示目标切换（on/off 环）", () => {
 });
 
 describe("刷新（T-31）", () => {
+  it("空闲新文档主动复位；刷新中离开文档也通知原生清忙", async () => {
+    let finish!: () => void;
+    ctx.queryOutcome = () => new Promise(resolve => { finish = () => resolve({ ok: true, data: [], error: null, at }); });
+    let view = render(<HoverPanel />);
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenLastCalledWith(false));
+    view.unmount();
+    apiMock.setHoverPanelBusy.mockClear();
+    view = render(<HoverPanel />);
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenCalledExactlyOnceWith(false));
+    fireEvent.click(rowButton("账户乙"));
+    fireEvent.click(within(drawer()).getByLabelText("刷新"));
+    await waitFor(() => expect(finish).toBeTypeOf("function"));
+    fireEvent(window, new Event("beforeunload"));
+    expect(apiMock.setHoverPanelBusy).toHaveBeenLastCalledWith(false);
+    await act(async () => finish());
+    view.unmount();
+  });
+
   it.each(["全部", "单条"])("%s刷新：最后一个 IPC 完成前一直通知后端保活", async (scope) => {
     const replies: (() => void)[] = [];
     ctx.queryOutcome = () => new Promise((resolve) => {
@@ -281,10 +299,11 @@ describe("刷新（T-31）", () => {
 
   it("重叠的全刷和单刷共享忙态回执，最后一个查询结束才释放", async () => {
     let ready!: () => void;
-    apiMock.setHoverPanelBusy.mockImplementationOnce(() => new Promise(resolve => { ready = resolve; }));
     const replies: (() => void)[] = [];
     ctx.queryOutcome = () => new Promise(resolve => replies.push(() => resolve({ok:true, data:[], at, error:null})));
     render(<HoverPanel />);
+    await waitFor(() => expect(apiMock.setHoverPanelBusy).toHaveBeenCalledWith(false));
+    apiMock.setHoverPanelBusy.mockClear().mockImplementationOnce(() => new Promise(resolve => { ready = resolve; }));
     fireEvent.click(rowButton("账户乙"));
     const all = document.querySelector<HTMLButtonElement>(".qt-hover-actions button")!;
     const one = within(drawer()).getByLabelText("刷新");

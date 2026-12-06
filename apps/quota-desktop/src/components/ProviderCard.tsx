@@ -19,7 +19,7 @@ import {
   Trash2,
   WifiOff,
 } from "lucide-react";
-import { lazy, memo, Suspense, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import {
   exactTime,
@@ -66,7 +66,7 @@ import {
   Tooltip,
 } from "./ui";
 
-const GuideViewer = lazy(() => import("./GuideViewer").then((m) => ({ default: m.GuideViewer })));
+import { GuideDialog } from "./GuideDialog";
 
 interface Props {
   entry: ProviderEntry;
@@ -294,6 +294,7 @@ export const ProviderCard = memo(function ProviderCard({
     onError: (error) => setFeedback(String(error)),
   });
 
+  const refreshBusy = !entry.enabled || toggleEnabled.isPending || toggleProxy.isPending || fetching;
   const switchModel = useMutation({
     mutationFn: (choiceValue: string) => {
       const choice = modelChoices.find((item) => item.value === choiceValue);
@@ -680,8 +681,8 @@ export const ProviderCard = memo(function ProviderCard({
           <Button
             variant="ghost"
             icon={RefreshCw}
-            disabled={!entry.enabled || toggleEnabled.isPending || toggleProxy.isPending || (backendPolling && fetching)}
-            onClick={invalidate}
+            aria-disabled={refreshBusy}
+            onClick={() => { if (!refreshBusy) invalidate(); }}
           >
             {view.kind === "transient" ? t("card.retry") : t("card.refresh")}
           </Button>
@@ -757,13 +758,7 @@ export const ProviderCard = memo(function ProviderCard({
         onConfirm={() => remove.mutate()}
       />
       {guideOpen && guideDoc && (
-        <Suspense fallback={null}>
-          <GuideViewer
-            lang={guideDoc.lang}
-            docKey={guideDoc.key}
-            onClose={() => setGuideOpen(false)}
-          />
-        </Suspense>
+        <GuideDialog lang={guideDoc.lang} docKey={guideDoc.key} onClose={() => setGuideOpen(false)} />
       )}
     </article>
   );

@@ -103,10 +103,17 @@ describe("ProviderCard 交互回归", () => {
     renderCard();
     expect(useProviderQuery).toHaveBeenLastCalledWith(agEntry.id, false, 5);
     expect(request).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: zh["card.refresh"] }));
+    const refresh = screen.getByRole("button", { name: zh["card.refresh"] }) as HTMLButtonElement;
+    refresh.focus();
+    fireEvent.click(refresh);
     await waitFor(() => expect(request).toHaveBeenCalledWith(agEntry.id));
     expect(request).toHaveBeenCalledTimes(1);
     expect(await screen.findByText(zh["card.refreshing"])).toBeTruthy();
+    expect(refresh.disabled).toBe(false);
+    expect(refresh.getAttribute("aria-disabled")).toBe("true");
+    expect(document.activeElement).toBe(refresh);
+    fireEvent.click(refresh);
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it("Android 启用条目仍以原间隔调用前端轮询", () => {
@@ -239,7 +246,7 @@ describe("ProviderCard 交互回归", () => {
       expect(screen.queryByRole("dialog")).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: zh["card.viewSetupGuide"] }));
       const dialog = await screen.findByRole("dialog");
-      expect(dialog.textContent).toContain("Antigravity");
+      expect(await within(dialog).findByRole("heading", { name: "Antigravity 配置指引" })).toBeTruthy();
 
       const closeBtns = within(dialog).getAllByRole("button", { name: zh["common.close"] });
       fireEvent.click(closeBtns[closeBtns.length - 1]);

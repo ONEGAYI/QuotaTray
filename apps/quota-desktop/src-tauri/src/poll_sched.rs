@@ -148,6 +148,11 @@ impl PollScheduler {
             .map(|p| p.source.clone())
     }
 
+    #[cfg(all(test, desktop))]
+    pub(crate) fn seed_plan(&self, entry: &ProviderEntry) {
+        self.upsert(entry, false, 5, |_, _| {});
+    }
+
     fn upsert(
         &self,
         entry: &ProviderEntry,
@@ -214,18 +219,9 @@ impl PollScheduler {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
         for p in providers {
-            (
-                &p.id,
-                &p.name,
-                &p.avatar,
-                &p.console_url,
-                &p.tray_window,
-                p.enabled,
-            )
-                .hash(&mut h);
-            serde_json::to_vec(&(&p.pricing, &p.primary_metric))
-                .unwrap()
-                .hash(&mut h);
+            // 完整条目（含禁用项）决定列表/编辑表单版本；只保留最终修订号。
+            // 按 JSON 值而非序列化字节比较，对象键序变化不触发伪更新。
+            serde_json::to_value(p).unwrap().hash(&mut h);
         }
         let next = h.finish();
         self.list_revision.lock().unwrap().replace(next) != Some(next)
@@ -340,23 +336,9 @@ mod desktop {
                 &state.paths.config(),
                 refresh,
                 |id, same_account| {
-                    let lock = state.commit_guard.tracker.entry_lock(id);
-                    let _entry = lock.lock().unwrap_or_else(|p| p.into_inner());
-                    state.results.write().unwrap().remove(id);
-                    if let Some(entry) = same_account {
-                        state.commit_guard.tracker.bump_route(entry);
+                    crate::commands::retire_poll_source(&state, id, same_account);
+                    if same_account.is_some() {
                         rebound.push(id.to_owned());
-                    } else {
-                        state.commit_guard.tracker.bump_entry_rev(id, false);
-                        state
-                            .message_center
-                            .lock()
-                            .unwrap()
-                            .retain_balance_groups(|group| group != id);
-                        crate::commands::clear_balance_alerts_for_entries(
-                            &state.paths.alert_state(),
-                            &[id],
-                        );
                     }
                 },
                 |p| sync_entry(app, &state, p, false),
@@ -496,6 +478,33 @@ mod tests {
         std::fs::write(&path, "{").unwrap();
         assert!(refresh().is_err());
         assert!(s.completion("new").is_some(), "读坏配置不能清掉已有任务");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn round3_disabled_edit_notifies_list_without_scheduling_queries() {
+        let path = std::env::temp_dir().join(format!("qt-disabled-{}.json", uuid::Uuid::new_v4()));
+        write_config(&path, &[("off", false)]);
+        let sched = PollScheduler::default();
+        let sync = || {
+            sched
+                .refresh_from_disk(
+                    &path,
+                    false,
+                    |_, _| panic!("不能换票"),
+                    |_| panic!("不能开查询"),
+                )
+                .unwrap()
+        };
+        assert_eq!(sync(), DiskChange::ListOnly);
+        let mut cfg = quota_core::AppConfig::load(&path).unwrap();
+        cfg.providers[0].use_proxy = true;
+        cfg.save(&path).unwrap();
+        assert_eq!(sync(), DiskChange::ListOnly);
+        assert_eq!(sync(), DiskChange::Unchanged);
+        cfg.providers[0].base_url = Some("https://changed.invalid".into());
+        cfg.save(&path).unwrap();
+        assert_eq!(sync(), DiskChange::ListOnly);
         std::fs::remove_file(path).unwrap();
     }
 

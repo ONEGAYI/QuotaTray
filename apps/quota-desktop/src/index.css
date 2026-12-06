@@ -140,7 +140,7 @@ button, input, select, textarea { font: inherit; }
 }
 ::-webkit-scrollbar-thumb:hover { background: var(--qt-scrollbar-thumb-hover); background-clip: padding-box; }
 button { cursor: pointer; }
-button:disabled { cursor: not-allowed; }
+button:disabled, .qt-btn[aria-disabled="true"] { cursor: not-allowed; }
 
 .qt-app-shell {
   display: flex;
@@ -620,7 +620,7 @@ button:focus-visible {
 .qt-btn-ghost { background: transparent; color: var(--qt-text-soft); }
 .qt-btn-ghost:hover { background: var(--qt-surface-soft); color: var(--qt-text); }
 .qt-btn-danger { background: var(--qt-danger); color: var(--qt-on-accent); }
-.qt-btn:disabled, .qt-icon-btn:disabled { opacity: .45; }
+.qt-btn:disabled, .qt-btn[aria-disabled="true"], .qt-icon-btn:disabled { opacity: .45; }
 
 .qt-icon-btn {
   position: relative; display: inline-grid; width: 34px; height: 34px; place-items: center;
@@ -1317,7 +1317,7 @@ ol.qt-guide-list { list-style: decimal; }
 }
 
 .qt-field { display: block; }
-.qt-field > span { display: block; margin-bottom: 5px; color: var(--qt-text-soft); font-size: 13px; }
+.qt-field > span, .qt-field > label { display: block; margin-bottom: 5px; color: var(--qt-text-soft); font-size: 13px; }
 .qt-input, .qt-select { width: 100%; min-width: 0; min-height: 36px; border: 1px solid var(--qt-border-strong); border-radius: var(--qt-radius-sm); padding: 7px 10px; background: var(--qt-surface); color: var(--qt-text); }
 .qt-input::placeholder { color: var(--qt-text-faint); }
 .qt-input:focus, .qt-select:focus { border-color: var(--qt-accent); outline: 2px solid color-mix(in srgb, var(--qt-accent) 20%, transparent); outline-offset: 0; }
@@ -1600,7 +1600,7 @@ body.qt-mobile-runtime .qt-menu-item { min-height: 44px; }
 /* route 行转 flex：控制台文字按钮 trailing 靠右；label 弹性占位保持省略号 */
 body.qt-mobile-runtime .qt-provider-route { display: flex; align-items: center; }
 body.qt-mobile-runtime .qt-provider-route-label { flex: 1; min-width: 0; }
-body.qt-mobile-runtime .qt-btn:not(:disabled):active,
+body.qt-mobile-runtime .qt-btn:not(:disabled, [aria-disabled="true"]):active,
 body.qt-mobile-runtime .qt-icon-btn:not(:disabled):active { opacity: .72; }
 
 body.qt-mobile-runtime .qt-dialog-backdrop { place-items: stretch; padding: 0; background: var(--qt-shell); backdrop-filter: none; }

@@ -1,21 +1,22 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
-import { applyInitialThemeClass, HoverPanelSkeleton, MainWindowSkeleton, parseBootSurfaceHints } from "./components/Skeleton";
+import { applyInitialThemeClass, HoverPanelSkeleton, MainWindowSkeleton, parseBootSurfaceHints, type PanelReveals } from "./components/Skeleton";
+import { lazyChunk } from "./components/ChunkErrorBoundary";
 import "./index.css";
 
 applyInitialThemeClass(window.location.search);
 const bootHints = parseBootSurfaceHints(window.location.search);
-const App = React.lazy(() => import("./App"));
-const HoverPanel = React.lazy(() => import("./components/HoverPanel"));
+const App = lazyChunk(async () => (await import("./App")).default);
+const HoverPanel = lazyChunk(async () => (await import("./components/HoverPanel")).default);
 const isHoverPanel = new URLSearchParams(window.location.search).get("view") === "tray-hover";
-const Root = isHoverPanel ? HoverPanel : App;
+const reveals: PanelReveals = {};
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <React.Suspense fallback={isHoverPanel
       ? <HoverPanelSkeleton mode={bootHints.mode} compact={bootHints.compact} />
-      : <MainWindowSkeleton tab={bootHints.tab} platform={bootHints.platform} />}>
-      <Root />
+      : <MainWindowSkeleton tab={bootHints.tab} platform={bootHints.platform} reveals={reveals} />}>
+      {isHoverPanel ? <HoverPanel /> : <App reveals={reveals} />}
     </React.Suspense>
   </React.StrictMode>,
 );

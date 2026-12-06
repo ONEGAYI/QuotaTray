@@ -1,3 +1,4 @@
+import { useLayoutEffect, useState, type ReactNode } from "react";
 import type { RuntimePlatform } from "../runtimeView";
 
 export type BootSurfaceHints = {
@@ -138,9 +139,33 @@ export function UsageChartSkeleton() {
   );
 }
 
+type Panel = BootSurfaceHints["tab"];
+/** 一份主窗文档共享此记录，包括入口及启动查询的 fallback。 */
+export type PanelReveals = Partial<Record<Panel, "waiting" | "revealed">>;
+
+export function PanelPage({ panel, reveals, visible = true, loading = false, children }: {
+  panel: Panel; reveals: PanelReveals; visible?: boolean; loading?: boolean; children: ReactNode;
+}) {
+  const [animating, setAnimating] = useState(false);
+  useLayoutEffect(() => {
+    if (!visible || loading) {
+      setAnimating(false);
+      if (visible && loading) reveals[panel] ??= "waiting";
+    } else if (reveals[panel] !== "revealed") {
+      setAnimating(reveals[panel] === "waiting");
+      reveals[panel] = "revealed";
+    }
+  }, [visible, loading, panel, reveals]);
+  return <div hidden={!visible} className={`qt-panel-page${animating && visible && !loading ? " qt-skeleton-reveal" : ""}`}
+    onAnimationEnd={(e) => { if (e.currentTarget === e.target) setAnimating(false); }}>
+    {children}
+  </div>;
+}
+
 export function MainWindowSkeleton({
-  tab = "accounts", platform = "desktop",
-}: Partial<Pick<BootSurfaceHints, "tab" | "platform">>) {
+  tab = "accounts", platform = "desktop", reveals,
+}: Partial<Pick<BootSurfaceHints, "tab" | "platform">> & { reveals?: PanelReveals }) {
+  useLayoutEffect(() => { if (reveals) reveals[tab] ??= "waiting"; }, [reveals, tab]);
   const mobile = platform === "android";
   return (
     <div className={`qt-skeleton-main qt-app-shell ${mobile ? "is-mobile" : "is-desktop"}`} role="status" aria-label="QuotaTray" aria-busy="true">

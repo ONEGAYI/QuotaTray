@@ -3,11 +3,11 @@
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { Plus, Settings as SettingsIcon } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import { type ReactNode, Suspense, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { api } from "./api";
 import { kindLabel } from "./display";
 import { PortableInitGate } from "./components/PortableInitGate";
-import { AccountCardsSkeleton, MainWindowSkeleton, parseBootSurfaceHints, UsageChartSkeleton } from "./components/Skeleton";
+import { AccountCardsSkeleton, MainWindowSkeleton, parseBootSurfaceHints, PanelPage, type PanelReveals, UsageChartSkeleton } from "./components/Skeleton";
 import { MainPanelTabs } from "./components/MainPanelTabs";
 import { MobileBottomNavigation, MobileTopBar } from "./components/MobileChrome";
 import { ProviderCard } from "./components/ProviderCard";
@@ -28,16 +28,17 @@ import {
   useSnapshots,
 } from "./queries";
 import type { ProviderEntry } from "./types";
-import { Button } from "./components/ui";
+import { Button, DialogShell } from "./components/ui";
+import { lazyChunk } from "./components/ChunkErrorBoundary";
 import { initialMainPanelState, reduceMainPanelTransition, type MainPanel } from "./mainPanelView";
 import { useCardDragSort } from "./useCardDragSort";
 import { runtimeUiPolicy, type RuntimePlatform } from "./runtimeView";
 
 const queryClient = new QueryClient();
-const UsageStatsPage = lazy(() => import("./components/UsageStatsPage").then((m) => ({ default: m.UsageStatsPage })));
-const EditDialog = lazy(() => import("./components/EditDialog").then((m) => ({ default: m.EditDialog })));
-const SettingsDialog = lazy(() => import("./components/SettingsDialog").then((m) => ({ default: m.SettingsDialog })));
-const AvatarDialog = lazy(() => import("./components/AvatarDialog").then((m) => ({ default: m.AvatarDialog })));
+const UsageStatsPage = lazyChunk(async () => (await import("./components/UsageStatsPage")).UsageStatsPage);
+const EditDialog = lazyChunk(async () => (await import("./components/EditDialog")).EditDialog);
+const SettingsDialog = lazyChunk(async () => (await import("./components/SettingsDialog")).SettingsDialog);
+const AvatarDialog = lazyChunk(async () => (await import("./components/AvatarDialog")).AvatarDialog);
 
 function inOrder(rows: ProviderEntry[] | undefined, ids: string[] | null): ProviderEntry[] | undefined {
   if (!rows || !ids || rows.length !== ids.length) return rows;
@@ -46,8 +47,8 @@ function inOrder(rows: ProviderEntry[] | undefined, ids: string[] | null): Provi
   return sorted.every((p): p is ProviderEntry => p !== undefined) ? sorted : rows;
 }
 
-function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
-  platform: RuntimePlatform; initialTab: MainPanel; instanceAlreadyRunning?: boolean;
+function AppInner({ platform, initialTab, reveals }: {
+  platform: RuntimePlatform; initialTab: MainPanel; reveals: PanelReveals;
 }) {
   const { t, lang } = useLang();
   const runtime = runtimeUiPolicy(platform);
@@ -58,11 +59,11 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
   }, [runtime.mobile]);
   // 同机互斥提示：第二实例启动被 single-instance 拦截后聚焦本窗，
   // 顶部短暂 toast 让用户明白「为什么新点的没有打开」
-  const [instanceToast, setInstanceToast] = useState(instanceAlreadyRunning ? 1 : 0);
+  const [instanceToast, setInstanceToast] = useState(0);
   useEffect(() => {
     if (runtime.mobile) return;
     let active = true;
-    // 事件只是唤醒信号。补读和事件竞争同一枚读清标志，启动状态已消费的提示不会重播。
+    // 启动状态只读。监听注册后的补取与事件共用一枚原生读清标志。
     const consume = async () => {
       if (active && await api.takePendingInstanceNotice() && active) setInstanceToast((n) => n + 1);
     };
@@ -81,7 +82,12 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
   const subscribed = useProviderStateEvents(observe);
   const states = useProviderStates(subscribed);
   const querying = useQueryingProviders(observe);
-  const providers = useProviders();
+  const order = useRef({ submitted: 0, confirmed: 0, dragging: false, reread: false, failed: false });
+  const invalidateList = useCallback(() => {
+    if (order.current.dragging) order.current.reread = true;
+    else void qc.invalidateQueries({ queryKey: ["providers"] });
+  }, [qc]);
+  const providers = useProviders(invalidateList);
   const settings = useSettings();
   const hasAccounts = Boolean(providers.data?.length);
   const snapshots = useSnapshots(!runtime.backendPolling || (observe && hasAccounts && states.isPending));
@@ -136,19 +142,15 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
   // providers 缓存只存已经读盘或写盘确认的顺序；拖动的乐观序是独立叠层。
   const [previewOrder, setPreviewOrder] = useState<string[] | null>(null);
   const [reorderFailed, setReorderFailed] = useState(false);
-  const order = useRef({ submitted: 0, confirmed: 0, dragging: false, afterDrag: null as (() => void) | null });
   const displayed = useMemo(() => inOrder(providers.data, previewOrder), [providers.data, previewOrder]);
   const providerIds = useMemo(() => displayed?.map(p => p.id) ?? [], [displayed]);
   const commitDragOrder = useCallback((orderedIds: string[], baseIds: string[]) => {
     const seq = ++order.current.submitted;
-    order.current.afterDrag = null;
+    order.current.failed = false;
+    // 新提交接管乐观序；之前失败触发的在途读取不再有权覆盖其回执。
+    void qc.cancelQueries({ queryKey: ["providers"] });
     setReorderFailed(false);
     setPreviewOrder(orderedIds);
-    const whenCurrentAndIdle = (apply: () => void) => {
-      if (order.current.submitted !== seq) return;
-      if (order.current.dragging) order.current.afterDrag = () => whenCurrentAndIdle(apply);
-      else apply();
-    };
     const save = runtime.mobile ? api.reorderProviders(orderedIds) : api.scheduleReorderProviders(orderedIds, baseIds);
     void save.then(() => {
       if (seq > order.current.confirmed) {
@@ -156,24 +158,35 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
         qc.setQueryData<ProviderEntry[]>(["providers"], rows => inOrder(rows, orderedIds));
       }
       if (seq === order.current.submitted) setPreviewOrder(null);
-    }, () => whenCurrentAndIdle(() => {
-      setPreviewOrder(null); // 立即恢复最近确认序；CLI 可能在拖动期间另外改过磁盘。
-      setReorderFailed(true);
-      void api.listProviders().then(rows => whenCurrentAndIdle(() => {
-        qc.setQueryData(["providers"], rows);
-      }), () => { /* 补读失败时仍展示确认序和操作错误。 */ });
-    }));
-  }, [qc, runtime.mobile]);
+    }, () => {
+      if (seq !== order.current.submitted) return;
+      if (order.current.dragging) order.current.failed = true;
+      else {
+        setPreviewOrder(null);
+        setReorderFailed(true);
+      }
+      invalidateList();
+    });
+  }, [qc, runtime.mobile, invalidateList]);
   const dragSort = useCardDragSort({
     containerRef: listRef,
     ids: providerIds,
     onCommit: commitDragOrder,
     onDragChange: (active) => {
       order.current.dragging = active;
-      if (!active) {
-        const apply = order.current.afterDrag;
-        order.current.afterDrag = null;
-        apply?.();
+      if (active && qc.isFetching({ queryKey: ["providers"] })) {
+        order.current.reread = true;
+        void qc.cancelQueries({ queryKey: ["providers"] });
+      } else if (!active) {
+        if (order.current.failed) {
+          order.current.failed = false;
+          setPreviewOrder(null);
+          setReorderFailed(true);
+        }
+        if (order.current.reread) {
+          order.current.reread = false;
+          invalidateList();
+        }
       }
     },
   });
@@ -195,6 +208,10 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
     setDialogSeq((sequence) => sequence + 1);
     setEditOpen(true);
   };
+
+  const dialogError = (title: string, close: () => void) => (feedback: ReactNode) =>
+    <DialogShell title={title} onClose={close} closeLabel={t("titlebar.close")} size="sm"
+      footer={<Button onClick={close}>{t("common.close")}</Button>}>{feedback}</DialogShell>;
 
   return (
     <div className={`qt-app-shell ${runtime.mobile ? "is-mobile" : "is-desktop"}`}>
@@ -265,10 +282,9 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
           }}
         >
           {/* 切页保留卡片展开状态；Android 卡片同时持有前台轮询。 */}
-          <div className={`qt-panel-page${!runtime.mobile && !loadingAccounts && providers.data != null ? " qt-skeleton-reveal" : ""}`} hidden={mainPanel.visible !== "accounts"}>
+          <PanelPage panel="accounts" reveals={reveals} loading={loadingAccounts} visible={mainPanel.visible === "accounts"}>
             {loadingAccounts && (
-              runtime.mobile ? <div className="qt-loading-card">{t("app.loading")}</div>
-                : <div role="status" aria-label={t("app.loading")} aria-busy="true"><AccountCardsSkeleton /></div>
+              <div role="status" aria-label={t("app.loading")} aria-busy="true"><AccountCardsSkeleton /></div>
             )}
             {reorderFailed && <p className="qt-inline-error" role="alert">{t("app.reorderFailed")}</p>}
             {providers.isError && (
@@ -319,17 +335,19 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
                 );
               })}
             </div>
-          </div>
+          </PanelPage>
           {mainPanel.visible === "usage" && (runtime.mobile || isPageVisible) && (
-            <Suspense fallback={runtime.mobile ? null : <div className="qt-panel-page" role="status" aria-label={t("app.loading")} aria-busy="true"><UsageChartSkeleton /></div>}>
-              <div className={`qt-panel-page${runtime.mobile ? "" : " qt-skeleton-reveal"}`}>
+            <Suspense fallback={<PanelPage panel="usage" reveals={reveals} loading>
+              <div role="status" aria-label={t("app.loading")} aria-busy="true"><UsageChartSkeleton /></div>
+            </PanelPage>}>
+              <PanelPage panel="usage" reveals={reveals}>
                 <UsageStatsPage
                   providers={providers.data ?? []}
                   providersLoading={providers.isLoading}
                   providersError={providers.error}
                   mobile={runtime.mobile}
                 />
-              </div>
+              </PanelPage>
             </Suspense>
           )}
         </div>
@@ -348,6 +366,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
       {editOpen && (
         <Suspense fallback={null}>
           <EditDialog
+            chunkErrorFrame={dialogError(editing ? t("card.edit") : t("app.addAccount"), () => setEditOpen(false))}
             open
             initial={editing}
             usageCurrency={editingCurrency}
@@ -360,6 +379,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
       {avatarTarget !== null && (
         <Suspense fallback={null}>
           <AvatarDialog
+            chunkErrorFrame={dialogError(avatarTarget.name, () => setAvatarTarget(null))}
             open
             entryId={avatarTarget.id}
             entryName={avatarTarget.name}
@@ -375,6 +395,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
       {settingsOpen && (
         <Suspense fallback={null}>
           <SettingsDialog
+            chunkErrorFrame={dialogError(t("app.settings"), () => setSettingsOpen(false))}
             open
             mobile={runtime.mobile}
             onClose={() => {
@@ -392,7 +413,7 @@ function AppInner({ platform, initialTab, instanceAlreadyRunning }: {
 /** 启动分支层：便携首启（portable.key 缺失）先渲染安全确认页，
  * 确认补齐后端后再挂载主界面（期间主界面 hooks 依赖 AppState，
  * 提前挂载只会得到整屏错误）。 */
-function BootLayer() {
+function BootLayer({ reveals }: { reveals: PanelReveals }) {
   const [bootHints] = useState(() => parseBootSurfaceHints(window.location.search));
   const boot = useBootState();
   const waiting = Boolean(boot.data?.pendingPortableInit || boot.data?.portableInitInProgress);
@@ -406,20 +427,20 @@ function BootLayer() {
     void stop.then(refresh).catch(console.error);
     return () => { active = false; void stop.then(off => off(), () => {}); };
   }, [waiting, refetch]);
-  if (boot.isLoading) return <MainWindowSkeleton tab={bootHints.tab} platform={bootHints.platform} />;
+  if (boot.isLoading) return <MainWindowSkeleton tab={bootHints.tab} platform={bootHints.platform} reveals={reveals} />;
   if (waiting) {
     return <PortableInitGate inProgress={Boolean(boot.data?.portableInitInProgress)} onDone={() => void refetch()} />;
   }
-  return <AppInner platform={boot.data?.platform ?? bootHints.platform} initialTab={bootHints.tab}
-    instanceAlreadyRunning={boot.data?.instanceAlreadyRunning} />;
+  return <AppInner platform={boot.data?.platform ?? bootHints.platform} initialTab={bootHints.tab} reveals={reveals} />;
 }
 
-export default function App() {
+export default function App({ reveals: initial }: { reveals?: PanelReveals }) {
+  const [reveals] = useState<PanelReveals>(() => initial ?? {});
   return (
     <QueryClientProvider client={queryClient}>
       <LangProvider>
         <ThemeProvider>
-          <BootLayer />
+          <BootLayer reveals={reveals} />
         </ThemeProvider>
       </LangProvider>
     </QueryClientProvider>

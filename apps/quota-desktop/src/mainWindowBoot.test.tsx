@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { Suspense } from "react";
 import { emit } from "@tauri-apps/api/event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { applyInitialThemeClass } from "./components/Skeleton";
@@ -18,6 +19,8 @@ afterEach(async () => {
   await act(async () => cleanup()); // 排空异步 unlisten 后再卸载 mock。
   clearMocks();
   vi.useRealTimers();
+  vi.doUnmock("./components/GuideViewer");
+  vi.doUnmock("./components/UsageStatsPage");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   document.documentElement.classList.remove("dark");
@@ -42,9 +45,11 @@ it("二次唤起从原主题和统计页骨架接到真实页；提示三秒，�
   const settings = pending<object>();
   const providers = pending<never[]>();
   const writeTab = vi.fn();
+  const take = vi.fn(() => false).mockReturnValueOnce(true);
   mockIPC((cmd, args) => {
     switch (cmd) {
       case "get_boot_state": return boot.promise;
+      case "take_pending_instance_notice": return take();
       case "get_settings": return settings.promise;
       case "list_providers": return providers.promise;
       case "set_main_window_tab": return writeTab(args);
@@ -59,7 +64,7 @@ it("二次唤起从原主题和统计页骨架接到真实页；提示三秒，�
   const { container } = await mountWindow();
   expect(container.querySelector(".qt-skeleton-main .qt-skeleton-plot")).not.toBeNull();
   expect(document.documentElement.classList.contains("dark")).toBe(true);
-  await act(async () => boot.resolve({ ready: true, platform: "desktop", instanceAlreadyRunning: true }));
+  await act(async () => boot.resolve({ ready: true, platform: "desktop", instanceAlreadyRunning: false }));
   const panel = await screen.findByRole("tabpanel");
   expect(panel.getAttribute("aria-labelledby")).toBe("qt-tab-usage");
   expect(writeTab).not.toHaveBeenCalled();
@@ -128,6 +133,14 @@ it("主窗启动状态已读后到达的单实例通知，经已注册监听补�
   expect(screen.getAllByText(zh["app.instanceRunning"])).toHaveLength(1);
 });
 
+it("只以注册监听后的读清回执为准，不重播启动快照里的提示", async () => {
+  const take = vi.fn(() => false);
+  mockMain(Promise.resolve({ platform: "desktop", instanceAlreadyRunning: true }), [], take);
+  await mountWindow();
+  await waitFor(() => expect(take).toHaveBeenCalledOnce());
+  expect(screen.queryByText(zh["app.instanceRunning"])).toBeNull();
+});
+
 it("Android 等待启动时直接显示移动骨架；统计选 24h 后切后台再回来仍是 24h", async () => {
   history.replaceState(null, "", "/index.html?platform=android");
   const boot = pending<object>();
@@ -150,6 +163,21 @@ it("Android 等待启动时直接显示移动骨架；统计选 24h 后切后台
   const restored = await screen.findByRole("button", { name: zh["usage.range24h"] });
   expect(restored).toBe(day);
   expect(restored.getAttribute("aria-pressed")).toBe("true");
+});
+
+it("断网冷启动仍呈现本地账户，收到变更后离线重读列表", async () => {
+  const { onlineManager } = await import("@tanstack/react-query");
+  const ids = ["本地甲"];
+  mockMain(Promise.resolve({ platform: "desktop" }), ids);
+  onlineManager.setOnline(false);
+  try {
+    await mountWindow();
+    expect(await screen.findByText("本地甲")).toBeTruthy();
+    ids.splice(0, 1, "本地乙");
+    await act(async () => { await emit("providers-changed", { listOnly: true }); });
+    expect(await screen.findByText("本地乙")).toBeTruthy();
+    expect(screen.queryByText("本地甲")).toBeNull();
+  } finally { onlineManager.setOnline(true); }
 });
 
 it("每次键盘重排立即托管给 Rust，关闭、F5 卸载都不补写或重发关窗", async () => {
@@ -201,11 +229,12 @@ it("Android 排序立即写盘；旧失败不回滚新拖动，最新失败才�
 
 it("失败补读晚于下一次提交返回时，不覆盖已确认的新排序", async () => {
   const { reorder } = mockMain(Promise.resolve({ platform: "desktop" }), ["A","B","C"]);
+  const { api } = await import("./api");
+  const read = vi.spyOn(api, "listProviders");
   const { container } = await mountWindow();
   await screen.findByText("A");
-  const { api } = await import("./api");
   const obsolete = pending<Awaited<ReturnType<typeof api.listProviders>>>();
-  const read = vi.spyOn(api, "listProviders").mockReturnValueOnce(obsolete.promise);
+  read.mockClear().mockReturnValueOnce(obsolete.promise);
   reorder.mockRejectedValueOnce(new Error("private-path")).mockResolvedValueOnce(undefined);
   vi.stubGlobal("requestAnimationFrame", () => 0);
   const key = (id: string) => fireEvent.keyDown(container.querySelector(`[data-card-id='${id}'] .qt-drag-handle`)!, { key:"ArrowDown" });
@@ -218,6 +247,107 @@ it("失败补读晚于下一次提交返回时，不覆盖已确认的新排序"
   await act(async () => obsolete.resolve(["B","C","A"].map(id => ({id,name:id,enabled:true,kind:{type:"native",provider:"deepseek"}}))));
   expect(order()).toBe("ACB");
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("拖动期间只记补读意图，松手后才读取其他窗口删除后的列表", async () => {
+  const ids = ["A", "B", "C"];
+  const { reorder } = mockMain(Promise.resolve({ platform: "desktop" }), ids);
+  const { api } = await import("./api");
+  const reads = vi.spyOn(api, "listProviders");
+  const { container } = await mountWindow();
+  await screen.findByText("A");
+  const handle = container.querySelector<HTMLElement>("[data-card-id='A'] .qt-drag-handle")!;
+  handle.setPointerCapture = () => {};
+  vi.stubGlobal("PointerEvent", MouseEvent);
+  vi.stubGlobal("requestAnimationFrame", () => 0);
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  let fail!: () => void;
+  reorder.mockImplementationOnce(() => new Promise((_, no) => { fail = () => no(new Error("冲突")); }));
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  fireEvent.pointerDown(handle, { button: 0, clientY: 10 });
+  fireEvent.pointerMove(window, { clientY: 40 });
+  expect(container.querySelector(".is-drag-active")).toBeTruthy();
+  reads.mockClear();
+  await act(async () => { fail(); await emit("providers-changed", { listOnly: true }); });
+  expect(reads).not.toHaveBeenCalled();
+  ids.splice(1, 1);
+  fireEvent.pointerCancel(window);
+  await waitFor(() => expect(screen.queryByText("B")).toBeNull());
+  expect(reads).toHaveBeenCalledOnce();
+  expect(await screen.findByRole("alert")).toBeTruthy();
+});
+
+it("移动壳层接住账户与统计骨架，两页各自只在首次撤骨架时淡入", async () => {
+  const chunk = pending<void>();
+  vi.doMock("./components/UsageStatsPage", async () => {
+    await chunk.promise;
+    return { UsageStatsPage: () => <p>统计已就绪</p> };
+  });
+  mockMain(Promise.resolve({platform: "android"}));
+  const { api } = await import("./api");
+  const rows = pending<never[]>();
+  vi.spyOn(api, "listProviders").mockReturnValue(rows.promise);
+  const { container } = await mountWindow();
+  const panel = await screen.findByRole("tabpanel");
+  const skeleton = (selector: string) => panel.querySelector(selector)?.closest('[role="status"][aria-busy="true"]');
+  expect(skeleton(".qt-skeleton-card")).toBeTruthy();
+  const select = (name: string) => { fireEvent.click(screen.getByRole("tab", {name})); fireEvent.animationEnd(panel); };
+  await act(async () => rows.resolve([]));
+  const accounts = (await screen.findByText(zh["app.emptyTitle"])).closest(".qt-panel-page")!;
+  expect(accounts.classList.contains("qt-skeleton-reveal")).toBe(true);
+  fireEvent.animationEnd(accounts);
+  expect(accounts.classList.contains("qt-skeleton-reveal")).toBe(false);
+  select(zh["app.usageStats"]);
+  expect(skeleton(".qt-skeleton-plot")).toBeTruthy();
+  await act(async () => chunk.resolve());
+  const usage = (await screen.findByText("统计已就绪")).closest(".qt-panel-page")!;
+  expect(usage.classList.contains("qt-skeleton-reveal")).toBe(true);
+  fireEvent.animationEnd(usage);
+  select(zh["app.accounts"]);
+  select(zh["app.usageStats"]);
+  expect(screen.getByText("统计已就绪")).toBeTruthy();
+  expect(container.querySelector(".qt-skeleton-reveal")).toBeNull();
+});
+
+it("加载失败后原地重试重新请求模块，不卸载旁边的输入框", async () => {
+  const { lazyChunk } = await import("./components/ChunkErrorBoundary");
+  const load = vi.fn(async () => () => <p>已就绪</p>).mockRejectedValueOnce(new Error("chunk unavailable"));
+  const Page = lazyChunk(load);
+  render(<><input aria-label="草稿" defaultValue="保留" /><Suspense fallback="等待"><Page /></Suspense></>);
+  const draft = screen.getByLabelText("草稿");
+  const failure = await screen.findByRole("alert");
+  fireEvent.click(within(failure).getByRole("button"));
+  expect(await screen.findByText("已就绪")).toBeTruthy();
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(screen.getByDisplayValue("保留")).toBe(draft);
+});
+
+it.each(["返回", "加载失败"])("Android 指引正文未就绪时%s只影响顶层，编辑草稿保持原值", async (action) => {
+  const chunk = pending<void>();
+  vi.doMock("./components/GuideViewer", async () => { await chunk.promise; throw new Error("chunk unavailable"); });
+  mockMain(Promise.resolve({platform: "android"}));
+  const { api } = await import("./api");
+  vi.spyOn(api, "listProviders").mockResolvedValue([{id:"ali", name:"原名", enabled:true, kind:{type:"native", provider:"aliyun_bss"}}]);
+  vi.spyOn(api, "listNativeMetas").mockResolvedValue([{id:"aliyun_bss", name:"Aliyun", uses_api_key2:true,
+    uses_cli_credentials:false, supports_plan_variant:false, custom_models:[], pricing:null, pricing_by_currency:{}, console_url:null}]);
+  await mountWindow();
+  fireEvent.click(await screen.findByRole("button", {name: zh["card.edit"]}));
+  const name = await screen.findByDisplayValue("原名");
+  fireEvent.change(name, {target:{value:"未保存草稿"}});
+  const editHistory = history.state.qtDialogId;
+  fireEvent.click(screen.getByRole("button", {name:zh["edit.guideButton"]}));
+  try {
+    const guide = screen.getByRole("dialog", {name:zh["edit.guideButton"]});
+    expect(history.state.qtDialogId).not.toBe(editHistory);
+    if (action === "返回") history.back();
+    else {
+      await act(async () => chunk.resolve());
+      expect(await within(guide).findByRole("alert")).toBeTruthy();
+      fireEvent.click(within(guide).getByText(zh["common.close"]));
+    }
+    await waitFor(() => expect(screen.queryByRole("dialog", {name:zh["edit.guideButton"]})).toBeNull());
+    expect(screen.getByDisplayValue("未保存草稿")).toBe(name);
+  } finally { await act(async () => chunk.resolve()); }
 });
 
 it.each([true,false])("初始化中的重开窗口禁止操作，完成事件刷新到 ready=%s", async (success) => {

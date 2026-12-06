@@ -33,8 +33,9 @@ export function invalidateDisplaySettingsCache(qc: QueryInvalidator) {
 export function invalidateProviderCaches(
   qc: QueryInvalidator & Pick<QueryClient, "cancelQueries">,
   entryId?: string,
+  invalidateList = () => { void qc.invalidateQueries({ queryKey: ["providers"] }); },
 ) {
-  void qc.invalidateQueries({ queryKey: ["providers"] });
+  invalidateList();
   // 悬停面板多条目列表的整表状态：条目增删/启停/重命名会改变行集合与身份，
   // 即使余额本身未变也要重取（单条 provider-state 失效覆盖不到整表缓存）。
   void qc.invalidateQueries({ queryKey: ["provider-states"] });
@@ -46,22 +47,20 @@ export function invalidateProviderCaches(
   void qc.invalidateQueries({ queryKey: ["snapshots"] });
 }
 
-export function useProviders() {
+export function useProviders(onListChanged?: () => void) {
   const qc = useQueryClient();
   useEffect(() => {
-    const invalidateList = () => {
-      void qc.invalidateQueries({ queryKey: ["providers"] });
-    };
+    const invalidateList = onListChanged ?? (() => { void qc.invalidateQueries({ queryKey: ["providers"] }); });
     const unlistenProviders = listen<string | { listOnly: true } | null>(PROVIDERS_CHANGED_EVENT, ({ payload }) => {
       if (payload && typeof payload === "object" && payload.listOnly) invalidateList();
-      else invalidateProviderCaches(qc, typeof payload === "string" ? payload : undefined);
+      else invalidateProviderCaches(qc, typeof payload === "string" ? payload : undefined, invalidateList);
     });
     // 重排、头像和默认窗口只影响列表显示，不重启余额查询。
     const unlistenReordered = listen(PROVIDERS_REORDERED_EVENT, invalidateList);
     const unlistenAvatar = listen(PROVIDER_AVATAR_CHANGED_EVENT, invalidateList);
     const unlistenMetadata = listen(PROVIDERS_METADATA_CHANGED_EVENT, invalidateList);
     const unlistenImport = listen<number>("configuration-imported", () => {
-      invalidateProviderCaches(qc);
+      invalidateProviderCaches(qc, undefined, invalidateList);
       void qc.invalidateQueries({ queryKey: ["native-metas"] });
       void qc.invalidateQueries({ queryKey: ["settings"] });
     });
@@ -82,8 +81,9 @@ export function useProviders() {
         unlisten.forEach((fn) => fn());
       });
     };
-  }, [qc]);
+  }, [qc, onListChanged]);
   return useQuery({
+    networkMode: "always",
     queryKey: ["providers"],
     queryFn: api.listProviders,
   });
@@ -92,6 +92,7 @@ export function useProviders() {
 /** 定价目录状态（设置页目录区消费；目录变更事件自刷新）。 */
 export function useCatalogStatus() {
   return useQuery({
+    networkMode: "always",
     queryKey: ["catalog-status"],
     queryFn: api.catalogStatus,
     staleTime: 30_000,
@@ -100,6 +101,7 @@ export function useCatalogStatus() {
 
 export function useSettings() {
   return useQuery({
+    networkMode: "always",
     queryKey: ["settings"],
     queryFn: api.getSettings,
   });
@@ -173,6 +175,7 @@ export function useHoverPanelHidden(onHidden: () => void) {
  *  未查询过的条目不在映射里，调用方回退到启动快照。 */
 export function useProviderStates(enabled = true) {
   return useQuery({
+    networkMode: "always",
     queryKey: ["provider-states"],
     queryFn: api.getProviderStates,
     enabled,
@@ -238,6 +241,7 @@ export function useHistory(id: string, spanMs: number) {
   }, [id, qc]);
 
   return useQuery({
+    networkMode: "always",
     queryKey: ["history", id, spanMs],
     queryFn: () => api.getHistory(id, historyFromNow(spanMs)),
     enabled: id.length > 0,
@@ -268,6 +272,7 @@ export function useHistories(ids: string[], spanMs: number) {
 
   return useQueries({
     queries: ids.map((id) => ({
+      networkMode: "always" as const,
       queryKey: ["history", id, spanMs],
       queryFn: () => api.getHistory(id, historyFromNow(spanMs)),
       enabled: id.length > 0,
@@ -308,6 +313,7 @@ export function useProviderStateEvents(enabled = true) {
 
 export function useNativeMetas() {
   return useQuery({
+    networkMode: "always",
     queryKey: ["native-metas"],
     queryFn: api.listNativeMetas,
     // 自定义模型库可由 CLI 修改；窗口重新聚焦后最多沿用 30 秒旧元信息。
@@ -318,6 +324,7 @@ export function useNativeMetas() {
 /** 启动快照（spec §5：首屏先渲染上次成功结果，消除重启空窗）。 */
 export function useSnapshots(enabled = true) {
   return useQuery({
+    networkMode: "always",
     queryKey: ["snapshots"],
     queryFn: api.getSnapshots,
     enabled,
@@ -329,6 +336,7 @@ export function useSnapshots(enabled = true) {
 /** 启动状态（首屏分支：便携首启确认页；确认成功后由调用方 refetch）。 */
 export function useBootState() {
   return useQuery({
+    networkMode: "always",
     queryKey: ["boot-state"],
     queryFn: api.getBootState,
     staleTime: Infinity,
@@ -347,6 +355,7 @@ export function useUpdateState() {
     };
   }, [qc]);
   return useQuery({
+    networkMode: "always",
     queryKey: ["update-state"],
     queryFn: api.getUpdateState,
     staleTime: 30_000,
@@ -371,6 +380,7 @@ export function useGithubAuthStatus() {
     };
   }, [qc]);
   return useQuery({
+    networkMode: "always",
     queryKey: ["github-auth-status"],
     queryFn: api.getGithubAuthStatus,
     staleTime: 30_000,

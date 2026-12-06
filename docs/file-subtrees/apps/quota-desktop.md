@@ -43,6 +43,7 @@ QuotaTray/
         │   │   ├── avatarView.test.ts                     # 头像解析契约测试
         │   │   ├── avatarView.ts                          # 头像取值解析与展示决策
         │   │   ├── BrandMark.tsx                          # 品牌标志薄组件
+        │   │   ├── ChunkErrorBoundary.tsx                 # 可重试的局部分包错误边界
         │   │   ├── ClearConfigDialog.tsx                  # 清空配置二级确认弹窗
         │   │   ├── clearConfigView.test.ts                # 清空确认逻辑测试
         │   │   ├── clearConfigView.ts                     # 清空确认纯逻辑
@@ -56,12 +57,13 @@ QuotaTray/
         │   │   ├── editDialogView.ts                      # 编辑弹窗保存键策略纯函数
         │   │   ├── GithubAuthSection.interaction.test.tsx # GitHub 认证区块交互测试
         │   │   ├── GithubAuthSection.tsx                  # GitHub 更新认证设置区块
+        │   │   ├── GuideDialog.tsx                        # 配置指引轻量弹窗壳
         │   │   ├── guideDocs.test.ts                      # 指引资产收集与语言选档测试
         │   │   ├── guideDocs.ts                           # 指引文档与图片资产收集（双语）
         │   │   ├── guideIndex.ts                          # 双语配置指引入口索引
         │   │   ├── guideMd.test.ts                        # 指引解析器契约测试
         │   │   ├── guideMd.ts                             # 指引 Markdown 子集解析器
-        │   │   ├── GuideViewer.tsx                        # 配置指引渲染组件
+        │   │   ├── GuideViewer.tsx                        # 配置指引正文渲染组件
         │   │   ├── HoverPanel.interaction.test.tsx        # 悬停面板交互回归（jsdom）
         │   │   ├── HoverPanel.test.tsx                    # 悬停浮窗渲染契约测试
         │   │   ├── HoverPanel.tsx                         # 托盘悬停浮窗

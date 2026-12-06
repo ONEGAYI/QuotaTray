@@ -10,6 +10,7 @@
 1. `EditDialog` 第二凭据槽 hint 行的行内「配置指引」链接（双凭据平台如阿里云）；
 2. `EditDialog` `cliCredentialField` 提示卡中的「配置指引」链接（桌面客户端直连类如 Antigravity；Android 端不支持本地连接故按 `!(mobile && isAntigravity)` 隐藏桌面指引入口，保留不支持提示）；
 3. `ProviderCard` 查询报错时 meta 行的「配置方法」链接（`qt-card-guide-btn`）及展开区错误文案下方的「查看配置方法」按钮（`qt-provider-error-guide`；同上在 Android 隐藏 Antigravity 桌面配置指引）。
+打开入口时由 `GuideDialog.tsx` 同步挂载弹窗并在 Android 压入返回历史，只有 `GuideViewer.tsx` 正文按需加载。加载中即可返回；失败可在原层重试或关闭，不重置编辑草稿。
 渲染轻量 Markdown 子集
 （解析见 `guideMd.ts`，子集清单见预研文档 §六）；文档 h1 在弹窗语境降级
 为 h2（弹窗标题承担一级语境）。文档按 `docs/guide/{zh,en}/` 语言子目录

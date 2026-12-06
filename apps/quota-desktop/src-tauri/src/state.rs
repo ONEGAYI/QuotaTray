@@ -988,15 +988,13 @@ pub fn now_ms() -> u64 {
 /// `trigger` 进入 `engine_rebuild` 事件日志（settings_change / reconcile）；
 /// 启动路径不经此处（AppState::init 直接 build_engine，以 startup 事件
 /// 记录），代理诊断时用于区分引擎被谁换过、何时换的。
-pub fn rebuild_engine(state: &AppState, trigger: &str) -> Result<(), quota_core::http::HttpError> {
-    let (proxy_host, proxy_port) = {
-        let settings = state.settings.read().unwrap();
-        (
-            settings.update_proxy_host.clone(),
-            settings.update_proxy_port,
-        )
-    };
-    let engine = build_engine(proxy_host.as_deref(), proxy_port)?;
+pub(crate) fn install_engine(
+    state: &AppState,
+    settings: &Settings,
+    engine: QueryEngine,
+    trigger: &str,
+) {
+    let (proxy_host, proxy_port) = settings.proxy_route();
     *state.engine.write().unwrap() = engine;
     quota_core::qt_event!(
         info,
@@ -1007,7 +1005,6 @@ pub fn rebuild_engine(state: &AppState, trigger: &str) -> Result<(), quota_core:
             "proxy_port": proxy_port,
         }
     );
-    Ok(())
 }
 
 /// 代理端口磁盘对账自愈：内存端口为空时读磁盘 settings 比对，磁盘有
@@ -1017,38 +1014,36 @@ pub fn rebuild_engine(state: &AppState, trigger: &str) -> Result<(), quota_core:
 /// 窄触发设计：内存端口非空直接返回（一次读锁，零磁盘开销），只在
 /// "将要产生『未配置代理端口』确定性错误"的脱节状态才触碰磁盘——
 /// 正常态永不覆盖内存，避免与用户刚保存的设置竞争。
-/// rebuild 失败时回滚内存（get_settings 与引擎保持一致）并返回 false。
+/// 候选引擎不可用时，保持原内存设置及引擎并返回 false。
 pub fn reconcile_proxy_from_disk(state: &AppState) -> bool {
     if state.settings.read().unwrap().update_proxy_port.is_some() {
         return false;
     }
-    let disk = Settings::load(&state.paths.settings());
-    if disk.update_proxy_port.is_none() {
+    let _barrier = state.commit_guard.barrier.write().unwrap();
+    let mut current = state.settings.write().unwrap();
+    if current.update_proxy_port.is_some() {
         return false;
     }
-    // 写锁内 double-check（CAS 语义）：读盘期间并发保存（save/patch）
-    // 可能已把含端口的完整设置写入内存——此时不覆盖，用户刚保存的
-    // 值优先；写锁即取即释，锁释放后才 rebuild（内部拿读锁，无嵌套）。
-    let prev = {
-        let mut guard = state.settings.write().unwrap();
-        if guard.update_proxy_port.is_some() {
+    let disk = Settings::load(&state.paths.settings());
+    let (host, port) = disk.proxy_route();
+    if port.is_none() {
+        return false;
+    }
+    let engine = match build_engine(host, port) {
+        Ok(engine) => engine,
+        Err(e) => {
+            log::warn!("代理端口对账后重建查询引擎失败：{e}");
             return false;
         }
-        let prev = guard.clone();
-        *guard = disk;
-        prev
     };
-    if let Err(e) = rebuild_engine(state, "reconcile") {
-        log::warn!("代理端口对账后重建查询引擎失败，回滚内存设置：{e}");
-        *state.settings.write().unwrap() = prev;
-        return false;
-    }
+    install_engine(state, &disk, engine, "reconcile");
+    *current = disk;
     quota_core::qt_event!(
         info,
         "proxy_reconcile",
         {
             "recovered": true,
-            "port": state.settings.read().unwrap().update_proxy_port,
+            "port": port,
         }
     );
     true

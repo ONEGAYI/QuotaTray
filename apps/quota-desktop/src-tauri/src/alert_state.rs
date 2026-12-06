@@ -221,6 +221,23 @@ fn commit_low_edge_with_windows_unlocked(
     state.save(path)
 }
 
+/// 只消费这一条过期边沿的磁盘副本，不动更新的恢复或低额登记。
+pub(crate) fn discard_pending_recovery(path: &Path, id: &str, at: u64) {
+    transact(|_| {
+        let mut state = AlertState::load(path);
+        if state
+            .pending_recovery
+            .get(id)
+            .is_some_and(|notice| notice.at == at)
+        {
+            state.pending_recovery.remove(id);
+            if let Err(e) = state.save(path) {
+                log::warn!("清理过期恢复消息失败：{e}");
+            }
+        }
+    });
+}
+
 /// 读取并清空待展示恢复消息（读取即清：消息已交前台会话内存接管，
 /// 遗留会导致下次启动重复红点）。读改写失败时返回盘上现值并告警
 /// （宁可下次重复入列也不丢失消息）。

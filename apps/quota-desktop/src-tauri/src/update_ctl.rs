@@ -428,7 +428,7 @@ pub async fn run_check(
         .settings
         .write()
         .unwrap()
-        .save_change(&state.paths.settings(), |s| s.update_last_check = Some(now))
+        .save_last_check(&state.paths.settings(), now)
     {
         eprintln!("更新检测时间戳写入失败：{e}");
     }
@@ -895,6 +895,28 @@ mod tests {
             "便携形态命中 portable zip 而非 setup.exe"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn round3_update_check_merges_timestamp_and_preserves_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("qt-updctl-merge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = sandbox_state(&dir);
+        let path = state.paths.settings();
+        let http = RouteHttp {
+            routes: vec![("releases/latest", 404, "".into())],
+        };
+        std::fs::write(&path, r#"{"theme":"dark","future":42}"#).unwrap();
+        run_check(&state, &http, None).await;
+        let disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk["future"], 42);
+        assert_eq!(disk["theme"], "dark");
+        assert!(disk["update_last_check"].is_u64());
+        std::fs::write(&path, "{broken").unwrap();
+        run_check(&state, &http, None).await;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{broken");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// 契约：run_check 端到端更新状态表 + settings 节流时间戳落盘；

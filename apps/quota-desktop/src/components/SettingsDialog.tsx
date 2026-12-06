@@ -459,6 +459,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
    * 不设 staleTime——用户可能经「去系统设置」手动改权限，返回应用后
    * （visibilitychange invalidate + 对话框重开）必须能取到新值。 */
   const notificationPermission = useQuery({
+    networkMode: "always",
     queryKey: ["notification-permission"],
     queryFn: api.getNotificationPermission,
     enabled: mobile && open,

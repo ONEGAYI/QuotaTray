@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { focusManager, QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
+import { focusManager, onlineManager, QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { createElement, type PropsWithChildren } from "react";
@@ -15,6 +15,7 @@ import {
   invalidateProviderCaches,
   useGithubAuthStatus,
   useHistories,
+  useHistory,
   useProviderQuery,
   useProviderStateEvents,
   useProviderStates,
@@ -196,6 +197,29 @@ describe("历史查询滚动时间窗", () => {
     expect(historyFromNow(7_000, 20_000)).toBe(13_000);
     expect(historyFromNow(7_000, 5_000)).toBe(0);
   });
+});
+
+it("离线历史与结果读取完成，Android 平台 HTTP 轮询仍为 paused", async () => {
+  const qc = new QueryClient();
+  vi.mocked(listen).mockResolvedValue(() => {});
+  vi.mocked(api.getHistory).mockResolvedValue([]);
+  vi.mocked(api.getProviderStates).mockResolvedValue({});
+  vi.mocked(api.queryProvider).mockClear();
+  onlineManager.setOnline(false);
+  const ids = ["comparison"];
+  const view = renderHook(() => ({
+    local: [useHistory("single", 1000), ...useHistories(ids, 1000), useProviderStates()],
+    remote: useProviderQuery("android", true, 5),
+  }), { wrapper: ({children}: PropsWithChildren) => createElement(QueryClientProvider, {client: qc}, children) });
+  try {
+    await waitFor(() => expect(view.result.current.local.every(q => q.isSuccess && q.fetchStatus === "idle")).toBe(true));
+    expect(view.result.current.remote.fetchStatus).toBe("paused");
+    expect(api.queryProvider).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    qc.clear();
+    onlineManager.setOnline(true);
+  }
 });
 
 describe("桌面在途集合", () => {

@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::collections::{BTreeSet, HashMap};
 use tauri::{AppHandle, Emitter, State};
 
-const RECOVERED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+pub(crate) const RECOVERED_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 #[cfg(any(desktop, test))]
 const BALANCE_CAP: usize = 5;
 const CHANGED: &str = "message-center-changed";

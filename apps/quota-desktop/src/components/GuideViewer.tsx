@@ -1,23 +1,16 @@
-// 配置指引渲染器：guideDocs 收集的 md 文档（轻量 Markdown 子集，guideMd 解析）
-// → 结构化 UI。以嵌套 DialogShell 呈现（从 EditDialog 的平台块打开，焦点圈/
-// Esc/移动端全屏与返回键关闭由 DialogShell 内建）。文档 h1 在弹窗语境下降级为
-// h2（弹窗标题已承担一级语境）。外链经 openConsoleUrl 打开（http/https 白名单
-// 与控制台直达同口径）；图片走 bundle 资产映射，未命中渲染占位（预留期目录为空）。
+// 配置指引正文：只在打开后加载 Markdown、图片和解析器；返回键由外层 GuideDialog 管理。
 import { useMemo, useState } from "react";
 import { api } from "../api";
 import { useLang, type UiLang } from "../i18n";
 import { GUIDE_DOCS, bundleImageSrc } from "./guideDocs";
 import { parseGuideMd, type GuideBlock, type GuideInline } from "./guideMd";
-import { Button, DialogShell } from "./ui";
 
 export function GuideViewer({
   lang,
   docKey,
-  onClose,
 }: {
   lang: UiLang;
   docKey: string;
-  onClose: () => void;
 }) {
   const { t } = useLang();
   // 行内外链打开失败提示（白名单拒绝/系统拉起失败；ProviderCard 同款语义）
@@ -26,16 +19,7 @@ export function GuideViewer({
   const blocks = useMemo(() => parseGuideMd(content ?? ""), [content]);
 
   return (
-    <DialogShell
-      title={t("edit.guideButton")}
-      onClose={onClose}
-      closeLabel={t("titlebar.close")}
-      size="lg"
-      className="qt-dialog-guide"
-      footer={
-        <Button onClick={onClose}>{t("common.close")}</Button>
-      }
-    >
+    <>
       {linkError && <p className="qt-inline-error">{t("card.consoleOpenFailed")}</p>}
       {content ? (
         <div className="qt-guide-content">
@@ -53,7 +37,7 @@ export function GuideViewer({
       ) : (
         <p className="qt-inline-error">{t("edit.guideDocMissing")}</p>
       )}
-    </DialogShell>
+    </>
   );
 }
 

@@ -296,6 +296,10 @@ impl Settings {
         }
     }
 
+    pub(crate) fn proxy_route(&self) -> (Option<&str>, Option<u16>) {
+        (self.update_proxy_host.as_deref(), self.update_proxy_port)
+    }
+
     /// 加载设置；文件缺失或损坏返回默认值（非关键数据，容错优先）。
     ///
     /// IO 失败（文件存在但读不出——开机自启时序下杀毒/同步盘短暂锁定
@@ -329,6 +333,7 @@ impl Settings {
     }
 
     /// 持有 AppState.settings 写锁调用；只在写盘成功后提交内存。
+    #[cfg(desktop)]
     pub(crate) fn save_change(
         &mut self,
         path: &Path,
@@ -350,35 +355,74 @@ impl Settings {
         saved: MainWindowState,
     ) -> std::io::Result<()> {
         self.main_window_state = Some(saved);
-        self.save_field(path, "main_window_state", &self.main_window_state)
+        self.edit_disk(path, |disk| {
+            disk.insert(
+                "main_window_state".into(),
+                serde_json::to_value(&self.main_window_state)?,
+            );
+            Ok(())
+        })
     }
 
-    pub(crate) fn save_comparison_series(
+    pub(crate) fn update_comparison_series(
         &mut self,
         path: &Path,
-        value: Option<Vec<quota_core::UsageComparisonSeries>>,
+        edit: impl FnOnce(
+            Option<Vec<quota_core::UsageComparisonSeries>>,
+        ) -> Option<Vec<quota_core::UsageComparisonSeries>>,
     ) -> std::io::Result<()> {
-        let value = value.map(quota_core::sanitize_usage_comparison_series);
-        self.save_field(path, "usage_comparison_series", &value)?;
-        self.usage_comparison_series = value;
+        const KEY: &str = "usage_comparison_series";
+        self.usage_comparison_series = self.edit_disk(path, |disk| {
+            let local = disk
+                .remove(KEY)
+                .map(serde_json::from_value)
+                .transpose()?
+                .flatten();
+            let next = edit(local).map(quota_core::sanitize_usage_comparison_series);
+            if let Some(rows) = &next {
+                disk.insert(KEY.into(), serde_json::to_value(rows)?);
+            }
+            Ok(next)
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn save_last_check(&mut self, path: &Path, now: u64) -> std::io::Result<()> {
+        self.edit_disk(path, |disk| {
+            disk.insert("update_last_check".into(), now.into());
+            Ok(())
+        })?;
+        self.update_last_check = Some(now);
         Ok(())
     }
 
     /// 已有文件只改所属字段。只有文件不存在时才以会话设置为初始值。
-    fn save_field(&self, path: &Path, key: &str, value: &impl Serialize) -> std::io::Result<()> {
+    fn edit_disk<T>(
+        &self,
+        path: &Path,
+        edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let mut disk: serde_json::Map<String, serde_json::Value> = match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                serde_json::from_value(serde_json::to_value(self)?)?
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.disk_object()?,
             Err(e) => return Err(e),
         };
-        disk.insert(key.to_owned(), serde_json::to_value(value)?);
-        save_json(path, &disk)
+        let result = edit(&mut disk)?;
+        save_json(path, &disk)?;
+        Ok(result)
+    }
+
+    // IPC 仍返回可空字段；磁盘上未初始化的组合必须缺键，供旧版 CLI 读取。
+    fn disk_object(&self) -> std::io::Result<serde_json::Map<String, serde_json::Value>> {
+        let mut disk: serde_json::Map<_, _> = serde_json::from_value(serde_json::to_value(self)?)?;
+        if self.usage_comparison_series.is_none() {
+            disk.remove("usage_comparison_series");
+        }
+        Ok(disk)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), std::io::Error> {
-        save_json(path, self)
+        save_json(path, &self.disk_object()?)
     }
 }
 
@@ -494,6 +538,24 @@ mod tests {
             (s.update_proxy_host.as_deref(), s.update_proxy_port),
             (Some("localhost"), Some(7890))
         );
+    }
+
+    #[test]
+    fn round3_only_objects_can_describe_window_geometry() {
+        for invalid in [
+            serde_json::json!([]),
+            serde_json::json!([1, 2, 3, 4, false, "usage"]),
+            serde_json::json!(7),
+            serde_json::json!("pos"),
+            serde_json::Value::Null,
+        ] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({
+                "main_window_state": invalid, "theme":"dark"
+            }))
+            .unwrap();
+            assert!(settings.main_window_state.is_none(), "{invalid}");
+            assert_eq!(settings.theme, "dark");
+        }
     }
 
     #[test]

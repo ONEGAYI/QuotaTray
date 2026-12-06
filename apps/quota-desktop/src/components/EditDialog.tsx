@@ -4,7 +4,7 @@
 // 明暗两档由 @uiw/react-codemirror 内置主题提供。
 import type { ReactCodeMirrorProps } from "@uiw/react-codemirror";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useMemo, useRef, useState } from "react";
+import { Suspense, useId, useMemo, useRef, useState } from "react";
 import { api, newEntryId } from "../api";
 import { dataSummary } from "../display";
 import { useLang, type TextKey } from "../i18n";
@@ -31,17 +31,16 @@ import { resolveSaveKeys } from "./editDialogView";
 import { resolveGuideDoc } from "./guideIndex";
 import { Button, DialogShell, SegmentedControl } from "./ui";
 
-const GuideViewer = lazy(() => import("./GuideViewer").then((m) => ({ default: m.GuideViewer })));
+import { GuideDialog } from "./GuideDialog";
+import { lazyChunk } from "./ChunkErrorBoundary";
 
 // 普通账户和「运营商信息」页不需要编辑器；进入代码子页才并行加载编辑器与对应语法。
 function lazyEditor(loadSyntax: () => Promise<NonNullable<ReactCodeMirrorProps["extensions"]>>) {
-  return lazy(async () => {
+  return lazyChunk(async () => {
     const [{ default: CodeMirror }, extensions] = await Promise.all([import("@uiw/react-codemirror"), loadSyntax()]);
-    return {
-      default: (props: Pick<ReactCodeMirrorProps, "value" | "onChange" | "theme">) => (
-        <CodeMirror {...props} extensions={extensions} height="180px" basicSetup={{ foldGutter: false, autocompletion: false }} />
-      ),
-    };
+    return (props: Pick<ReactCodeMirrorProps, "value" | "onChange" | "theme">) => (
+      <CodeMirror {...props} extensions={extensions} height="180px" basicSetup={{ foldGutter: false, autocompletion: false }} />
+    );
   });
 }
 const JsonEditor = lazyEditor(() => import("@codemirror/lang-json").then(({ json }) => [json()]));
@@ -145,6 +144,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
   const [consoleUrl, setConsoleUrl] = useState(initial?.console_url ?? "");
   const [apiKey, setApiKey] = useState("");
   const [apiKey2, setApiKey2] = useState("");
+  const credential2Id = useId();
   const [guideOpen, setGuideOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // id 在打开期间保持稳定（新增时生成一次）
@@ -386,8 +386,8 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
   // 内提供「配置指引」行内链接（指引正是教如何配这对凭据）。
   // 与主 key 同红线——空 = 保持不变，永不回显
   const credential2Field = (
-    <label className="qt-field">
-      <span>{t("edit.apiKey2")}</span>
+    <div className="qt-field">
+      <label htmlFor={credential2Id}>{t("edit.apiKey2")}</label>
       <small>{t("edit.apiKey2Hint")}</small>
       {tab === "native" && guideDoc && !(mobile && isAntigravity) && (
         <small className="qt-guide-entry">
@@ -402,6 +402,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       )}
       <input
         type="password"
+        id={credential2Id}
         value={apiKey2}
         onChange={(event) => setApiKey2(event.target.value)}
         autoComplete="new-password"
@@ -414,13 +415,13 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
         }
         className={inputCls}
       />
-    </label>
+    </div>
   );
   // CLI 凭据型 / 本机客户端型平台（订阅类）：凭据查询时读本机官方 CLI 或客户端，
   // 以提示卡替代 key 输入框（apiKey 恒空，保存走「空=保持」路径）；
   // 移动端元数据尚未就绪时同样阻止渲染普通密码框。
   const cliCredentialField = (
-    <label className="qt-field">
+    <div className="qt-field">
       <span>{t("edit.apiKey")}</span>
       <small>
         {isAntigravity
@@ -443,7 +444,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
           </button>
         </small>
       )}
-    </label>
+    </div>
   );
   const antigravitySourceField = isAntigravity && !mobile && (
     <label className="qt-field">
@@ -698,9 +699,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
         {error && <p className="qt-inline-error">{error}</p>}
       </form>
       {guideOpen && guideDoc && (
-        <Suspense fallback={null}>
-          <GuideViewer lang={guideDoc.lang} docKey={guideDoc.key} onClose={() => setGuideOpen(false)} />
-        </Suspense>
+        <GuideDialog lang={guideDoc.lang} docKey={guideDoc.key} onClose={() => setGuideOpen(false)} />
       )}
     </DialogShell>
   );
