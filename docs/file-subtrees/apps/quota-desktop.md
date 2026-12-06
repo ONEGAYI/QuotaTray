@@ -26,7 +26,8 @@ QuotaTray/
         │   ├── edit-dialog-style.contract.mjs # 编辑弹窗样式契约测试
         │   ├── hover-style.contract.mjs       # 悬停面板样式契约测试
         │   ├── mobile-style.contract.mjs      # 移动样式契约测试
-        │   └── settings-style.contract.mjs    # 设置页结构契约测试
+        │   ├── settings-style.contract.mjs    # 设置页结构契约测试
+        │   └── skeleton-style.contract.mjs    # 闪光骨架样式契约测试
         ├── src/                # React 前端源码
         │   ├── api.ts                    # invoke 封装
         │   ├── App.tsx                   # 跨端主界面壳层
@@ -102,6 +103,8 @@ QuotaTray/
         │   │   ├── SettingsDialog.tsx                     # 跨端设置页
         │   │   ├── settingsView.test.ts                   # 设置视图测试
         │   │   ├── settingsView.ts                        # 设置视图纯逻辑
+        │   │   ├── Skeleton.test.tsx                      # 首帧提示与骨架渲染测试
+        │   │   ├── Skeleton.tsx                           # 启动主题与双窗共享骨架
         │   │   ├── TemplateHelpCard.tsx                   # 模板说明折叠卡
         │   │   ├── TitleBar.tsx                           # 自定义标题栏
         │   │   ├── TransferExportDialog.tsx               # 双档导出模态窗

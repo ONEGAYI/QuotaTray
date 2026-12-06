@@ -4,7 +4,8 @@ import test from "node:test";
 
 // 用 pnpm build 同一次生成的模块图与磁盘产物，不在压缩文本里猜测模块名。
 const dist = new URL("../dist/", import.meta.url);
-const report = new URL("../node_modules/.vite/quota-bundle.json", import.meta.url);
+// node_modules 只读的工作树可指定本次 Vite 构建写入自定义 cacheDir 的清单。
+const report = process.env.QUOTA_BUNDLE_REPORT ?? new URL("../node_modules/.vite/quota-bundle.json", import.meta.url);
 const { hoverModules, chunks } = JSON.parse(await readFile(report, "utf8"));
 const byFile = new Map(chunks.map((chunk) => [chunk.name, chunk]));
 const editor = /\/node_modules\/(?:@uiw\/react-codemirror|@codemirror\/(?:lang-javascript|lang-json))\//;
