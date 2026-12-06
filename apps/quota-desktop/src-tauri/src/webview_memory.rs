@@ -1,4 +1,4 @@
-//! 常驻悬停窗的 WebView2 显隐内存策略。主窗关闭即销毁。
+//! 悬停面板在隐藏保活期内降低 WebView2 内存目标并挂起；热显示前恢复。
 
 #[cfg(any(windows, test))]
 mod policy {
@@ -54,12 +54,6 @@ mod platform {
     };
     use windows_core::Interface;
 
-    pub(crate) fn on_hover_created(window: WebviewWindow) {
-        hide_initial_controller(&window);
-        // 第零代只属于从未显示过的悬停窗。
-        schedule_hover_check(window, 0, Duration::from_secs(3));
-    }
-
     pub(crate) fn on_hover_shown(window: &WebviewWindow) {
         window
             .state::<HoverPanelState>()
@@ -69,38 +63,26 @@ mod platform {
     }
 
     pub(crate) fn on_hover_hidden(app: AppHandle) {
-        if let Some(window) = app.get_webview_window(LABEL) {
-            let ticket = app
-                .state::<HoverPanelState>()
-                .memory_generation
-                .fetch_add(1, Ordering::SeqCst)
-                + 1;
-            schedule_hover_check(window, ticket, Duration::from_millis(400));
-        }
-    }
-
-    fn schedule_hover_check(window: WebviewWindow, ticket: u64, delay: Duration) {
-        after(window, delay, move |window| {
-            if let Ok(visible) = window.is_visible() {
-                let current = window
-                    .state::<HoverPanelState>()
-                    .memory_generation
-                    .load(Ordering::SeqCst);
-                apply(window, after_delay(ticket, current, visible));
-            }
-        });
-    }
-
-    /// 等待不占 UI 线程；回到 UI 线程才核对显隐和代次，检查与 COM 操作之间不再排队。
-    fn after(
-        window: WebviewWindow,
-        delay: Duration,
-        f: impl FnOnce(&WebviewWindow) + Send + 'static,
-    ) {
+        let ticket = app
+            .state::<HoverPanelState>()
+            .memory_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        // 只持 AppHandle。短保活配置下，400 ms 到期前窗口可能已被销毁、重建。
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(delay).await;
-            let app = window.app_handle().clone();
-            if let Err(e) = app.run_on_main_thread(move || f(&window)) {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let handle = app.clone();
+            if let Err(e) = app.run_on_main_thread(move || {
+                if let Some(window) = handle.get_webview_window(LABEL)
+                    && let Ok(visible) = window.is_visible()
+                {
+                    let current = handle
+                        .state::<HoverPanelState>()
+                        .memory_generation
+                        .load(Ordering::SeqCst);
+                    apply(&window, after_delay(ticket, current, visible));
+                }
+            }) {
                 log::warn!("无法调度 WebView2 隐藏态检查：{e}");
             }
         });
@@ -124,14 +106,6 @@ mod platform {
         if let Err(e) = window.with_webview(move |wv| f(&label, &wv.controller())) {
             log::warn!("无法访问窗口 {} 的 WebView2：{e}", window.label());
         }
-    }
-
-    fn hide_initial_controller(window: &WebviewWindow) {
-        with_controller(window, |label, controller| {
-            checked(label, "SetIsVisible(false)", unsafe {
-                controller.SetIsVisible(false)
-            });
-        });
     }
 
     fn suspend(
@@ -205,7 +179,6 @@ mod platform {
 mod platform {
     use tauri::{AppHandle, WebviewWindow};
 
-    pub(crate) fn on_hover_created(_: WebviewWindow) {}
     pub(crate) fn on_hover_shown(_: &WebviewWindow) {}
     pub(crate) fn on_hover_hidden(_: AppHandle) {}
 }

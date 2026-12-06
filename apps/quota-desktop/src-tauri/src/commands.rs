@@ -3129,20 +3129,14 @@ fn apply_autostart(_app: &AppHandle, _enable: bool, lang: Lang) -> Result<(), St
 }
 
 /// 便携首启确认：创建主密钥（用户已在 Web 确认页显式接受固定安全
-/// 提示）→ 补齐 AppState/托盘/悬停窗/调度器。
+/// 提示）→ 补齐 AppState、托盘与后台调度器。
 ///
 /// 并发契约：`BootGate.pending` 以锁内 take 作一次性认领——并发的
 /// 第二个调用拿不到 mode 且 AppState 未就绪时静默 Ok（跟随第一个
-/// 调用的结果，杜绝双装配：setup_surfaces 二次执行会因固定窗口
-/// label 冲突弹「初始化失败」误伤成功初始化）；认领后中途失败则
-/// 回填 pending 允许重试。
+/// 调用的结果，避免重复装配托盘和调度器）；认领后中途失败则回填
+/// pending 允许重试。
 ///
-/// 必须 async：Windows 上 WebView2 IPC 回调在主线程触发，同步命令
-/// 即在主线程 IPC 调用栈内执行，且 run_on_main_thread 对主线程调用方
-/// 是**同步直执**而非异步入队（tauri-runtime-wry send_user_message 的
-/// 主线程分支）——栈内同步建 WebView2 会等一个需要主线程泵消息才能
-/// 完成的初始化，自等待死锁（P0：确认后按钮灰死）。async 命令跑在
-/// 线程池，run_on_main_thread 变为真正异步入队，主线程退栈后执行。
+/// async 命令在线程池初始化状态，再把托盘装配投递到主线程。
 #[tauri::command]
 pub async fn confirm_portable_init(app: AppHandle) -> Result<(), String> {
     if app.try_state::<crate::state::AppState>().is_some() {
@@ -3209,8 +3203,7 @@ fn confirm_portable_init_claimed(
         }
         return init;
     }
-    // 窗口/托盘创建经主线程任务队列异步执行（setup_surfaces 的线程
-    // 亲和性注释）：命令立即返回，前端 refetch 即见 ready 进入主界面
+    // 托盘在主线程装配；命令返回后，前端重读已就绪的 AppState。
     let handle = app.clone();
     let scheduled = app.run_on_main_thread(move || {
         if let Err(e) = crate::setup_surfaces(&handle) {

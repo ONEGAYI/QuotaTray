@@ -116,18 +116,10 @@ fn runtime_mode_for_app(
     }
 }
 
-/// 界面装配段：悬停窗、托盘与更新调度。**必须在主线程、且不在 WebView2
-/// IPC 调用栈内执行**——Windows 上同步命令跑在主线程 IPC 栈里，
-/// `run_on_main_thread` 对主线程调用方又是同步直执（非异步入队），
-/// 栈内同步 build WebView2 等待一个需要主线程泵消息的初始化即死锁
-/// （实测 P0：便携确认后 invoke 永不返回、确认页按钮灰死）。
-/// 两个入口均满足该约束：setup 回调（事件循环启动前的干净主线程上下
-/// 文）；confirm_portable_init 为 async 命令，从线程池经
-/// run_on_main_thread 异步入队，主线程退栈回泵后才执行本函数。
+/// 主线程装配原生托盘和后台调度；桌面窗口只由各自的打开请求创建。
 fn setup_surfaces(app: &tauri::AppHandle) -> Result<(), String> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        hover_panel::create(app).map_err(|e| format!("悬停面板初始化失败：{e}"))?;
         // 托盘首屏即渲染快照（消除重启空窗）
         let state = app.state::<state::AppState>();
         tray::create(app, &state).map_err(|e| format!("托盘初始化失败：{e}"))?;
@@ -397,11 +389,9 @@ pub fn run() {
                     _ => {}
                 }
             } else if window.label() == hover_panel::LABEL
-                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && let tauri::WindowEvent::CloseRequested { .. } = event
             {
-                // 阶梯二悬停窗仍复用实例。
-                api.prevent_close();
-                hover_panel::hide(window.app_handle());
+                hover_panel::closing(window.app_handle());
             }
             #[cfg(any(target_os = "android", target_os = "ios"))]
             let _ = (window, event);
