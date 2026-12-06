@@ -13,6 +13,7 @@ import {
   resolveHoverProvider,
   resolveTrayWindow,
   resolveValidWindows,
+  shouldShowHoverSkeleton,
 } from "./hoverPanelView";
 
 function provider(id: string, enabled = true): ProviderEntry {
@@ -62,6 +63,32 @@ describe("isCompactViewport", () => {
     expect(isCompactViewport(399)).toBe(true);
     expect(isCompactViewport(260)).toBe(true);
     expect(isCompactViewport(Number.NaN)).toBe(false);
+  });
+});
+
+describe("shouldShowHoverSkeleton（首轮账户与设置）", () => {
+  const pending = { data: undefined, isPending: true, isError: false };
+  const providers = { data: [], isPending: false, isError: false };
+  const settings = { data: { hover_panel_mode: "multi" }, isPending: false, isError: false };
+  const failed = { data: undefined, isPending: false, isError: true };
+
+  it("两项都在等待，或只剩其中一项尚未返回时显示骨架", () => {
+    expect(shouldShowHoverSkeleton(pending, pending)).toBe(true);
+    expect(shouldShowHoverSkeleton(providers, pending)).toBe(true);
+    expect(shouldShowHoverSkeleton(pending, settings)).toBe(true);
+  });
+
+  it("空账户列表也是已到达的数据，后台刷新不覆盖内容", () => {
+    const refetching = { ...providers, isFetching: true };
+    expect(shouldShowHoverSkeleton(providers, settings)).toBe(false);
+    expect(shouldShowHoverSkeleton(refetching, settings)).toBe(false);
+    expect(shouldShowHoverSkeleton({ ...pending, isPending: false }, settings)).toBe(false);
+  });
+
+  it("任一首轮请求出错就退出骨架，不再被另一项的等待遮住", () => {
+    expect(shouldShowHoverSkeleton(failed, pending)).toBe(false);
+    expect(shouldShowHoverSkeleton(pending, failed)).toBe(false);
+    expect(shouldShowHoverSkeleton(failed, failed)).toBe(false);
   });
 });
 

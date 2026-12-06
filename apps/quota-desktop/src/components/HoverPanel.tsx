@@ -41,11 +41,13 @@ import {
   resolveHoverProvider,
   resolveTrayWindow,
   resolveValidWindows,
+  shouldShowHoverSkeleton,
   type HoverBatchFailure,
   type HoverRow,
   type ValidWindowItem,
 } from "./hoverPanelView";
 import { BrandMark } from "./BrandMark";
+import { HoverPanelSkeleton, parseBootSurfaceHints } from "./Skeleton";
 import {
   primaryValue,
   type ProviderCardKind,
@@ -63,6 +65,11 @@ import { formatPrice } from "./pricingDraft";
 import { Badge } from "./ui";
 
 const hoverQueryClient = new QueryClient();
+
+const panelPointerEvents = {
+  onPointerEnter: () => void api.setHoverPanelPointerInside(true),
+  onPointerLeave: () => void api.setHoverPanelPointerInside(false),
+};
 
 /** 列表行按钮的 DOM id：抽屉关闭后把焦点还给触发它的那一行。 */
 function rowDomId(id: string): string {
@@ -522,6 +529,16 @@ function HoverPanelInner() {
   const { lang, t } = useLang();
   const providers = useProviders();
   const settings = useSettings();
+  const waitingForBootData = shouldShowHoverSkeleton(providers, settings);
+  const [bootHints, setBootHints] = useState(() =>
+    waitingForBootData ? parseBootSurfaceHints(window.location.search) : null,
+  );
+  // 只给真正展示过骨架的面板淡入。首轮结束即丢弃提示，后续重取不再回到骨架。
+  const [revealContent] = useState(bootHints !== null);
+  useEffect(() => {
+    if (!waitingForBootData) setBootHints(null);
+  }, [waitingForBootData]);
+  const showSkeleton = bootHints !== null && waitingForBootData;
   const snapshots = useSnapshots();
   const states = useProviderStates(subscribed);
   const nativeMetas = useNativeMetas();
@@ -916,7 +933,7 @@ function HoverPanelInner() {
   // 关闭态立即 inert：滑出动画期间不可聚焦/点击（visibility 延迟只是视觉）
   useEffect(() => {
     if (drawerRef.current) drawerRef.current.inert = !drawerOpen;
-  }, [drawerOpen]);
+  }, [drawerOpen, showSkeleton]);
 
   // 打开抽屉后把焦点交给返回键：键盘用户不必穿过被抽屉遮住的行。
   // preventScroll 必须显式关闭：此刻抽屉还在面板右外侧滑入，浏览器默认
@@ -925,6 +942,15 @@ function HoverPanelInner() {
   useEffect(() => {
     if (drawerOpen) drawerBackRef.current?.focus({ preventScroll: true });
   }, [drawerOpen]);
+
+  if (showSkeleton) {
+    // 骨架禁用指针命中；保留同一个根 div 接收进出事件，不叠加两层面板边框。
+    return (
+      <div {...panelPointerEvents}>
+        <HoverPanelSkeleton mode={bootHints.mode} compact={compact || bootHints.compact} />
+      </div>
+    );
+  }
 
   // ---- 单账户视图派生（支持多窗口选窗与托盘圆环同源） ----
   const unitsPerCircle = settings.data?.ring_units_per_circle ?? 100;
@@ -989,18 +1015,26 @@ function HoverPanelInner() {
   const singleError = actionError ?? (trayWindowError?.id === entry?.id ? trayWindowError?.message : null)
     ?? view.errorMessage;
 
+  const bootError = (providers.isLoadingError ? providers.error : null)
+    ?? (settings.isLoadingError ? settings.error : null);
+  const bootAlert = bootError ? (
+    <p role="alert" className="qt-hover-error qt-hover-error-banner">{errorText(bootError)}</p>
+  ) : null;
   const emptyState = (
     <main className="qt-hover-empty">
-      <strong>{t("hover.noEnabled")}</strong>
-      <span>{t("app.emptyHint")}</span>
+      {bootAlert ?? (
+        <>
+          <strong>{t("hover.noEnabled")}</strong>
+          <span>{t("app.emptyHint")}</span>
+        </>
+      )}
     </main>
   );
 
   return (
     <div
-      className="qt-hover-panel"
-      onPointerEnter={() => void api.setHoverPanelPointerInside(true)}
-      onPointerLeave={() => void api.setHoverPanelPointerInside(false)}
+      className={revealContent ? "qt-hover-panel qt-skeleton-reveal" : "qt-hover-panel"}
+      {...panelPointerEvents}
     >
       <header className="qt-hover-header">
         <div className="qt-hover-brand">
@@ -1031,6 +1065,7 @@ function HoverPanelInner() {
         </div>
       </header>
 
+      {entry && bootAlert}
       {/* 批次失败横幅：绑定本次全量刷新，不随行导航消失。
           抽屉打开时只让位「抽屉确实承接了这条错误」的情形——即该失败属于
           当前账户或为无归属的全局失败。别家账户的失败抽屉不会显示，
