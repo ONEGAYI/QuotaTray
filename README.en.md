@@ -1,123 +1,171 @@
 # QuotaTray
 
-English | **[中文](README.md)**
-
-A tray-resident multi-platform AI account balance monitor: built-in queries for official platforms, a declarative template system for everything else — with credentials always encrypted, never stored in plaintext.
-
-![OS](https://img.shields.io/badge/OS-Windows%20%7C%20Android%20Preview-blue) ![License](https://img.shields.io/badge/License-MIT-green)
-
-## Screenshots
-
 <p align="center">
-  <img src="assets/pics/主题切换动效.webp" alt="Theme switch animation: picking the light theme sweeps the UI from dark to light with a circular reveal" width="720"><br>
-  <sub>Light/dark/system theme tri-state with a circular reveal transition</sub>
+  <a href="README.md">中文</a> | <strong>English</strong>
 </p>
 
 <p align="center">
-  <table>
-    <tr>
-      <td align="center"><img src="assets/pics/托盘悬停浮窗.png" alt="Tray hover panel" width="320"><br><sub>Tray hover panel: balance, ring, and off-peak prices</sub></td>
-      <td align="center"><img src="assets/pics/使用统计多曲线比较.png" alt="Usage stats multi-curve comparison" width="560"><br><sub>Usage stats: multi-curve trend comparison</sub></td>
-    </tr>
-  </table>
+  <img src="assets/pics/hero-banner-en.png" alt="QuotaTray: All AI Quotas, One Glance in Your Tray" width="100%">
 </p>
 
-## Why QuotaTray
+<p align="center">
+  <strong>Stop juggling web consoles just to check your balances — stay in the system tray and see every AI quota, off-peak price, and usage trend at a glance.</strong>
+</p>
 
-If you hold accounts across multiple AI platforms — DeepSeek, Kimi, OpenRouter and so on — balances and quotas are scattered across their web consoles, each behind its own login.
+<p align="center">
+  <a href="https://github.com/ONEGAYI/QuotaTray/releases"><img src="https://img.shields.io/badge/OS-Windows%20%7C%20Android%20Preview-5b5ce2" alt="OS"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-14835f" alt="License"></a>
+  <a href="#install--download"><img src="https://img.shields.io/badge/Idle%20Tray-~4%20MB%20%7C%200%20WebView2-3d78dd" alt="Footprint"></a>
+</p>
 
-QuotaTray compresses that into a single glance: it lives in the system tray, the icon *is* your balance status, and hovering or opening the tray menu shows every platform's balance and usage percentage.
+<p align="center">
+  <a href="#see-it-in-action">Screenshots</a> ·
+  <a href="#what-you-get">Highlights</a> ·
+  <a href="#install--download">Install</a> ·
+  <a href="#advanced--technical-reference">Platforms / CLI / Templates</a> ·
+  <a href="#boundaries--docs">Boundaries & Docs</a>
+</p>
 
-The key difference from other balance tools is **credential security**:
+If you split AI spending or subscriptions across DeepSeek, OpenRouter, Kimi, Z.ai, Claude, Codex, Antigravity, and other providers, checking remaining quota means bouncing through half a dozen logins. QuotaTray brings them all into one tray icon: **17 built-in platforms** out of the box, JSON templates & JS scripts for everything else, and end-to-end encrypted credentials that never sit on disk in plaintext.
 
-- API keys are stored as AES-256-GCM ciphertext in the regular config; the machine master key is held by the OS credential vault and is **never exported**.
-- A copied regular config file cannot be decrypted off this machine. An explicitly generated cross-machine transfer package carries a one-time transfer key and must be protected like plaintext credentials.
-- The project only *reads* balances and never writes into any CLI tool's config files — that is precisely what allows credentials to stay encrypted end to end.
+---
 
-## Feature Overview
+## See It in Action
 
-**Tray & UI (desktop)**
+| Before QuotaTray | With QuotaTray | All You Have to Do |
+| --- | --- | --- |
+| Open 4–5 dashboards and log in again just to spot a low balance | A crisp tray ring shows your key quota live, warns when low, and notifies on recovery | Glance at the taskbar or hover to scan all accounts |
+| Tray apps quietly burn 200+ MB in background browser processes | Closing windows or idling 5 min destroys WebView2 — **~4 MB native Rust host left running** | Leave autostart on without feeling it |
+| Plaintext API keys make cloud backups and screen sharing risky | Master key stays in the OS vault, UI never echoes secrets, password-protected exports are cloud-safe | Enter keys once, or reuse local CLI logins with zero keys |
+| Guess whether off-peak pricing is active or how fast quota is burning | Live peak/off-peak pricing & flip countdown, plus dual chart markers for net usage and burn rate | Drop two markers on the chart to measure any span |
 
-- Tray ring icon: layered arcs per entry, color shifts when balance drops below threshold
-- Tray menu lists balance / usage percentage and last-updated time per entry, plus two lines for off-peak pricing
-- Hover detail panel: balance-first summary with quick switching of the ring data-source account and pricing model
-- Main window with card list: add/edit entries, template editor (with validation and live test), structured off-peak pricing editor
-- Model & pricing catalog: price data ships as `data/pricing/v1/catalog.json` and updates independently (merging a reviewed data PR publishes it); clients pick up the new catalog automatically — no app upgrade needed — and retired models keep their last known prices
-- Usage stats page: balance/quota trend charts with up to four provider+window comparison curves, zoom/pan and click-to-focus legends
-- Settings → Data management: cross-machine configuration export/import (with sensitive-file confirmation) and one-click clear of all user data (5-second countdown double confirmation)
-- Theme tri-state (light/dark/system), bilingual UI tri-state, custom title bar
-- Keep-last-good: on query failure the last good result keeps showing within its time window; after restart the snapshot renders first — no blank window
-- Windows ARM64 (Preview): standalone and portable zips with native ARM64 GUI and CLI binaries
-- Portable build (Windows x64 / ARM64 Preview): all data travels in the `Data/` folder, first-run security confirmation, delete the folder to uninstall
+<p align="center">
+  <img src="assets/pics/主题切换动效.webp" alt="Theme switch circular reveal animation" width="760"><br>
+  <sub>Light / dark / system tri-state theme switching with a circular reveal transition</sub>
+</p>
 
-**Android Preview**
+<table>
+  <tr>
+    <td align="center" width="38%">
+      <img src="assets/pics/托盘悬停浮窗.png" alt="Tray hover panel single-account view" width="320"><br>
+      <sub>Tray hover panel (single-account view shown; now also supports the default All Accounts list + detail drawer)</sub>
+    </td>
+    <td align="center" width="62%">
+      <img src="assets/pics/使用统计多曲线比较.png" alt="Usage stats multi-curve comparison" width="560"><br>
+      <sub>Usage stats: compare up to 4 curves across 24h / 7d windows with dual measurement markers</sub>
+    </td>
+  </tr>
+</table>
 
-- Reuses the same Rust core, configuration format, and provider implementations; the master key is protected by Android Keystore
-- Touch-first bottom navigation, top app bar, full-screen editors, and click-driven disclosure states instead of hover-only interactions
-- The first preview only promises foreground refresh; there is no tray, autostart, background worker, desktop updater, or bundled CLI
-- Releases carry a signed ARM64 APK built automatically by the release-tag CI; Android remains Preview until full physical-device acceptance
+---
 
-See the Chinese [Android Preview implementation note](docs/Android端预览版说明.md) for security boundaries and the acceptance checklist.
+## What You Get
 
-**Command line (quota-cli, sharing the same core as the GUI)**
+### 1. Always in the Tray, Practically Zero Memory Footprint
 
-```text
-quota natives                  # list built-in platforms
-quota add                      # interactive wizard (masked key input)
-quota query                    # query all enabled entries in parallel
-quota query --watch            # polling mode
-quota pricing show <id>        # effective off-peak pricing & current period verdict
-quota pricing catalog status   # pricing catalog origin / revision / last check
-quota pricing catalog update   # manually pull pricing catalog updates
-quota template test --json     # template validation + live query
-quota config export <path>     # export a complete transfer package (asks for confirmation)
-quota config import <path>     # replace all and re-encrypt with this machine's key
-quota clear --yes              # wipe all user data (explicit --yes required non-interactively)
-quota update --check           # check for new releases
-```
+Tired of desktop utilities spawning heavy background browser processes just to show a tiny status icon?
 
-- Every command supports `--json` output for scripting
-- Three-way exit codes: `0` all success / `1` deterministic failures / `2` transient only
-- Bilingual tri-state messages (`--lang zh|en|system`)
+- **0 WebView2 processes when idle**: On autostart, after closing the main window, or after the hover panel stays hidden for 5 minutes, all WebView2 processes exit completely — leaving a **~4 MB** native Rust host handling background polling, system theme tracking, and your message center.
+- **All-account hover drawer + click-to-pin tray window**: High-DPI tray rings render sharp numbers and alert colors; hovering shows every enabled account at once, slides out a detail drawer on click, and lets you pick which quota window drives the tray icon.
+- **Low-quota & recovery notifications**: Displays and alerts use intuitive **remaining percentage** across the board — get notified when quota drops below your threshold and again once it recovers (default 95%, customizable). Cold opens use a theme-matched shimmer skeleton and restore your exact window geometry and last tab.
 
-**Off-peak pricing**
+### 2. 17 Built-in Platforms + Templates, Scripts & AI Assist
 
-- Peak/off-peak windows by weekday + time of day, three prices per tier: cache-hit / cache-miss / output (per MTokens)
-- Official platform prices (DeepSeek etc.) ship as a built-in seed and update via the catalog data file — price fixes need no app release (see the Chinese [catalog maintenance guide](docs/定价目录维护指南.md)); entries can override field by field (empty fields fall back to preset)
-- Custom model library: add models and prices per platform; entry pricing can opt in
-- Both tray and CLI show the current period verdict and the next flip time
+No waiting for an app release every time you add a new relay or niche provider.
 
-**Update checks**
+- **Pay-as-you-go APIs + key-free local subscriptions**: Supports DeepSeek, SiliconFlow, OpenRouter, Kimi / Kimi Code, Zhipu / Z.ai, StepFun, Novita, MiniMax, OpenCode Go, Alibaba Cloud balance, plus **no-API-key** read-only queries for Claude, Codex, Gemini Code Assist, Antigravity, and Grok via your locally signed-in official CLI (with in-memory credential fallback so anti-cheat file locks don't interrupt refreshes).
+- **Declarative JSON templates, QuickJS scripts & AI Assist**: Wire up custom endpoints with zero code via JSON templates, or drop into a sandboxed JS script for complex responses. Ships with ready-to-use presets (NewAPI, MicuAPI, etc.) and one-click AI Assist prompts whose output pastes straight into the editor.
+- **Personalize your cards**: Set custom avatars per entry (built-in brand icons or your own PNG / SVG), jump straight to each provider's billing console, and read built-in bilingual setup guides in-app.
 
-- Periodic GitHub release checks (frequency and time-of-day configurable; tray menu shows a new-version line)
-- Manual check and installer download (to the system download folder; no auto-install)
+### 3. Off-Peak Pricing & Usage Analytics That Make Sense
 
-## Built-in Platforms
+Know what you pay right now and how quickly your limits move.
 
-| Platform | Site | Notes |
-|---|---|---|
-| DeepSeek | — | single site, dual currency from balance API |
-| SiliconFlow | CN / Global | CNY / USD |
-| OpenRouter | — | remaining = credits − usage |
-| Kimi Open Platform | CN / Global | balance split into voucher / cash |
-| Kimi Code | kimi.com/code / kimi.ai/code | 5-hour + weekly quota windows with RFC3339 reset times |
-| Zhipu / Z.ai General API | CN / Global | pay-as-you-go balance, Bearer API key |
-| Zhipu / Z.ai Coding Plan | CN / Global | plan usage (multi-window), raw key |
-| StepFun | — | top-level balance, CNY |
-| Novita AI | — | availableBalance ÷ 10000 = USD |
-| MiniMax Coding Plan | CN / Global | 5h + weekly remaining percent, normalized to used |
-| OpenCode Go | — | Go / Go Plus subscription: 5h / weekly / monthly used percent; Bearer `oc_sk_` key (undocumented endpoint) |
-| Alibaba Cloud balance | — | BssOpenApi account-level available amount + currency; dual AccessKey credentials (ID + Secret, RAM least-privilege guide in the in-app setup guide) |
-| Claude subscription | — | Pro/Max multi-window usage; credentials read from the local Claude Code login |
-| Codex (ChatGPT subscription) | — | Plus/Pro dual-window usage; credentials read from the local Codex CLI login |
-| Gemini Code Assist | — | per-model-group remaining quota; credentials read from the local Gemini CLI login |
-| Grok subscription | — | SuperGrok credits usage; credentials read from the local Grok CLI login |
+- **Live peak / off-peak pricing**: Track peak vs. off-peak windows by weekday and hour with cache-hit / cache-miss / output rates per million tokens. The official pricing catalog checks for data-only updates every 6 hours — price changes land without upgrading the app.
+- **Multi-curve charts + dual markers**: Compare up to 4 provider + window series over 24h or 7d views. Place two vertical markers to read elapsed time, net usage, observed burn vs. recovery breakdown, and average burn rate (`%/h` or `unit/h`).
+- **Resilient on flaky networks**: Transient network/proxy blips auto-retry, last-good snapshots keep your cards populated without blanking out, and rolling JSONL logs make troubleshooting straightforward.
 
-Subscription platforms (Claude/Codex/Gemini/Grok) need **no API key**: credentials are read-only from the locally signed-in official CLI's login file at query time—never written or exported. Kimi Code uses the usage endpoint adopted by MoonshotAI's official client; the Zhipu / Z.ai and the two subscription query endpoints plus credential file formats are not in public API references (stable contracts in wide community use); the others use official public APIs. Automated tests are fully mocked. **Platforms not listed can be added via declarative templates** (next section).
+### 4. Encrypted End to End — Even Your Cloud Backups
 
-## Custom Queries: Declarative Templates
+QuotaTray only *reads* balances and never writes into any CLI tool's config files — which is why credentials stay encrypted at every step.
 
-Most balance APIs are "one GET + auth header + field mapping ± arithmetic". A JSON description is all it takes — no code:
+- **OS-backed encryption**: API keys are stored as AES-256-GCM ciphertext; the per-machine master key lives in the OS credential vault and is never exported. The UI never receives plaintext keys.
+- **Dual-tier, dual-mode migration**: Export defaults to a **password-protected tier** (Argon2id-derived key, never embedded in the file — safe for cloud storage); import defaults to **merge mode** so you add missing entries and history without wiping local data.
+- **First-class CLI (`quota`)**: Scriptable terminal companion sharing the exact same Rust core, encrypted config, and SQLite history — with `--json` on every command, `--watch` polling, pricing catalog updates, and migration commands.
+
+---
+
+## Install & Download
+
+### Windows x64 (Recommended — 3 Steps)
+
+1. Download `QuotaTray_<version>_x64-setup.exe` from [GitHub Releases](https://github.com/ONEGAYI/QuotaTray/releases) and run the installer.
+2. Add your accounts: paste an API key for pay-as-you-go providers, or pick a local subscription provider (Claude / Codex / Gemini / Antigravity / Grok) to read from your existing CLI login automatically.
+3. Close the window to keep QuotaTray running silently in your tray; optionally enable autostart, proxy settings, and quota alerts in **Settings**.
+
+| Requirement | Details |
+| --- | --- |
+| Desktop OS | Windows 10 / 11 (requires WebView2 Runtime, built into modern Windows 10/11) |
+| CLI (`quota.exe`) | Included in portable zips or built from source; no GUI dependencies |
+| Mobile | Android 7.0+ (ARM64, currently Preview) |
+
+### Portable (Windows x64 / ARM64 Preview)
+
+For Windows x64, download `*-x64-portable.zip`; for ARM64 (Preview), download `*-arm64-preview-portable.zip`. Extract to any writable folder and run — all data stays in the adjacent `Data/` folder, and deleting the folder uninstalls. First run shows a security confirmation. Both GUI (`QuotaTray.exe`) and CLI (`quota.exe`) are bundled and share the same `Data/` folder.
+
+> ⚠️ **Portable security notice**: the portable build stores the master key that decrypts your credentials in `Data/portable.key`. Although credentials remain AES-GCM encrypted in the configuration, the key and the ciphertext live in the same portable directory, so the entire `Data/` folder must be treated as plaintext credentials. Do not upload it to cloud drives, commit it to version control, or share it with others; if the medium is lost or the folder leaks, rotate every API key it contained immediately.
+
+### Windows on ARM
+
+- **ARM64 (Preview)**: Download `*-arm64-preview.zip`, extract, and run `QuotaTray.exe`. No installer; uses the standard installed-mode data directory and OS credential store.
+- **ARM64 (Preview), portable**: Download `*-arm64-preview-portable.zip`; all data and the portable master key live in the adjacent `Data/` folder.
+
+> 🧪 **ARM64 Preview**: The ARM64 build has passed cross-compilation and artifact architecture checks, but has not completed full runtime validation on a physical Windows on ARM device. It is provided for preview and feedback only and must not be treated as stable support.
+
+### Android (Preview)
+
+Download the CI-signed APK (`QuotaTray_<version>_android-arm64.apk`, ARM64) from [Releases](https://github.com/ONEGAYI/QuotaTray/releases); same-signature builds upgrade in place. Android shares the same Rust core, config format, and Android Keystore protection with a touch-first layout, message center, system notifications, optional background periodic refresh (off by default), and in-app APK download/install flow. Desktop-CLI subscription providers are not supported on Android. See the Chinese [Android Preview notes](docs/Android端预览版说明.md).
+
+> 🧪 **Android Preview**: the Android build has passed emulator smoke acceptance but has not completed full acceptance on physical devices. Treat the asset as preview-only, not stable support.
+
+---
+
+## Advanced & Technical Reference
+
+Expand any section below for the complete platform matrix, template/script syntax, CLI commands, security architecture, or source build steps.
+
+<details>
+<summary><strong>Built-in Platforms (17 Platforms / 23 Site Entries)</strong></summary>
+
+| Platform | Site | Credentials & Notes |
+| --- | --- | --- |
+| DeepSeek | — | Single site, dual currency from API; built-in off-peak pricing catalog |
+| SiliconFlow | CN / Global | CNY / USD (note: CN `/v1/user/info` was discontinued upstream; Global works normally) |
+| OpenRouter | — | `remaining = credits − usage` |
+| Kimi Open Platform | CN / Global | Balance with voucher / cash breakdown |
+| Kimi Code | kimi.com/code / kimi.ai/code | 5-hour + weekly windows with reset countdown |
+| Zhipu / Z.ai General API | CN / Global | Pay-as-you-go balance, Bearer API key; built-in pricing catalog |
+| Zhipu / Z.ai Coding Plan | CN / Global | Multi-window plan usage (supports plan variants), raw key |
+| StepFun | — | Top-level balance, CNY |
+| Novita AI | — | `availableBalance ÷ 10000 = USD` |
+| MiniMax Coding Plan | CN / Global | 5-hour + weekly quota windows |
+| OpenCode Go | — | Go / Go Plus 5h / weekly / monthly windows, Bearer `oc_sk_` key (undocumented endpoint) |
+| Alibaba Cloud Balance | — | Account-level available balance (Model Studio pay-as-you-go), AccessKey ID + Secret; in-app RAM least-privilege guide |
+| Claude Subscription | — | Pro / Max multi-window usage, **no key**, read-only from local Claude Code login |
+| Codex (ChatGPT Subscription) | — | Plus / Pro dual-window usage, **no key**, read-only from local Codex CLI login |
+| Gemini Code Assist | — | Per-model-group remaining quota, **no key**, read-only from local Gemini CLI login |
+| Antigravity | — | Gemini / Claude / GPT model pools (5h & weekly), **no key**, prefers official CLI with local client fallback |
+| Grok Subscription | — | SuperGrok credits usage, **no key**, read-only from local Grok CLI login |
+
+> Subscription & local-client providers (Claude / Codex / Gemini / Antigravity / Grok) never require an API key and never write to or export your local CLI files. Zhipu / Z.ai, OpenCode Go, and several subscription endpoints rely on widely used undocumented contracts; all automated tests are fully mocked.
+
+</details>
+
+<a id="custom-queries-declarative-templates"></a>
+<details>
+<summary><strong>Custom Queries: Declarative Templates (Zero-Code JSON)</strong></summary>
+
+Most balance APIs boil down to one GET request + auth header + JSON field extraction ± arithmetic:
 
 ```json
 {
@@ -136,155 +184,155 @@ Most balance APIs are "one GET + auth header + field mapping ± arithmetic". A J
 }
 ```
 
-- `extract` takes values via a JSONPath subset (`$.a.b[0]`) or constants
-- `transforms` provides restricted arithmetic (multiply/divide/add/sub/round); no eval at runtime
-- `windows` unfolds homogeneous quota arrays; heterogeneous responses such as Kimi Code are handled by a built-in provider
-- Templates are statically validated on save; URLs must be HTTPS and same-origin with `{{baseUrl}}` (loopback excepted)
+- `extract` supports a JSONPath subset (`$.a.b[0]`) and constants; `transforms` provides safe arithmetic (multiply / divide / add / sub / round) with zero `eval`.
+- `windows` unfolds homogeneous quota arrays; templates are statically validated on save and enforce HTTPS + same-origin with `{{baseUrl}}` (loopback excepted).
+- Built-in presets include NewAPI and MicuAPI; runnable examples live in [examples/templates/](examples/templates/) and can be verified with `quota template test`.
 
-Runnable examples live in [examples/templates/](examples/templates/): single-object extraction (string numbers), dual-site `{{baseUrl}}`, total/usage display, and multi-window unfolding — each verifiable with `quota template test`.
+</details>
 
-## Custom Queries: JS Scripts
+<a id="custom-queries-js-scripts"></a>
+<details>
+<summary><strong>Custom Queries: JS Scripts (QuickJS Sandbox)</strong></summary>
 
-Complex platforms beyond the template DSL's restricted arithmetic (cross-field math, loop aggregation, response reshaping) fall back to JS scripts — a `{request, extractor}` two-phase protocol inside a QuickJS sandbox, with HTTP executed by the host:
+For cross-field math, loops, or response reshaping, write a two-phase `{request, extract}` script executed inside a QuickJS sandbox while the host performs the HTTP request:
 
 ```js
 function request() {
-  // Return a request descriptor; {{apiKey}} / {{baseUrl}} are injection placeholders
-  // (string-level substitution — scripts can be shared safely)
+  // {{apiKey}} / {{baseUrl}} are substituted by the host — scripts stay secret-free and shareable
   return { url: "{{baseUrl}}/v1/quota", headers: { "Authorization": "Bearer {{apiKey}}" } };
 }
 function extract(resp) {
-  // resp = the parsed response JSON; return a single object or a multi-window array (UsageData shape)
+  // resp = parsed JSON response; return a single object or a multi-window array
   return [{ plan_name: "week", used: resp.week.used, unit: "%", reset_at: Date.parse(resp.week.reset) }];
 }
 ```
 
-Sandbox limits: 16 MiB memory, a 5-second CPU cap per execution, no network/filesystem; URL safety and redaction rules match the templates (echoed secrets in error messages are masked). Runnable examples live in [examples/scripts/](examples/scripts/), verifiable with `quota script test`.
+- Sandbox limits: **16 MiB memory**, **5-second CPU cap** per run, no network or filesystem access; echoed secrets in error messages are redacted before truncation.
+- Runnable examples live in [examples/scripts/](examples/scripts/), testable with `quota script test` and offline `quota assist`.
 
-## Install
+</details>
 
-### Windows x64
+<details>
+<summary><strong>Command Line (quota-cli Quick Reference)</strong></summary>
 
-Download the NSIS installer (`*-setup.exe`) from [Releases](https://github.com/ONEGAYI/QuotaTray/releases).
+`quota` shares the exact same Rust core, encrypted config, and SQLite history as the GUI. Every command supports `--json` and bilingual output (`--lang zh|en|system`) with three-way exit codes (`0` all succeeded / `1` deterministic failure / `2` transient only):
 
-### Windows on ARM
+```text
+quota natives                       # list all built-in platforms
+quota add                           # interactive wizard (masked key input)
+quota query                         # query all enabled entries in parallel
+quota query --watch --interval 5    # polling mode (with rolling JSONL logs)
+quota history <id>                  # inspect balance/quota history
+quota pricing show <id>             # effective off-peak pricing & current period
+quota pricing catalog status|update # check or pull pricing catalog updates
+quota template test --json          # validate + live-test a JSON template
+quota script test --json            # validate + live-test a JS script
+quota assist schema|validate|simulate|test  # offline validation & safe testing for AI agents
+quota config export <path>          # export transfer package (password or quick tier)
+quota config import <path> [--strategy merge|overwrite]  # import config (defaults to merge)
+quota clear --yes                   # wipe all user data (--yes required non-interactively)
+quota update --check                # check GitHub Releases for updates
+quota update login|logout           # GitHub OAuth login/logout for higher update-check quota
+```
 
-- **ARM64 (Preview)**: download `*-arm64-preview.zip`, extract it, and run `QuotaTray.exe`. This archive has no installer and continues to use the installed-mode data directory and system credential store.
-- **ARM64 (Preview), portable**: download `*-arm64-preview-portable.zip`; its data and portable master key live in the adjacent `Data/` folder.
+</details>
 
-> 🧪 **ARM64 Preview**: The ARM64 build has passed cross-compilation and artifact architecture checks, but has not completed full runtime validation on a physical Windows on ARM device. It is provided for preview and feedback only and must not be treated as stable support.
+<details>
+<summary><strong>Security Design & Sensitivity Matrix</strong></summary>
 
-### Portable (Windows x64 / ARM64 Preview)
+Installed-mode key hierarchy:
 
-For Windows x64, download `*-x64-portable.zip`; for ARM64 Preview, download
-`*-arm64-preview-portable.zip`. Extract to any writable folder and run — all data stays
-in the adjacent `Data/` folder; deleting the folder uninstalls. First run shows a
-security confirmation. The zip contains the GUI (`QuotaTray.exe`) and the CLI
-(`quota.exe`), sharing the same `Data/` folder.
+```text
+OS Credential Vault (Windows Credential Manager / Android Keystore)
+  └─ Master key: 32 random bytes, generated on first run, never exported or stored in plaintext
+        │ AES-256-GCM
+        ▼
+Credential fields in ~/.quotatray/config.json (v1:<base64>, versioned & authenticated)
+```
 
-> ⚠️ **Portable security notice**: the portable build stores the master key that decrypts your credentials in `Data/portable.key`. Although credentials remain AES-GCM encrypted in the configuration, the key and the ciphertext live in the same portable directory, so the entire `Data/` folder must be treated as plaintext credentials. Do not upload it to cloud drives, commit it to version control, or share it with others; if the medium is lost or the folder leaks, rotate every API key it contained immediately.
+- Unique per-machine master key with zero hard-coded secrets; logs and error text always redact secrets before truncation (`sk-****<last4>`); the web UI never receives plaintext keys (writes go through a write-only channel).
+- GitHub OAuth update tokens are also encrypted via AES-256-GCM in a dedicated `github_auth.json` file and are never included in transfer packages.
 
-### Android (Preview)
+| Data Form | Master Key Location | Sensitivity | Handling |
+| --- | --- | --- | --- |
+| Installed (default) | OS credential vault, never on disk | Config file is undecipherable off this machine | Safe for standard local backup |
+| Portable | `Data/portable.key`, beside ciphertext | Entire `Data/` folder equals plaintext credentials | Never upload / commit / share; rotate all keys if leaked |
+| Transfer · Password tier (v3, recommended) | Derived via Argon2id from passphrase; never stored in file | Depends on passphrase strength | Safe to store in cloud drives |
+| Transfer · Quick tier | Fresh 32-byte one-time key embedded in package | Equals plaintext credentials | Delete immediately after migration |
 
-Download the signed APK (`QuotaTray_<version>_android-arm64.apk`, ARM64 devices) from
-[Releases](https://github.com/ONEGAYI/QuotaTray/releases) and install it. The APK is
-signed with a long-term key by the release-tag CI; same-signature versions upgrade
-in place without uninstalling (verified on emulator; physical-device acceptance in
-progress).
+- Clearing all data (**Settings → Data management** or `quota clear`) removes entries, encrypted credentials, GitHub login state, pricing overrides, and history while keeping the master key and app preferences; it is not a filesystem-level secure-erase guarantee.
 
-> 🧪 **Android Preview**: the Android build has passed emulator smoke acceptance but has
-> not completed full acceptance on physical devices. Treat the asset as preview-only,
-> not stable support.
+</details>
 
-### Build from source
+<details>
+<summary><strong>Update Checks, Build from Source & Workspace Cleanup</strong></summary>
 
-Requires: Rust stable, Node.js, pnpm.
+**Update checks & rate-limit resilience**
 
-```bash
-# Desktop installer (NSIS output under apps/quota-desktop)
+- Checks GitHub Releases via a direct-first, proxy-fallback dual channel and persists `ETag` (`304 Not Modified` consumes zero API quota).
+- On shared proxy/TUN exits hitting GitHub's 60 req/hr anonymous limit, sign in via **Settings → Update** or `quota update login` (GitHub OAuth Device Flow, public read-only scope) to raise your personal quota to **5,000 req/hr**.
+
+**Build from source** (requires Rust ≥ 1.88, Node.js, pnpm):
+
+```powershell
+# 1. Build desktop NSIS installer
 cd apps/quota-desktop
 pnpm install
 pnpm tauri build
 
-# From the repository root: x64 setup + portable
+# 2. Bundle Windows x64 installer + portable zip from repo root
 cd ../..
 .\package
 
-# WoA standalone + portable Preview zips (requires ARM64 MSVC + clang)
+# 3. Windows on ARM Preview zips (requires ARM64 MSVC + clang toolchain)
 .\package -Arch arm64
 
-# CLI only
+# 4. Build CLI only
 cargo build -p quota-cli --release
 ```
 
-### Clean the development workspace
-
-Run `clean` from the repository root on Windows. Omitting the level opens an
-interactive selector:
+**Clean the development workspace** (allowlist-only, never touches source or `.git`):
 
 ```powershell
-.\clean 1              # Light: incremental/Vite caches and generated output
-.\clean 2              # Standard: also remove target/debug; keep release output
-.\clean 3              # Deep: full target + node_modules + generated output
-.\clean 3 -WhatIf      # Preview targets without deleting anything
+.\clean 1              # Light: incremental & Vite caches
+.\clean 2              # Standard: also removes target/debug; keeps release
+.\clean 3              # Deep: removes full target and node_modules
+.\clean 3 -WhatIf      # Preview targets without deleting
 ```
 
-The cleaner only touches a fixed allowlist of paths inside the repository. It
-never removes source files, `.git`, development keys, `.zcode`, or uncommitted
-files. After Level 3, run `pnpm install` again under `apps/quota-desktop`; Rust
-dependencies will also be rebuilt on the next build.
+</details>
 
-## Security Design
+---
 
-The key hierarchy:
+## Boundaries & Docs
 
-```
-OS credential vault (Windows Credential Manager)
-  └─ Master key: 32 random bytes, generated on first run, never written to disk
-        │ AES-256-GCM
-        ▼
-Credential fields in ~/.quotatray/config.json (v1:<base64>, versioned)
-```
+- **Local threat model**: OS vault security matches browser-saved passwords; same-user local malware or memory inspection is outside a desktop utility's defense perimeter.
+- **SiliconFlow CN upstream status**: The official CN `/v1/user/info` endpoint was discontinued upstream (HTTP 410); QuotaTray surfaces this clearly rather than blaming your API key. Global accounts remain unaffected.
+- **Antigravity usage notice**: Official CLI access depends on your account tier's authorization. If using the local client debugging-port fallback (`--remote-debugging-port=0`), other same-user local processes can reach that port while enabled; remove the flag and restart when no longer needed. See the [Antigravity setup guide](docs/guide/en/antigravity-setup-guide.md).
+- **Preview platforms**: Windows on ARM and Android builds have not yet completed a full physical-device matrix and remain Preview.
 
-- The master key is unique per machine and has zero correlation with the source code
-- The ciphertext format is versioned for smooth future algorithm migration
-- The GCM authentication tag guarantees integrity — tampering fails decryption
-- Credentials in logs and error messages are always masked (`sk-****<last4>`)
-- The web frontend never receives plaintext credentials: queries happen in the local backend and the UI only shows results; editing credentials goes through a write-only channel with no echo
+### Roadmap
 
-Global sensitivity comparison across the three data forms:
-
-| Form | Master key location | Sensitivity | Handling |
-| --- | --- | --- | --- |
-| Installed (default) | OS credential vault, never on disk | Config file is undecipherable off this machine | — |
-| Portable | `Data/portable.key`, next to the ciphertext | The whole `Data/` folder equals plaintext credentials | Never upload to cloud drives / commit / share; on leak, rotate every API key |
-| Transfer package `.qtray-export` | Fresh one-time key generated per export, carried in the package | Equals plaintext credentials | Delete after migration |
-
-Cross-machine migration uses the private `.qtray-export` binary container. On every export,
-core generates a fresh 32-byte one-time transfer key, rewraps the source credentials, and
-authenticates the encrypted configuration as a whole. Import rewraps those credentials under
-the destination machine's master key.
-Use `quota config export/import` in the CLI, or open **Settings → Data management** in the
-desktop app. Both require explicit confirmation by default; CLI automation can pass `--yes`.
-
-Clearing all data (**Settings → Data management** in the desktop app, or `quota clear`)
-removes every provider entry, encrypted credential, pricing configuration and query
-history, while keeping the master key and app preferences — it is an in-place cleanup
-step before transferring or troubleshooting, not a "secure erase" promise (filesystem
-level remnants are out of scope).
-
-Known boundaries: reading the OS credential vault from another process of the same user is out of scope (same assurance level as browser-saved passwords); memory attacks and local malware are beyond a desktop tool's threat model.
-
-## Roadmap
-
-- [x] QuickJS sandbox script queries (`{request, extractor}` protocol; memory/CPU limits; no network, no filesystem)
+- [x] Zero-WebView2 idle tray footprint (~4 MB) & on-demand window lifecycle
+- [x] QuickJS sandbox scripts, AI Assist debugging & dual-tier encrypted migration
+- [x] Data-only pricing catalog auto-updates, dual-marker usage analytics & GitHub OAuth update checks
 - [ ] More built-in platforms
-- [ ] Automatic update installation
+- [ ] Seamless desktop auto-install updates
+- [ ] Full physical-device acceptance for Windows on ARM & Android
 
-## Acknowledgements
+### Documentation Index
 
-The unified result model and the dual-track error classification borrow from the practice of [cc-switch](https://github.com/farion1231/cc-switch) (MIT licensed). Thanks for open-sourcing it.
+| Topic | Link |
+| --- | --- |
+| Full release history (ZH) | [CHANGELOG.md](CHANGELOG.md) |
+| Android Preview notes & build guide (ZH) | [docs/Android端预览版说明.md](docs/Android端预览版说明.md) |
+| Alibaba Cloud RAM least-privilege setup guide | [docs/guide/en/aliyun-balance-setup-guide.md](docs/guide/en/aliyun-balance-setup-guide.md) |
+| Antigravity setup guide | [docs/guide/en/antigravity-setup-guide.md](docs/guide/en/antigravity-setup-guide.md) |
+| Pricing catalog maintenance guide (ZH) | [docs/定价目录维护指南.md](docs/定价目录维护指南.md) |
+| Template & JS script examples | [examples/templates/](examples/templates/) · [examples/scripts/](examples/scripts/) |
 
-## License
+## Acknowledgements & License
 
-[MIT](LICENSE) © 2026 ONEGAYI
+The unified result model and dual-track error classification borrow from [cc-switch](https://github.com/farion1231/cc-switch) (MIT licensed). Thanks for open-sourcing it.
+
+Released under the [MIT](LICENSE) License © 2026 ONEGAYI.
