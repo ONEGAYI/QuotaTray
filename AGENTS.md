@@ -145,9 +145,11 @@ QuotaTray/
 │   └── quota-desktop/… # 桌面端（子树视图拆出）
 ├── assets/                 # 仓库静态资产目录
 │   └── pics/ # README 界面截图与动图
-│       ├── 主题切换动效.webp   # 主题切换扩散动效演示
-│       ├── 使用统计多曲线比较.png # 使用统计多曲线比较截图
-│       └── 托盘悬停浮窗.png    # 托盘悬停浮窗界面截图
+│       ├── hero-banner-en.png # 英文 README 首屏英雄横幅
+│       ├── hero-banner-zh.png # 中文 README 首屏英雄横幅
+│       ├── 主题切换动效.webp        # 主题切换扩散动效演示
+│       ├── 使用统计多曲线比较.png      # 使用统计多曲线比较截图
+│       └── 托盘悬停浮窗.png         # 托盘悬停浮窗界面截图
 ├── Cargo.lock              # 依赖锁文件
 ├── Cargo.toml              # workspace 根配置
 ├── CHANGELOG.md            # 版本变更记录
