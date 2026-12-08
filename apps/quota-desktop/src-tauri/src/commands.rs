@@ -3005,9 +3005,10 @@ async fn query_and_commit(
         .commit_guard
         .query_flights
         .acquire(&entry.id, generation);
-    let ((outcome, action), leader) = flight
-        .run_or_join(run_query_and_commit(state, entry, ticket))
-        .await?;
+    // 先装箱再交给单飞闸门：OnceCell 的嵌套 Future 会放大内联查询状态，
+    // 使 Windows 发布版在主线程分派 query_provider 时就耗尽栈。
+    let run = Box::pin(run_query_and_commit(state, entry, ticket));
+    let ((outcome, action), leader) = flight.run_or_join(run).await?;
     Ok((outcome, if leader { action } else { None }))
 }
 
@@ -7342,6 +7343,21 @@ mod tests {
     }
 
     // ---- 条目查询单飞 ------------------------------------------------------
+
+    /// Windows 发布版主线程栈为 1 MiB。IPC 分派和任务入队会同时保留多份
+    /// 命令状态，给内联 Future 留 16 KiB 预算，不依赖调试版的额外装箱。
+    #[test]
+    fn query_provider_future_stays_within_ipc_stack_budget() {
+        fn future_size<F>(_: fn(AppHandle, String) -> F) -> usize {
+            size_of::<F>()
+        }
+
+        let bytes = future_size(query_provider);
+        assert!(
+            bytes <= 16 * 1024,
+            "query_provider 的 Future 占 {bytes} 字节，超出手动刷新 IPC 的栈预算"
+        );
+    }
 
     const DEEPSEEK_BALANCE_BODY: &str =
         r#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"88.00"}]}"#;
