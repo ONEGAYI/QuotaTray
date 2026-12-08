@@ -3935,10 +3935,17 @@ pub fn open_github_device_url(app: AppHandle, state: State<'_, AppState>) -> Res
 
 /// 下载安装包到 %TEMP%/QuotaTray/Downloads 并记录进状态表，返回完整路径。
 #[tauri::command]
-pub async fn download_update(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+pub async fn download_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    progress: tauri::ipc::Channel<quota_core::update::DownloadProgress>,
+) -> Result<String, String> {
     let lang = lang_of(&state);
     ensure_desktop_update_commands(lang)?;
-    crate::update_ctl::download_installer(&app, &state, lang).await
+    crate::update_ctl::download_installer(&app, &state, lang, move |snapshot| {
+        let _ = progress.send(snapshot);
+    })
+    .await
 }
 
 /// 运行已下载的安装包（NSIS 向导由用户交互完成）。启动成功后应用自动
@@ -7157,6 +7164,7 @@ mod tests {
             message_center: Default::default(),
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
+            installer_downloads: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: std::sync::RwLock::new(std::collections::HashMap::new()),
             catalog: std::sync::RwLock::new(catalog),
@@ -7334,6 +7342,7 @@ mod tests {
             message_center: Default::default(),
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
+            installer_downloads: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: std::sync::RwLock::new(std::collections::HashMap::new()),
             catalog: std::sync::RwLock::new(catalog),

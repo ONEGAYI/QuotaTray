@@ -50,6 +50,7 @@ mod tray;
 #[path = "tray_mobile.rs"]
 mod tray;
 mod update_ctl;
+mod update_download;
 mod webview_memory;
 
 use quota_core::{RuntimeMode, SecretStore};

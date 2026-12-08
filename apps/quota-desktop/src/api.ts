@@ -19,6 +19,7 @@ import type {
   SnapshotEntry,
   CatalogStatus,
   CatalogUpdateResult,
+  DownloadProgress,
   TransferContainerInfo,
   UpdateStateDto,
 } from "./types";
@@ -166,8 +167,15 @@ export const api = {
   logoutGithubOauth: (): Promise<GithubAuthStatus> => invoke("logout_github_oauth"),
   /** 在系统浏览器中打开 GitHub 设备授权验证页面。 */
   openGithubDeviceUrl: (): Promise<void> => invoke("open_github_device_url"),
-  /** 下载安装包到 %TEMP%/QuotaTray/Downloads，返回完整路径。 */
-  downloadUpdate: (): Promise<string> => invoke("download_update"),
+  /** 下载或加入同一安装包的后台任务；进度仅推给本次调用。 */
+  downloadUpdate: async (onProgress: (snapshot: DownloadProgress) => void): Promise<string> => {
+    const progress = new Channel<DownloadProgress>(onProgress);
+    try {
+      return await invoke("download_update", { progress });
+    } finally {
+      progress.onmessage = () => {};
+    }
+  },
   /** Android：下载 APK 写入系统文档选择器（SAF）返回的 content:// 位置。 */
   downloadUpdateToUri: (path: string): Promise<void> =>
     invoke("download_update_to_uri", { path }),

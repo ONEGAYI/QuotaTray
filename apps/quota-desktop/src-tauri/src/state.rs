@@ -829,6 +829,7 @@ pub struct AppState {
     /// 更新检测的展示状态（版本信息/上次检测/错误）；
     /// 节流判定权威源是 settings.update_last_check（磁盘），此处为展示镜像。
     pub update_ctl: RwLock<UpdateCtlState>,
+    pub(crate) installer_downloads: crate::update_download::InstallerDownloads,
     /// GitHub OAuth Device Flow 在途授权会话控制器（更新检测提额用）。
     pub github_auth: crate::github_auth_ctl::GithubAuthCtl,
     /// 上次峰谷检测时全部启用条目的判定快照（条目 id → 峰/谷）。
@@ -1209,6 +1210,7 @@ impl AppState {
                 last_check,
                 ..Default::default()
             }),
+            installer_downloads: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: RwLock::new(HashMap::new()),
             history: Mutex::new(history),
@@ -1401,6 +1403,7 @@ mod tests {
             message_center: Default::default(),
             resolved_theme: RwLock::new(false),
             update_ctl: RwLock::new(crate::update_ctl::UpdateCtlState::default()),
+            installer_downloads: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: RwLock::new(HashMap::new()),
             catalog: RwLock::new(catalog),
