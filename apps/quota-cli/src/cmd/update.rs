@@ -106,13 +106,13 @@ fn format_bytes(value: u64) -> String {
 /// 复用持久化 GitHub 登录态与 ETag 缓存执行托管更新检测（显式 `quota update` 与启动自动更新提示共用）。
 ///
 /// 仅当磁盘存在未标记失效的 `github_auth.json` 时按需打开 `vault`（失败平滑降级匿名，
-/// 避免未登录用户或启动提示钩子无谓触碰系统凭据库），其余解密、ETag、
-/// 401 匿名补查与失效复核、缓存同步
-/// 统一委托给 [`quota_core::update::check_update_managed`]。
+/// 避免未登录用户或启动提示钩子无谓触碰系统凭据库）。解密、ETag、匿名补查
+/// 和授权复核由 core 处理。启动提示传入总截止时间，手动检查使用各通道超时。
 pub async fn check_update_with_state(
     direct: &dyn HttpClient,
     proxied: Option<&dyn HttpClient>,
     ctx: &Ctx,
+    deadline: Option<tokio::time::Instant>,
 ) -> ManagedCheckReport {
     let data_root = ctx.data_root();
     let needs_vault = matches!(
@@ -124,13 +124,14 @@ pub async fn check_update_with_state(
     } else {
         None
     };
-    update::check_update_managed(
+    update::check_update_managed_with_deadline(
         &data_root,
         vault.as_ref(),
         direct,
         proxied,
         VERSION,
         ctx.update_selector(),
+        deadline,
     )
     .await
 }
@@ -189,7 +190,7 @@ async fn run_with_io(
     err: &mut dyn Write,
 ) -> i32 {
     let lang = ctx.lang;
-    let checked = check_update_with_state(direct, proxied, ctx).await;
+    let checked = check_update_with_state(direct, proxied, ctx, None).await;
     if checked.auth_invalidated {
         let _ = writeln!(err, "{}", t(lang, T::UpdateAuthInvalidated));
     }
@@ -1843,7 +1844,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = Ctx::with_store(dir.join("config.json"), Arc::new(PanicStore));
-        let report = check_update_with_state(&release_http(), None, &ctx).await;
+        let report = check_update_with_state(&release_http(), None, &ctx, None).await;
         assert!(matches!(report.result, Ok(UpdateStatus::Available { .. })));
         assert!(!report.auth_invalidated);
         assert!(!report.used_valid_auth);

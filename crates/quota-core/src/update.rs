@@ -20,6 +20,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::github_auth::{GithubTokenVerdict, verify_github_token};
 use crate::http::{HttpClient, HttpError, HttpRequest, ReqwestHttpClient, redact};
 use crate::vault::Vault;
 
@@ -761,9 +762,19 @@ pub async fn check_update_with_options(
     selector: AssetSelector,
     opts: CheckUpdateOptions<'_>,
 ) -> CheckUpdateReport {
-    check_update_conditional(direct, proxied, current, selector, opts)
+    check_update_conditional(direct, proxied, current, selector, opts, None)
         .await
         .0
+}
+
+async fn before_deadline<F: std::future::Future>(
+    deadline: Option<tokio::time::Instant>,
+    task: F,
+) -> Option<F::Output> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, task).await.ok(),
+        None => Some(task.await),
+    }
 }
 
 /// 同时返回更新请求是否使用了授权（匿名回退时为 false），与令牌是否失效分开。
@@ -773,36 +784,33 @@ async fn check_update_conditional(
     current: &str,
     selector: AssetSelector,
     opts: CheckUpdateOptions<'_>,
+    deadline: Option<tokio::time::Instant>,
 ) -> (CheckUpdateReport, bool) {
     let auth_token = opts.auth_token.map(str::trim).filter(|s| !s.is_empty());
     let if_none_match = opts.if_none_match.map(str::trim).filter(|s| !s.is_empty());
-    let (mut result, used_valid_auth, auth_invalidated) = match run_dual_conditional(
-        direct,
-        proxied,
-        current,
-        selector,
-        auth_token,
-        if_none_match,
-    )
-    .await
-    {
-        DualAttempt::Ok(outcome) => (Ok(*outcome), auth_token.is_some(), false),
-        DualAttempt::Err(err) => (Err(err), auth_token.is_some(), false),
-        DualAttempt::Unauthorized(channel) => {
+    let get_release = |token| {
+        before_deadline(
+            deadline,
+            run_dual_conditional(direct, proxied, current, selector, token, if_none_match),
+        )
+    };
+    let (mut result, used_valid_auth, auth_invalidated) = match get_release(auth_token).await {
+        None => (Err(HttpError::Timeout.into()), auth_token.is_some(), false),
+        Some(DualAttempt::Ok(outcome)) => (Ok(*outcome), auth_token.is_some(), false),
+        Some(DualAttempt::Err(err)) => (Err(err), auth_token.is_some(), false),
+        Some(DualAttempt::Unauthorized(channel)) => {
             let token = auth_token.expect("只有携带令牌的请求才会进入复核");
             // 两项互不依赖，并行避免复核增加一轮串行超时。各项内部仍直连优先。
             let (anonymous, verification) = tokio::join!(
                 biased;
-                run_dual_conditional(direct, proxied, current, selector, None, if_none_match),
-                crate::github_auth::fetch_github_login(direct, proxied, token),
+                get_release(None),
+                before_deadline(deadline, verify_github_token(direct, proxied, token)),
             );
-            let (verdict, confirmed) = match verification {
-                Ok(_) => ("accepted", false),
-                Err(crate::github_auth::GithubAuthError::HttpStatus {
-                    status: 401,
-                    detail: Some(message),
-                }) if message == "Bad credentials" => ("rejected", true),
-                _ => ("unconfirmed", false),
+            let verdict = verification.unwrap_or(GithubTokenVerdict::Unconfirmed);
+            let label = match verdict {
+                GithubTokenVerdict::Accepted => "accepted",
+                GithubTokenVerdict::Rejected => "rejected",
+                GithubTokenVerdict::Unconfirmed => "unconfirmed",
             };
             // 只记录分类，不记录响应、用户名或凭据。
             crate::qt_event!(info, "github_auth_recheck", {
@@ -810,14 +818,15 @@ async fn check_update_conditional(
                     UpdateChannel::Direct => "direct",
                     UpdateChannel::Proxied => "proxied",
                 },
-                "verdict": verdict,
+                "verdict": label,
             });
             let result = match anonymous {
-                DualAttempt::Ok(outcome) => Ok(*outcome),
-                DualAttempt::Err(err) => Err(err),
-                DualAttempt::Unauthorized(_) => unreachable!("匿名请求不携带令牌"),
+                Some(DualAttempt::Ok(outcome)) => Ok(*outcome),
+                Some(DualAttempt::Err(err)) => Err(err),
+                Some(DualAttempt::Unauthorized(_)) => unreachable!("匿名请求不携带令牌"),
+                None => Err(HttpError::Timeout.into()),
             };
-            (result, false, confirmed)
+            (result, false, verdict == GithubTokenVerdict::Rejected)
         }
     };
     if let Ok(outcome) = &mut result {
@@ -848,6 +857,22 @@ pub async fn check_update_managed(
     proxied: Option<&dyn HttpClient>,
     current: &str,
     selector: AssetSelector,
+) -> ManagedCheckReport {
+    check_update_managed_with_deadline(data_root, vault, direct, proxied, current, selector, None)
+        .await
+}
+
+/// 对有总时限的调用方（如 CLI 启动提示），两个网络分支各自遵守同一截止时间。
+/// 复核到期按未确认处理，不会丢弃已经完成的匿名更新结果及其 ETag。
+/// 传入 `None` 时只使用 HTTP 客户端自己的超时。
+pub async fn check_update_managed_with_deadline(
+    data_root: &Path,
+    vault: Option<&Vault>,
+    direct: &dyn HttpClient,
+    proxied: Option<&dyn HttpClient>,
+    current: &str,
+    selector: AssetSelector,
+    deadline: Option<tokio::time::Instant>,
 ) -> ManagedCheckReport {
     let mut decrypt_invalidated = false;
     let mut used_token_enc: Option<String> = None;
@@ -897,7 +922,7 @@ pub async fn check_update_managed(
             auth_token: decrypted_token.as_deref().map(String::as_str),
             if_none_match: cached.as_ref().map(|c| c.etag.as_str()),
         };
-        check_update_conditional(direct, proxied, current, selector, opts).await
+        check_update_conditional(direct, proxied, current, selector, opts, deadline).await
     };
     drop(decrypted_token);
 
@@ -2377,7 +2402,7 @@ mod tests {
             },
             rejected_github_token(),
         ]);
-        let proxied = HeaderMockHttp::new(vec![rejected_github_token()]);
+        let proxied = HeaderMockHttp::new(vec![HeaderMockResp::NetworkFail]);
 
         let report = check_update_with_options(
             &direct,
@@ -2398,11 +2423,9 @@ mod tests {
         assert!(outcome.auth_invalidated);
         assert_eq!(outcome.status, ConditionalUpdateStatus::NotModified);
         assert_eq!(outcome.channel, UpdateChannel::Direct);
-        let proxy_reqs = proxied.captured_requests();
-        assert_eq!(proxy_reqs.len(), 1);
-        assert_eq!(
-            proxy_reqs[0].url, "https://api.github.com/user",
-            "匿名直连已成功，只有账户复核可尝试代理"
+        assert!(
+            proxied.captured_requests().is_empty(),
+            "直连已经明确拒绝凭据，不应让代理覆盖这个结论"
         );
 
         let reqs = direct.captured_requests();
@@ -2737,6 +2760,14 @@ mod tests {
                 },
             ),
             (
+                "gateway error description",
+                HeaderMockResp::Ok {
+                    status: 401,
+                    body: r#"{"message":"Proxy authentication required","error_description":"Bad credentials"}"#.into(),
+                    headers: vec![],
+                },
+            ),
+            (
                 "rate limit",
                 HeaderMockResp::Ok {
                     status: 429,
@@ -2811,6 +2842,75 @@ mod tests {
                     .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cli_deadline_keeps_a_completed_release_when_verification_stalls() {
+        struct SlowProbeHttp(HeaderMockHttp);
+
+        #[async_trait]
+        impl HttpClient for SlowProbeHttp {
+            async fn execute(
+                &self,
+                req: HttpRequest,
+            ) -> Result<crate::http::HttpResponse, HttpError> {
+                self.execute_with_headers(req).await.map(|r| r.response)
+            }
+
+            async fn execute_with_headers(
+                &self,
+                req: HttpRequest,
+            ) -> Result<crate::http::HttpResponseWithHeaders, HttpError> {
+                if req.url == "https://api.github.com/user" {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    return Err(HttpError::Timeout);
+                }
+                if req
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+                {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                self.0.execute_with_headers(req).await
+            }
+        }
+
+        let dir = crate::provider::testing::TempHome::with_files(&[]);
+        let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+        let saved =
+            crate::github_auth::save_github_auth(dir.path(), &vault, "gho_mock_token", None)
+                .unwrap();
+        let http = SlowProbeHttp(HeaderMockHttp::new(vec![
+            rejected_github_token(),
+            HeaderMockResp::Ok {
+                status: 200,
+                body: RELEASE_JSON.into(),
+                headers: vec![("ETag".into(), "\"cached-release\"".into())],
+            },
+        ]));
+        let start = tokio::time::Instant::now();
+        let budget = Duration::from_secs(5);
+        let checked = check_update_managed_with_deadline(
+            dir.path(),
+            Some(&vault),
+            &http,
+            None,
+            "0.1.0",
+            X64_SETUP,
+            Some(start + budget),
+        )
+        .await;
+        assert!(start.elapsed() <= budget);
+        assert!(
+            matches!(checked.result, Ok(UpdateStatus::Available { version, .. }) if version == "0.2.0")
+        );
+        assert!(!checked.auth_invalidated);
+        assert!(crate::github_auth::load_github_auth(dir.path()).unwrap() == Some(saved));
+        assert_eq!(
+            load_update_etag_cache(dir.path()).unwrap().etag,
+            "\"cached-release\""
+        );
     }
 
     #[tokio::test]

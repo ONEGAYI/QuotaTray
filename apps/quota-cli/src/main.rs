@@ -747,8 +747,7 @@ async fn auto_update_hint(ctx: &Ctx) {
     // 与 `quota update` 子命令同口径：代理端口读 settings.json（GUI
     // 设置页写入），保证两入口对 GitHub 的出口一致
     let proxy = update::proxy_url_of(prefs.update_proxy_port);
-    // 双通道预算：配了代理时直连/代理各 2s（串行最坏 4s < 外层 5s）；
-    // 未配置维持单通道 4s 不变
+    // 单轮直连/代理各 2s，未配置代理则 4s；所有网络步骤共享 5s 截止时间。
     let per_channel = if proxy.is_some() {
         std::time::Duration::from_secs(2)
     } else {
@@ -759,19 +758,15 @@ async fn auto_update_hint(ctx: &Ctx) {
         return;
     };
     let (direct, proxied) = clients.as_dyn();
-    let checked = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        cmd::update::check_update_with_state(direct, proxied, ctx),
-    )
-    .await;
+    // 把期限传到两个网络分支，复核到期不丢弃已经获取的更新结果。
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let checked = cmd::update::check_update_with_state(direct, proxied, ctx, Some(deadline)).await;
     let _ = settings_io::write_last_check(&ctx.config_path, now);
-    if let Ok(checked) = checked {
-        if checked.auth_invalidated {
-            eprintln!("{}", t(ctx.lang, T::UpdateAuthInvalidated));
-        }
-        if let Ok(update::UpdateStatus::Available { version, .. }) = checked.result {
-            eprintln!("{}", texts::update_hint_available(ctx.lang, &version));
-        }
+    if checked.auth_invalidated {
+        eprintln!("{}", t(ctx.lang, T::UpdateAuthInvalidated));
+    }
+    if let Ok(update::UpdateStatus::Available { version, .. }) = checked.result {
+        eprintln!("{}", texts::update_hint_available(ctx.lang, &version));
     }
 }
 
