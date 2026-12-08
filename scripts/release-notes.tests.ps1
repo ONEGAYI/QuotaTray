@@ -107,7 +107,8 @@ try {
     # 契约：三段固定文本与 release 技能正文逐字一致（技能红线：不得缩写、
     # 改写、凭记忆复述）——脚本常量是复述位，本组断言锁死漂移。
     # SKILL.md 无 BOM，PS5.1 下必须显式 UTF8 读取（package.tests.ps1 同款坑）
-    $skillText = Get-Content -LiteralPath $skillFile -Raw -Encoding UTF8
+    # 按行读取再用 LF 连接，避免 Windows 检出时正则把行尾的 CR 算入声明正文。
+    $skillText = (Get-Content -LiteralPath $skillFile -Encoding UTF8) -join "`n"
     $portableExpected = [regex]::Match($skillText, '(?m)^> ⚠️ \*\*便携版安全提示\*\*：.*$').Value
     $arm64Expected = [regex]::Match($skillText, '(?m)^> 🧪 \*\*ARM64 预览版\*\*：.*$').Value
     $androidExpected = [regex]::Match($skillText, '(?m)^> 🧪 \*\*Android 预览版\*\*：.*$').Value
