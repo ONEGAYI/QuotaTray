@@ -508,11 +508,7 @@ async fn fetch_github_login_single(
     http: &dyn HttpClient,
     access_token: &str,
 ) -> Result<Option<String>, GithubAuthError> {
-    let req = HttpRequest::get(GITHUB_USER_URL)
-        .header("User-Agent", &format!("QuotaTray/{VERSION}"))
-        .header("Accept", "application/vnd.github+json")
-        .bearer(access_token)
-        .with_declared_secret(access_token);
+    let req = github_user_request(access_token);
     let resp = http.execute(req.clone()).await?;
     if !resp.is_success() {
         return Err(GithubAuthError::HttpStatus {
@@ -533,6 +529,62 @@ async fn fetch_github_login_single(
         .login
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GithubTokenVerdict {
+    Accepted,
+    Rejected,
+    Unconfirmed,
+}
+
+/// 复核令牌与获取用户名的容错策略不同：明确结论不再尝试另一通道。
+pub(crate) async fn verify_github_token(
+    direct: &dyn HttpClient,
+    proxied: Option<&dyn HttpClient>,
+    token: &str,
+) -> GithubTokenVerdict {
+    let verdict = verify_github_token_single(direct, token).await;
+    match (verdict, proxied) {
+        (GithubTokenVerdict::Unconfirmed, Some(proxy)) => {
+            verify_github_token_single(proxy, token).await
+        }
+        _ => verdict,
+    }
+}
+
+async fn verify_github_token_single(http: &dyn HttpClient, token: &str) -> GithubTokenVerdict {
+    let Ok(response) = http.execute(github_user_request(token)).await else {
+        return GithubTokenVerdict::Unconfirmed;
+    };
+    if !matches!(response.status, 200 | 401) {
+        return GithubTokenVerdict::Unconfirmed;
+    }
+    let Ok(body) = serde_json::from_str::<serde_json::Value>(&response.body) else {
+        return GithubTokenVerdict::Unconfirmed;
+    };
+    match response.status {
+        200 if body
+            .get("login")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty()) =>
+        {
+            GithubTokenVerdict::Accepted
+        }
+        // GitHub REST 错误使用 message；其他面向展示的错误字段不能作为作废凭据的依据。
+        401 if body.get("message").and_then(|v| v.as_str()) == Some("Bad credentials") => {
+            GithubTokenVerdict::Rejected
+        }
+        _ => GithubTokenVerdict::Unconfirmed,
+    }
+}
+
+fn github_user_request(token: &str) -> HttpRequest {
+    HttpRequest::get(GITHUB_USER_URL)
+        .header("User-Agent", &format!("QuotaTray/{VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .bearer(token)
+        .with_declared_secret(token)
 }
 
 fn github_oauth_post(url: &str, body: String) -> HttpRequest {
