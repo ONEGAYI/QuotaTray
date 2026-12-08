@@ -14,14 +14,14 @@ use std::time::Duration;
 
 use quota_core::http::HttpClient;
 
+#[cfg(target_os = "android")]
+use quota_core::update::DownloadProgressReporter;
 use quota_core::update::{
-    self, AssetDownloader, DownloadProgress, DownloadProgressReporter, ReqwestAssetDownloader,
-    UpdateStatus, VERSION, is_stale_installer,
+    self, AssetDownloader, DownloadProgress, ReqwestAssetDownloader, UpdateStatus, VERSION,
+    is_stale_installer,
 };
 use serde::Serialize;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-use tauri::Manager;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::i18n::Lang;
 use crate::state::{AppState, now_ms};
@@ -135,7 +135,8 @@ fn carry_downloaded(
     }
 }
 
-/// 前端监听的安装包下载进度事件。
+/// Android SAF 下载进度事件。桌面端将进度经手动请求的专用通道返回。
+#[cfg(target_os = "android")]
 pub const DOWNLOAD_PROGRESS_EVENT: &str = "update-download-progress";
 /// 消息中心系统通知渠道 id（Android，`setup_surfaces` 创建、发射点引用）。
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -282,11 +283,13 @@ fn error_detail(e: &update::UpdateError) -> Option<String> {
     }
 }
 
-/// 下载进度 → 前端事件的桥（桌面落盘下载与 Android SAF 写入共用）。
+/// Android SAF 下载进度 → 前端事件的桥。
+#[cfg(target_os = "android")]
 pub(crate) struct TauriProgressReporter<'a> {
     pub(crate) app: &'a AppHandle,
 }
 
+#[cfg(target_os = "android")]
 impl DownloadProgressReporter for TauriProgressReporter<'_> {
     fn report(&self, progress: DownloadProgress) {
         // 窗口未打开或退出途中没有监听者都不应中断下载。
@@ -356,10 +359,6 @@ pub async fn run_check(
     proxied: Option<&dyn HttpClient>,
 ) -> RunCheckOutcome {
     let now = now_ms();
-    let prev = state.update_ctl.read().unwrap().clone();
-    let prev_downloaded = prev.downloaded.clone();
-    let prev_ready_notified = prev.ready_notified.clone();
-    let prev_available_notified = prev.available_notified.clone();
     // 资产选择按架构 × 运行形态分流，绝不跨形态回退。
     let selector =
         update::AssetSelector::for_runtime(update::arch_label(), state.mode.is_portable());
@@ -376,52 +375,16 @@ pub async fn run_check(
 
     let mut inner = match report.result {
         Ok(status) => map_update_status_to_state(now, status),
-        // 检测失败保留已下载记录：网络故障不应丢状态（成功路径在下方
-        // 统一按资产名重判）。主文案用 Display（简短），限流等原因
-        // detail 单独携带——前端主文字不变，悬停展示完整信息。
+        // 主文案用 Display（简短），限流等原因 detail 单独携带。
         Err(e) => UpdateCtlState {
             last_check: Some(now),
             info: None,
             last_error: Some(e.to_string()),
             last_error_detail: error_detail(&e),
             last_error_rate_limited: e.is_rate_limited(),
-            downloaded: prev_downloaded.clone(),
-            // 检测失败沿用旧广播状态（已提醒过的不重复提醒）
-            ready_notified: prev_ready_notified.clone(),
-            available_notified: prev_available_notified.clone(),
+            ..Default::default()
         },
     };
-    if inner.last_error.is_none() {
-        inner.downloaded = carry_downloaded(prev_downloaded, inner.info.as_ref());
-        // 就绪广播状态跟随已下载记录：同资产保留（不重复广播），
-        // 记录失效（换版本/已最新）则一并清空
-        inner.ready_notified = match (&inner.downloaded, &prev_ready_notified) {
-            (Some(d), Some(n)) if n == &d.asset_name => Some(n.clone()),
-            _ => None,
-        };
-        // 「发现新版本」广播登记跟随 available：同版本保留（进更新页
-        // 反复检测不重复打扰），换版本/已最新则失效
-        inner.available_notified = inner
-            .info
-            .as_ref()
-            .and_then(|i| prev_available_notified.filter(|n| n == &i.version));
-        // 探测恢复：已下载记录为空但下载目录存在同名资产文件（应用重启
-        // 后内存态丢失、安装失败/稍后安装后重开的场景）——磁盘文件即
-        // 状态，恢复记录免重新下载；就绪广播由 post_check 统一判定
-        if inner.downloaded.is_none()
-            && let Some(name) = inner
-                .info
-                .as_ref()
-                .and_then(|i| i.asset_name.as_deref())
-                .filter(|n| validate_asset_name(n))
-                .filter(|n| installer_dir().join(n).is_file())
-        {
-            inner.downloaded = Some(DownloadedInstaller {
-                path: installer_dir().join(name).to_string_lossy().into_owned(),
-                asset_name: name.to_string(),
-            });
-        }
-    }
 
     // 与关闭窗口等设置写入串行，避免用旧快照覆盖刚保存的几何。
     if let Err(e) = state
@@ -432,7 +395,47 @@ pub async fn run_check(
     {
         eprintln!("更新检测时间戳写入失败：{e}");
     }
-    *state.update_ctl.write().unwrap() = inner.clone();
+
+    // 按写回时的状态归并：检测等待网络期间，下载可能已经完成。
+    let mut current = state.update_ctl.write().unwrap();
+    if inner.last_error.is_none() {
+        inner.downloaded = carry_downloaded(current.downloaded.clone(), inner.info.as_ref());
+        // 就绪广播状态跟随已下载记录：同资产保留（不重复广播），
+        // 记录失效（换版本/已最新）则一并清空
+        inner.ready_notified = match (&inner.downloaded, &current.ready_notified) {
+            (Some(d), Some(n)) if n == &d.asset_name => Some(n.clone()),
+            _ => None,
+        };
+        // 「发现新版本」广播登记跟随 available：同版本保留（进更新页
+        // 反复检测不重复打扰），换版本/已最新则失效
+        inner.available_notified = inner
+            .info
+            .as_ref()
+            .and_then(|i| {
+                current
+                    .available_notified
+                    .as_ref()
+                    .filter(|n| *n == &i.version)
+            })
+            .cloned();
+        // 探测恢复：已下载记录为空但下载目录存在同名资产文件（应用重启
+        // 后内存态丢失、安装失败/稍后安装后重开的场景）——磁盘文件即
+        // 状态，恢复记录免重新下载；就绪广播由 post_check 统一判定
+        inner.downloaded = inner.downloaded.or_else(|| {
+            inner
+                .info
+                .as_ref()?
+                .asset_name
+                .as_deref()
+                .and_then(cached_installer)
+        });
+    } else {
+        // 网络故障不应丢失已下载记录，也不重置广播登记。
+        inner.downloaded = current.downloaded.clone();
+        inner.ready_notified = current.ready_notified.clone();
+        inner.available_notified = current.available_notified.clone();
+    }
+    *current = inner.clone();
     RunCheckOutcome {
         state: inner,
         auth_invalidated: report.auth_invalidated,
@@ -440,12 +443,13 @@ pub async fn run_check(
     }
 }
 
-/// 下载安装包（进度推送给前端）并落盘记录，返回完整路径。
+/// 下载安装包并落盘；已在下载同一资产时，订阅其进度和结果。
 /// 前提：状态表里已有「可下载的新版本」（先检测后下载）。
 pub async fn download_installer(
     app: &AppHandle,
     state: &AppState,
     lang: Lang,
+    on_progress: impl Fn(DownloadProgress) + Send,
 ) -> Result<String, String> {
     let info = state.update_ctl.read().unwrap().info.clone();
     let Some(info) = info else {
@@ -454,18 +458,37 @@ pub async fn download_installer(
     let Some(url) = info.asset_url else {
         return Err(lang.err_update_no_asset());
     };
-    let reporter = TauriProgressReporter { app };
-    let downloader = ReqwestAssetDownloader::try_with_proxy(proxy_url(state).as_deref())
-        .map_err(|e| lang.err_update_client(&e))?;
-    let bytes = downloader
-        .download_with_progress(&url, &reporter)
-        .await
-        .map_err(|e| lang.err_update_download(&e))?;
-    // asset_name 与 asset_url 同源（downloadable 判定），None 属防御分支
     let Some(name) = info.asset_name else {
         return Err(lang.err_update_no_asset());
     };
-    save_installer(state, &name, &bytes, lang)
+    if !validate_asset_name(&name) {
+        return Err(lang.err_update_bad_asset());
+    }
+    let app = app.clone();
+    state
+        .installer_downloads
+        .request(
+            name.clone(),
+            lang,
+            on_progress,
+            move |reporter| async move {
+                let state = app.state::<AppState>();
+                // 点击时后台可能刚完成、任务已回收，但前端尚未来得及更新按钮。
+                // 在任务内部检查落盘结果，避免跨过任务回收边界时重复请求。
+                if let Some(cached) = cached_installer(&name) {
+                    return Ok(record_downloaded(&state, cached));
+                }
+                let downloader =
+                    ReqwestAssetDownloader::try_with_proxy(proxy_url(&state).as_deref())
+                        .map_err(|e| lang.err_update_client(&e))?;
+                let bytes = downloader
+                    .download_with_progress(&url, reporter.as_ref())
+                    .await
+                    .map_err(|e| lang.err_update_download(&e))?;
+                save_installer(&state, &name, &bytes, lang)
+            },
+        )
+        .await
 }
 
 /// release 资产名写入侧校验：必须是纯文件名（不含路径分隔符/盘符
@@ -478,6 +501,37 @@ pub(crate) fn validate_asset_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains(['/', '\\', ':'])
         && (lower.ends_with(".exe") || lower.ends_with(".zip") || lower.ends_with(".apk"))
+}
+
+fn installer_dir_is_link(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+fn cached_installer(name: &str) -> Option<DownloadedInstaller> {
+    let dir = installer_dir();
+    if !validate_asset_name(name) || installer_dir_is_link(&dir) {
+        return None;
+    }
+    let path = dir.join(name);
+    path.is_file().then(|| DownloadedInstaller {
+        path: path.to_string_lossy().into_owned(),
+        asset_name: name.to_string(),
+    })
+}
+
+fn record_downloaded(state: &AppState, downloaded: DownloadedInstaller) -> String {
+    let path = downloaded.path.clone();
+    let mut inner = state.update_ctl.write().unwrap();
+    // 另一轮检测可能已选中新版本；旧任务仍返回自己的结果，但不能占用新安装入口。
+    if inner
+        .info
+        .as_ref()
+        .and_then(|info| info.asset_name.as_deref())
+        == Some(downloaded.asset_name.as_str())
+    {
+        inner.downloaded = Some(downloaded);
+    }
+    path
 }
 
 /// 安装包字节落盘到 [`installer_dir`]（原子写）并记录进状态表。
@@ -494,17 +548,18 @@ fn save_installer(
     std::fs::create_dir_all(&dir).map_err(|e| lang.err_update_mkdir(&e))?;
     // 纵深防御：%TEMP% 为用户态任意进程可写区，目录若被预置为指向
     // 他处的 symlink/junction，写入会跟随逃逸——检测到即拒绝
-    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+    if installer_dir_is_link(&dir) {
         return Err(lang.err_update_unsafe_dir());
     }
     let path = dir.join(name);
     update::write_atomic_bytes(&path, bytes).map_err(|e| lang.err_update_save(&e))?;
-    let path_str = path.to_string_lossy().into_owned();
-    state.update_ctl.write().unwrap().downloaded = Some(DownloadedInstaller {
-        path: path_str.clone(),
-        asset_name: name.to_string(),
-    });
-    Ok(path_str)
+    Ok(record_downloaded(
+        state,
+        DownloadedInstaller {
+            path: path.to_string_lossy().into_owned(),
+            asset_name: name.to_string(),
+        },
+    ))
 }
 
 /// 安装包路径防御校验：必须直接位于下载目录内且为 `.exe`。路径由后端
@@ -676,7 +731,7 @@ pub fn post_check(app: &AppHandle, state: &AppState) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
         let lang = Lang::parse(&state.settings.read().unwrap().language);
-        if let Err(e) = download_installer(&app, &state, lang).await {
+        if let Err(e) = download_installer(&app, &state, lang, |_| {}).await {
             // 自动下载失败静默（与自动检测同口径）：下个检测周期重试，
             // 手动入口（设置页）不受影响
             eprintln!("自动下载更新包失败：{e}");
@@ -773,6 +828,7 @@ mod tests {
             message_center: Default::default(),
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(UpdateCtlState::default()),
+            installer_downloads: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: std::sync::RwLock::new(HashMap::new()),
             catalog: std::sync::RwLock::new(catalog),
@@ -953,7 +1009,20 @@ mod tests {
             "时间戳真实落盘"
         );
 
-        // 预置已下载记录：检测失败（网络）→ 保留
+        // 等待检测网络请求时下载正好完成；检测失败仍须保留新记录。
+        #[derive(Default)]
+        struct PausedCheck {
+            entered: tokio::sync::Notify,
+            finished: tokio::sync::Notify,
+        }
+        #[async_trait]
+        impl HttpClient for PausedCheck {
+            async fn execute(&self, _req: HttpRequest) -> Result<HttpResponse, HttpError> {
+                self.entered.notify_one();
+                self.finished.notified().await;
+                Err(HttpError::Timeout)
+            }
+        }
         let downloaded = DownloadedInstaller {
             path: installer_dir()
                 .join("setup.exe")
@@ -961,9 +1030,17 @@ mod tests {
                 .into_owned(),
             asset_name: "setup.exe".into(),
         };
-        state.update_ctl.write().unwrap().downloaded = Some(downloaded.clone());
-        let http = RouteHttp { routes: vec![] };
-        let inner = run_check(&state, &http, None).await.state;
+        let http = PausedCheck::default();
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(run_check(&state, &http, None), async {
+                http.entered.notified().await;
+                state.update_ctl.write().unwrap().downloaded = Some(downloaded.clone());
+                http.finished.notify_one();
+            })
+        })
+        .await
+        .expect("检测和下载应独立完成");
+        let inner = outcome.state;
         assert!(
             inner.last_error.is_some(),
             "网络失败进 last_error 而非 panic"
@@ -1229,6 +1306,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let state = sandbox_state(&dir);
         let name = format!("qt-test-{}.exe", std::process::id());
+        state.update_ctl.write().unwrap().info = Some(AvailableInfo {
+            version: "9.9.9".into(),
+            html_url: "u".into(),
+            notes: None,
+            asset_name: Some(name.clone()),
+            asset_size: Some(5),
+            downloadable: true,
+            asset_url: Some("https://x/s".into()),
+        });
         let path = save_installer(&state, &name, b"hello", Lang::Zh).unwrap();
         let expected = installer_dir().join(&name);
         assert_eq!(PathBuf::from(&path), expected, "落盘到下载目录");
@@ -1236,6 +1322,11 @@ mod tests {
         let d = state.update_ctl.read().unwrap().downloaded.clone().unwrap();
         assert_eq!(d.path, path);
         assert_eq!(d.asset_name, name);
+        assert_eq!(
+            cached_installer(&name),
+            Some(d),
+            "任务结束后仍可复用同一文件"
+        );
         std::fs::remove_file(&expected).ok();
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -27,7 +27,7 @@ tauri-plugin-notification = "2" # 更新就绪系统通知（主窗不可见时�
 serde = { workspace = true }
 serde_json = { workspace = true }
 url = { workspace = true } # 代理主机 sanitize 的 URL 预检（第 2 轮 review 加固）
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["sync"] }
 dirs = { workspace = true }
 log = { workspace = true }        # 迁移降级告警经 log facade 进 JSONL 滚动日志；装配经 core 的 flexi-logging feature
 # 桌面端私有依赖（不动 workspace 根共享段）：

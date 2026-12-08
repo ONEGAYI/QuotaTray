@@ -354,13 +354,14 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   }, [open, qc]);
 
   useEffect(() => {
+    if (!mobile) return;
     const unlisten = listen<DownloadProgress>("update-download-progress", (event) => {
       setDownloadProgress(event.payload);
     });
     return () => {
       void unlisten.then((fn) => fn());
     };
-  }, []);
+  }, [mobile]);
 
   const save = useMutation({
     networkMode: "always",
@@ -383,7 +384,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   });
 
   const download = useMutation({
-    mutationFn: api.downloadUpdate,
+    mutationFn: () => api.downloadUpdate(setDownloadProgress),
     // 已下载路径由后端状态表记录，失效缓存即刷新出「立即安装」入口
     onSuccess: () => void qc.invalidateQueries({ queryKey: ["update-state"] }),
   });
@@ -1025,7 +1026,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                       return;
                     }
                     setDownloadProgress(
-                      updateAction === "download"
+                      mobile && updateAction === "download"
                         ? {
                             downloaded_bytes: 0,
                             total_bytes: available?.asset_size ?? null,

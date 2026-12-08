@@ -101,6 +101,7 @@ QuotaTray/
         │   │   ├── providerIcon.ts                        # Provider 图标映射
         │   │   ├── providerPricing.test.ts                # 定价镜像测试
         │   │   ├── providerPricing.ts                     # 前端定价解析镜像
+        │   │   ├── SettingsDialog.download.test.tsx       # 更新下载进度交互测试
         │   │   ├── SettingsDialog.test.tsx                # 目录设置区块渲染测试
         │   │   ├── SettingsDialog.tsx                     # 跨端设置页
         │   │   ├── settingsView.test.ts                   # 设置视图测试
@@ -192,6 +193,7 @@ QuotaTray/
         │   │   ├── tray.rs                 # 托盘菜单与图标
         │   │   ├── tray_mobile.rs          # 移动托盘空实现
         │   │   ├── update_ctl.rs           # 更新检测控制
+        │   │   ├── update_download.rs      # 合并安装包并发下载
         │   │   ├── webview_memory.rs       # 悬停窗显隐与内存策略
         │   │   └── window_geometry.rs      # 主窗本机几何与多屏恢复纯函数
         │   ├── tauri.android.conf.json # Android Tauri配置
