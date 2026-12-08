@@ -2,6 +2,20 @@
 
 本项目所有显著变更记录于此文件。格式基于 [Keep a CHANGELOG](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.22.2] - 2026-12-08
+
+本版本修复更新检查把一次认证失败误判为 GitHub 授权失效的问题。网络恢复后，尚未确认失效的授权会在下次检查中自动复用。
+
+### Bug 修复
+
+**更新检查不再因一次 401 作废 GitHub 授权**（桌面 / Android 预览版 / CLI，#187）
+
+- 版本接口返回 401 时，本次检查先改用匿名方式。只有 GitHub 账户接口明确拒绝原令牌，才提示重新登录
+- 复核遇到超时、限流或无法确认的响应时，保留原授权；临时匿名检查遇限流，也不会提示已登录用户重复登录
+- CLI 启动时的更新检查仍限时 5 秒。即使授权复核超时，已取得的新版本信息仍会显示，ETag 缓存也会保留
+
+> **升级提示**：如果旧版已显示「授权已失效」，升级后请在「设置 → 更新」重新登录一次，或运行 `quota update login`。当前已登录的用户无需重新授权。
+
 ## [0.22.1] - 2026-12-08
 
 本版本修复了 Windows 上手动刷新 Codex 等账户时，界面可能卡住并随后闪退的问题。
@@ -1114,6 +1128,7 @@
 - CLI 中 clap 内置的错误骨架文案（`error:` / `Usage:`）为库英文原文，无法翻译（生态限制）（#4）
 
 <!-- 变更链接 -->
+[0.22.2]: https://github.com/ONEGAYI/QuotaTray/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/ONEGAYI/QuotaTray/compare/v0.22.0...v0.22.1
 [0.22.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.21.2...v0.22.0
 [0.21.2]: https://github.com/ONEGAYI/QuotaTray/compare/v0.21.1...v0.21.2
