@@ -298,7 +298,7 @@ impl DownloadProgressReporter for TauriProgressReporter<'_> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunCheckOutcome {
     pub state: UpdateCtlState,
-    /// 本次检测过程中发现本机 GitHub 授权失效（解密失败或上游 401）并经 CAS 落盘标记；
+    /// 本次检测发现 GitHub 授权失效（解密失败或账户接口确认拒绝），且已落盘标记；
     /// 调用方据此向前端广播 `github-auth-changed`。
     pub auth_invalidated: bool,
     /// 本次是否命中 ETag `304 Not Modified`（仅内部观测/单测断言，不进 IPC DTO）。
@@ -346,7 +346,7 @@ fn map_update_status_to_state(now: u64, status: UpdateStatus) -> UpdateCtlState 
 }
 
 /// 执行一次检测（双通道客户端注入便于测试：直连优先、失败经代理重试，
-/// 凭据解密 / ETag 条件请求 / 401 CAS 标失效与缓存同步全部委托 core
+/// 凭据解密、ETag 条件请求、401 回退与复核、缓存同步全部委托 core
 /// [`update::check_update_managed`]）：更新状态表 + settings 节流时间戳落盘。
 /// 托盘重建与事件广播留给调用方（手动检测、调度任务与授权后触发各自掌控）。
 /// 检测失败（网络/解析）记入 `last_error` 而非中断——自动场景静默可查。
@@ -1768,9 +1768,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 契约：携带 GitHub token 收到 401 时自动回退匿名，且落盘标记 `invalid = true`
-    /// 并返回 `auth_invalidated = true`；即使匿名回退遇 403 限流也保留失效标记并置
-    /// `last_error_rate_limited = true`。
+    /// 契约：带令牌的检查遇 401 时匿名补查。账户接口确认拒绝才标记授权失效；
+    /// 匿名补查遇 403 限流时仍会报告失效，同时保留限流错误。
     #[tokio::test]
     async fn run_check_handles_401_invalidation_and_403_rate_limit() {
         let dir = std::env::temp_dir().join(format!(
@@ -1790,7 +1789,7 @@ mod tests {
         )
         .unwrap();
 
-        // 带 Authorization 返回 401，匿名回退返回 403 限流
+        // 更新接口及账户接口均拒绝同一令牌，匿名补查遇限流。
         let http = HeaderMockHttp::new(|req| {
             if req_header(req, "Authorization").is_some() {
                 Ok(quota_core::http::HttpResponseWithHeaders {
@@ -1814,7 +1813,13 @@ mod tests {
         });
 
         let outcome = run_check(&state, &http, None).await;
-        assert!(outcome.auth_invalidated, "401 必须上报 auth_invalidated");
+        assert!(outcome.auth_invalidated, "账户接口确认拒绝必须上报失效");
+        assert!(
+            http.captured()
+                .iter()
+                .any(|req| req.url == "https://api.github.com/user"
+                    && req_header(req, "Authorization").is_some())
+        );
         assert!(
             outcome.state.last_error_rate_limited,
             "匿名回退遇 403 限流必须置 last_error_rate_limited"
@@ -1903,7 +1908,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 契约：旧请求的 401 在途期间若并发重新登录覆盖了新 token，CAS 比对 `token_enc`
+    /// 契约：复核旧令牌时若并发重新登录覆盖了新 token，CAS 比对 `token_enc`
     /// 失配，不得误将新 token 标为失效，且 `auth_invalidated == false`（不向前端推黄条）。
     #[tokio::test]
     async fn run_check_401_does_not_invalidate_newer_concurrent_relogin_token() {
@@ -1929,8 +1934,8 @@ mod tests {
         let new_saved_hook = std::sync::Arc::clone(&new_saved);
 
         let http = HeaderMockHttp::new(move |req| {
-            if req_header(req, "Authorization").is_some() {
-                // 模拟 401 在途返回前，并发重新登录已经写下新凭据
+            if req.url == "https://api.github.com/user" {
+                // 账户接口返回之前，并发重新登录已经写下新凭据。
                 let saved = quota_core::github_auth::save_github_auth(
                     &dir_for_hook,
                     &new_vault,
@@ -1939,6 +1944,8 @@ mod tests {
                 )
                 .unwrap();
                 *new_saved_hook.lock().unwrap() = Some(saved.token_enc);
+            }
+            if req_header(req, "Authorization").is_some() {
                 Ok(quota_core::http::HttpResponseWithHeaders {
                     response: HttpResponse {
                         status: 401,

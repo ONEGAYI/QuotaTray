@@ -458,9 +458,8 @@ pub struct CheckUpdateOutcome {
 
 /// 条件更新检测完整报告。
 ///
-/// `auth_invalidated` 独立于 `result` 的成败：当携带的 GitHub token 收到 401
-/// 后会自动去掉凭据回退匿名双通道；即使匿名回退遇 403/网络错误，调用方
-/// 仍可通过本字段感知 token 已失效并立即持久化失效标记。
+/// `auth_invalidated` 表示 GitHub 账户接口复核后明确拒绝了令牌，
+/// 独立于匿名回退的成败。仅更新接口返回 401 不代表授权失效。
 #[derive(Debug)]
 pub struct CheckUpdateReport {
     pub result: Result<CheckUpdateOutcome, UpdateError>,
@@ -476,7 +475,7 @@ pub struct ManagedCheckReport {
     /// 本次检查是否命中 `304 Not Modified` 并由本地 ETag 缓存还原状态。
     pub not_modified: bool,
     /// 本次检查期间是否实际将磁盘持久化 GitHub 授权标记为失效
-    /// （401 或密文解密失败，经 CAS 校验磁盘记录未被并发重新登录替换）。
+    /// （GitHub 复核拒绝或密文解密失败，写回前核对同一份密文）。
     pub auth_invalidated: bool,
     /// 本次检查结束时是否仍以有效已登录态完成（匿名或本次已判定失效均为 `false`）。
     pub used_valid_auth: bool,
@@ -619,7 +618,7 @@ enum SingleAttempt {
 
 enum DualAttempt {
     Ok(Box<CheckUpdateOutcome>),
-    Unauthorized,
+    Unauthorized(UpdateChannel),
     Err(UpdateError),
 }
 
@@ -721,7 +720,7 @@ async fn run_dual_conditional(
             release_cache: single.release_cache,
             auth_invalidated: false,
         })),
-        SingleAttempt::Unauthorized => DualAttempt::Unauthorized,
+        SingleAttempt::Unauthorized => DualAttempt::Unauthorized(UpdateChannel::Direct),
         SingleAttempt::Err(direct_err) => match proxied {
             Some(proxy) => match check_update_single_conditional(
                 proxy,
@@ -739,7 +738,7 @@ async fn run_dual_conditional(
                     release_cache: single.release_cache,
                     auth_invalidated: false,
                 })),
-                SingleAttempt::Unauthorized => DualAttempt::Unauthorized,
+                SingleAttempt::Unauthorized => DualAttempt::Unauthorized(UpdateChannel::Proxied),
                 SingleAttempt::Err(proxy_err) => DualAttempt::Err(proxy_err),
             },
             None => DualAttempt::Err(direct_err),
@@ -750,9 +749,9 @@ async fn run_dual_conditional(
 /// 支持可选 GitHub Bearer Token、ETag 条件请求（`If-None-Match` / 304）与
 /// 401 自动回退匿名的双通道更新检测。
 ///
-/// - 携带 `auth_token` 收到 401 时立即去掉 `Authorization` 头，保留 `If-None-Match`，
-///   以匿名方式重走一次双通道；无论匿名回退成功还是失败，返回报告中的
-///   `auth_invalidated` 均为 `true`（成功时 `outcome.auth_invalidated` 同样为 `true`）。
+/// - 携带 `auth_token` 收到 401 时，保留 `If-None-Match` 并匿名补查一次。
+///   同时经 GitHub `/user` 复核同一令牌；只有明确的 401 Bad credentials
+///   才在报告中标记失效，复核不可用或未确认时由下次检查继续使用原令牌。
 /// - 命中 `304 Not Modified` 时返回 [`ConditionalUpdateStatus::NotModified`]，调用方可结合
 ///   本地 [`UpdateEtagCache::to_status`] 按当前版本与架构准确重算状态。
 pub async fn check_update_with_options(
@@ -762,9 +761,22 @@ pub async fn check_update_with_options(
     selector: AssetSelector,
     opts: CheckUpdateOptions<'_>,
 ) -> CheckUpdateReport {
+    check_update_conditional(direct, proxied, current, selector, opts)
+        .await
+        .0
+}
+
+/// 同时返回更新请求是否使用了授权（匿名回退时为 false），与令牌是否失效分开。
+async fn check_update_conditional(
+    direct: &dyn HttpClient,
+    proxied: Option<&dyn HttpClient>,
+    current: &str,
+    selector: AssetSelector,
+    opts: CheckUpdateOptions<'_>,
+) -> (CheckUpdateReport, bool) {
     let auth_token = opts.auth_token.map(str::trim).filter(|s| !s.is_empty());
     let if_none_match = opts.if_none_match.map(str::trim).filter(|s| !s.is_empty());
-    match run_dual_conditional(
+    let (mut result, used_valid_auth, auth_invalidated) = match run_dual_conditional(
         direct,
         proxied,
         current,
@@ -774,35 +786,50 @@ pub async fn check_update_with_options(
     )
     .await
     {
-        DualAttempt::Ok(outcome) => CheckUpdateReport {
-            result: Ok(*outcome),
-            auth_invalidated: false,
-        },
-        DualAttempt::Err(err) => CheckUpdateReport {
-            result: Err(err),
-            auth_invalidated: false,
-        },
-        DualAttempt::Unauthorized => {
-            match run_dual_conditional(direct, proxied, current, selector, None, if_none_match)
-                .await
-            {
-                DualAttempt::Ok(mut outcome) => {
-                    outcome.auth_invalidated = true;
-                    CheckUpdateReport {
-                        result: Ok(*outcome),
-                        auth_invalidated: true,
-                    }
-                }
-                DualAttempt::Err(err) => CheckUpdateReport {
-                    result: Err(err),
-                    auth_invalidated: true,
+        DualAttempt::Ok(outcome) => (Ok(*outcome), auth_token.is_some(), false),
+        DualAttempt::Err(err) => (Err(err), auth_token.is_some(), false),
+        DualAttempt::Unauthorized(channel) => {
+            let token = auth_token.expect("只有携带令牌的请求才会进入复核");
+            // 两项互不依赖，并行避免复核增加一轮串行超时。各项内部仍直连优先。
+            let (anonymous, verification) = tokio::join!(
+                biased;
+                run_dual_conditional(direct, proxied, current, selector, None, if_none_match),
+                crate::github_auth::fetch_github_login(direct, proxied, token),
+            );
+            let (verdict, confirmed) = match verification {
+                Ok(_) => ("accepted", false),
+                Err(crate::github_auth::GithubAuthError::HttpStatus {
+                    status: 401,
+                    detail: Some(message),
+                }) if message == "Bad credentials" => ("rejected", true),
+                _ => ("unconfirmed", false),
+            };
+            // 只记录分类，不记录响应、用户名或凭据。
+            crate::qt_event!(info, "github_auth_recheck", {
+                "release_channel": match channel {
+                    UpdateChannel::Direct => "direct",
+                    UpdateChannel::Proxied => "proxied",
                 },
-                DualAttempt::Unauthorized => {
-                    unreachable!("匿名通道不携带 auth_token，不会返回 Unauthorized 变体")
-                }
-            }
+                "verdict": verdict,
+            });
+            let result = match anonymous {
+                DualAttempt::Ok(outcome) => Ok(*outcome),
+                DualAttempt::Err(err) => Err(err),
+                DualAttempt::Unauthorized(_) => unreachable!("匿名请求不携带令牌"),
+            };
+            (result, false, confirmed)
         }
+    };
+    if let Ok(outcome) = &mut result {
+        outcome.auth_invalidated = auth_invalidated;
     }
+    (
+        CheckUpdateReport {
+            result,
+            auth_invalidated,
+        },
+        used_valid_auth,
+    )
 }
 
 /// 桌面端与 CLI 共用的托管更新检查编排：
@@ -810,8 +837,8 @@ pub async fn check_update_with_options(
 /// 1. 读取 `<data_root>/github_auth.json`：仅当存在且 `!invalid` 且调用方提供了 `vault`
 ///    时解密令牌；解密失败则经 CAS（`mark_github_auth_invalid_if_matches`）标记失效并回退匿名；
 /// 2. 读取 `<data_root>/update_cache.json` 获取 ETag；
-/// 3. 调 [`check_update_with_options`] 执行双通道条件请求与 401 自动匿名回退；
-/// 4. 401 失效时同样经 CAS 写回 `invalid = true`（并发重新登录换入新令牌时绝不误标失效）；
+/// 3. 执行双通道条件请求；401 时匿名补查并复核令牌；
+/// 4. 仅复核确认失效时，对同一份密文写回 `invalid = true`；
 /// 5. 统一同步 ETag 缓存：`304` 带新 ETag 时刷新落盘并按当前版本与架构重算状态，
 ///    `200` 带 ETag 时写入缓存，`404 NoRelease` 或 `200` 缺少 ETag 时清理旧缓存。
 pub async fn check_update_managed(
@@ -865,13 +892,12 @@ pub async fn check_update_managed(
     }
 
     let cached = load_update_etag_cache(data_root);
-    let sent_auth = decrypted_token.is_some();
-    let report = {
+    let (report, used_valid_auth) = {
         let opts = CheckUpdateOptions {
             auth_token: decrypted_token.as_deref().map(String::as_str),
             if_none_match: cached.as_ref().map(|c| c.etag.as_str()),
         };
-        check_update_with_options(direct, proxied, current, selector, opts).await
+        check_update_conditional(direct, proxied, current, selector, opts).await
     };
     drop(decrypted_token);
 
@@ -949,7 +975,7 @@ pub async fn check_update_managed(
         channel,
         not_modified,
         auth_invalidated: decrypt_invalidated || http_invalidated,
-        used_valid_auth: sent_auth && !report.auth_invalidated,
+        used_valid_auth,
     }
 }
 
@@ -2129,6 +2155,14 @@ mod tests {
         NetworkFail,
     }
 
+    fn rejected_github_token() -> HeaderMockResp {
+        HeaderMockResp::Ok {
+            status: 401,
+            body: r#"{"message":"Bad credentials"}"#.into(),
+            headers: vec![],
+        }
+    }
+
     struct HeaderMockHttp {
         queue: Mutex<Vec<HeaderMockResp>>,
         captured: Mutex<Vec<HttpRequest>>,
@@ -2332,22 +2366,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_update_with_options_401_falls_back_to_anonymous_and_marks_invalidated_on_success()
-     {
+    async fn confirmed_401_falls_back_to_anonymous_and_preserves_etag() {
         let token = "gho_revokedToken9999999999";
         let direct = HeaderMockHttp::new(vec![
-            HeaderMockResp::Ok {
-                status: 401,
-                body: r#"{"message":"Bad credentials"}"#.into(),
-                headers: vec![],
-            },
+            rejected_github_token(),
             HeaderMockResp::Ok {
                 status: 304,
                 body: String::new(),
                 headers: vec![("ETag".into(), "\"etag-v020\"".into())],
             },
+            rejected_github_token(),
         ]);
-        let proxied = HeaderMockHttp::new(vec![]);
+        let proxied = HeaderMockHttp::new(vec![rejected_github_token()]);
 
         let report = check_update_with_options(
             &direct,
@@ -2362,19 +2392,21 @@ mod tests {
         .await;
         assert!(
             report.auth_invalidated,
-            "401 回退匿名必须标记 auth_invalidated"
+            "账户接口确认拒绝后才标记 auth_invalidated"
         );
         let outcome = report.result.unwrap();
         assert!(outcome.auth_invalidated);
         assert_eq!(outcome.status, ConditionalUpdateStatus::NotModified);
         assert_eq!(outcome.channel, UpdateChannel::Direct);
-        assert!(
-            proxied.captured_requests().is_empty(),
-            "匿名直连已成功，不得消耗代理通道"
+        let proxy_reqs = proxied.captured_requests();
+        assert_eq!(proxy_reqs.len(), 1);
+        assert_eq!(
+            proxy_reqs[0].url, "https://api.github.com/user",
+            "匿名直连已成功，只有账户复核可尝试代理"
         );
 
         let reqs = direct.captured_requests();
-        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs.len(), 3);
         assert!(
             reqs[0]
                 .headers
@@ -2395,23 +2427,29 @@ mod tests {
                 .any(|(k, v)| k.eq_ignore_ascii_case("If-None-Match") && v == "\"etag-v020\""),
             "匿名回退应保留 If-None-Match"
         );
+        assert_eq!(reqs[2].url, "https://api.github.com/user");
+        assert!(reqs[2].headers.iter().any(
+            |(k, v)| k.eq_ignore_ascii_case("Authorization") && v == &format!("Bearer {token}")
+        ));
+        assert!(
+            reqs[2]
+                .headers
+                .iter()
+                .all(|(k, _)| !k.eq_ignore_ascii_case("If-None-Match"))
+        );
     }
 
     #[tokio::test]
-    async fn check_update_with_options_401_preserves_auth_invalidated_even_when_anonymous_fails_403()
-     {
+    async fn confirmed_401_is_reported_even_when_anonymous_check_is_rate_limited() {
         let token = "gho_revokedTokenAndRateLimited1234";
         let direct = HeaderMockHttp::new(vec![
-            HeaderMockResp::Ok {
-                status: 401,
-                body: r#"{"message":"Bad credentials"}"#.into(),
-                headers: vec![],
-            },
+            rejected_github_token(),
             HeaderMockResp::Ok {
                 status: 403,
                 body: r#"{"message":"API rate limit exceeded for 1.2.3.4."}"#.into(),
                 headers: vec![],
             },
+            rejected_github_token(),
         ]);
 
         let report = check_update_with_options(
@@ -2437,56 +2475,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_update_with_options_proxy_401_also_falls_back_to_anonymous() {
+    async fn proxy_401_falls_back_anonymously_and_checks_authorization_separately() {
         let token = "gho_proxyRevokedToken123456";
-        let direct = HeaderMockHttp::new(vec![
-            HeaderMockResp::NetworkFail,
-            HeaderMockResp::NetworkFail,
-        ]);
-        let proxied = HeaderMockHttp::new(vec![
-            HeaderMockResp::Ok {
-                status: 401,
-                body: r#"{"message":"Bad credentials"}"#.into(),
-                headers: vec![],
-            },
-            HeaderMockResp::Ok {
-                status: 200,
-                body: RELEASE_JSON.into(),
-                headers: vec![("ETag".into(), "\"etag-proxy\"".into())],
-            },
-        ]);
+        for direct_recovered in [true, false] {
+            let direct = HeaderMockHttp::new(vec![
+                HeaderMockResp::NetworkFail,
+                HeaderMockResp::NetworkFail,
+                if direct_recovered {
+                    HeaderMockResp::Ok {
+                        status: 200,
+                        body: r#"{"login":"octocat"}"#.into(),
+                        headers: vec![],
+                    }
+                } else {
+                    HeaderMockResp::NetworkFail
+                },
+            ]);
+            let proxied = HeaderMockHttp::new(vec![
+                rejected_github_token(),
+                HeaderMockResp::Ok {
+                    status: 200,
+                    body: RELEASE_JSON.into(),
+                    headers: vec![("ETag".into(), "\"etag-proxy\"".into())],
+                },
+                rejected_github_token(),
+            ]);
 
-        let report = check_update_with_options(
-            &direct,
-            Some(&proxied),
-            "0.1.0",
-            X64_SETUP,
-            CheckUpdateOptions {
-                auth_token: Some(token),
-                if_none_match: None,
-            },
-        )
-        .await;
-        assert!(report.auth_invalidated);
-        let outcome = report.result.unwrap();
-        assert!(outcome.auth_invalidated);
-        assert_eq!(outcome.channel, UpdateChannel::Proxied);
-        assert_eq!(outcome.etag.as_deref(), Some("\"etag-proxy\""));
+            let report = check_update_with_options(
+                &direct,
+                Some(&proxied),
+                "0.1.0",
+                X64_SETUP,
+                CheckUpdateOptions {
+                    auth_token: Some(token),
+                    if_none_match: None,
+                },
+            )
+            .await;
+            assert_eq!(report.auth_invalidated, !direct_recovered);
+            let outcome = report.result.unwrap();
+            assert_eq!(outcome.auth_invalidated, !direct_recovered);
+            assert_eq!(outcome.channel, UpdateChannel::Proxied);
+            assert_eq!(outcome.etag.as_deref(), Some("\"etag-proxy\""));
 
-        let proxy_reqs = proxied.captured_requests();
-        assert_eq!(proxy_reqs.len(), 2);
-        assert!(
-            proxy_reqs[0]
-                .headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
-        );
-        assert!(
-            !proxy_reqs[1]
-                .headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
-        );
+            let proxy_reqs = proxied.captured_requests();
+            assert_eq!(proxy_reqs.len(), if direct_recovered { 2 } else { 3 });
+            assert!(
+                proxy_reqs[0]
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+            );
+            assert!(
+                !proxy_reqs[1]
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+            );
+            if !direct_recovered {
+                assert_eq!(proxy_reqs[2].url, "https://api.github.com/user");
+            }
+        }
     }
 
     #[tokio::test]
@@ -2668,12 +2717,108 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn check_update_managed_401_marks_invalid_when_record_unchanged_and_skips_when_relogged_in()
-     {
+    async fn check_update_managed_unconfirmed_401_keeps_and_reuses_authorization() {
+        for (case, verification) in [
+            (
+                "valid",
+                HeaderMockResp::Ok {
+                    status: 200,
+                    body: r#"{"login":"octocat"}"#.into(),
+                    headers: vec![],
+                },
+            ),
+            ("network failure", HeaderMockResp::NetworkFail),
+            (
+                "gateway 401",
+                HeaderMockResp::Ok {
+                    status: 401,
+                    body: "<html>Gateway authentication required</html>".into(),
+                    headers: vec![],
+                },
+            ),
+            (
+                "rate limit",
+                HeaderMockResp::Ok {
+                    status: 429,
+                    body: r#"{"message":"API rate limit exceeded"}"#.into(),
+                    headers: vec![],
+                },
+            ),
+        ] {
+            let dir = crate::provider::testing::TempHome::with_files(&[]);
+            let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+            let token = "gho_test_update_token";
+            let saved = crate::github_auth::save_github_auth(
+                dir.path(),
+                &vault,
+                token,
+                Some("octocat".into()),
+            )
+            .unwrap();
+            let release = || HeaderMockResp::Ok {
+                status: 200,
+                body: RELEASE_JSON.into(),
+                headers: vec![],
+            };
+            let http = HeaderMockHttp::new(vec![
+                rejected_github_token(),
+                release(),
+                verification,
+                release(),
+            ]);
+            let result =
+                check_update_managed(dir.path(), Some(&vault), &http, None, "0.1.0", X64_SETUP)
+                    .await;
+            assert!(result.result.is_ok(), "{case}: 本轮仍可匿名检测更新");
+            assert!(
+                !result.auth_invalidated,
+                "{case}: 不能用未复核的 401 作废授权"
+            );
+            assert!(
+                !result.used_valid_auth,
+                "{case}: 本轮更新检查以匿名通道完成"
+            );
+            assert!(
+                crate::github_auth::load_github_auth(dir.path()).unwrap() == Some(saved),
+                "{case}: 本地记录必须完整保留"
+            );
+
+            let recovered =
+                check_update_managed(dir.path(), Some(&vault), &http, None, "0.1.0", X64_SETUP)
+                    .await;
+            assert!(recovered.result.is_ok(), "{case}: 链路恢复后能正常查更新");
+            assert!(recovered.used_valid_auth, "{case}: 下次检查自动复用令牌");
+
+            let reqs = http.captured_requests();
+            assert_eq!(reqs.len(), 4);
+            assert!(reqs[0].url.ends_with("/releases/latest"));
+            assert!(reqs[1].url.ends_with("/releases/latest"));
+            assert_eq!(reqs[2].url, "https://api.github.com/user");
+            assert!(reqs[3].url.ends_with("/releases/latest"));
+            let expected = format!("Bearer {token}");
+            for idx in [0, 2, 3] {
+                assert!(
+                    reqs[idx]
+                        .headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("Authorization") && v == &expected)
+                );
+            }
+            assert!(
+                !reqs[1]
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("Authorization"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_401_invalidates_only_the_checked_record() {
         let dir = crate::provider::testing::TempHome::with_files(&[]);
         let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
 
-        // 场景 A：无并发修改，旧 token 收到 401 → 匿名回退成功，CAS 标失效并报告 auth_invalidated=true
+        // 无并发修改：确认拒绝后标记同一份凭据失效。
         crate::github_auth::save_github_auth(
             dir.path(),
             &vault,
@@ -2682,16 +2827,13 @@ mod tests {
         )
         .unwrap();
         let direct = HeaderMockHttp::new(vec![
-            HeaderMockResp::Ok {
-                status: 401,
-                body: r#"{"message":"Bad credentials"}"#.into(),
-                headers: vec![],
-            },
+            rejected_github_token(),
             HeaderMockResp::Ok {
                 status: 200,
                 body: RELEASE_JSON.into(),
                 headers: vec![("ETag".into(), "\"etag-anon\"".into())],
             },
+            rejected_github_token(),
         ]);
         let r_a =
             check_update_managed(dir.path(), Some(&vault), &direct, None, "0.1.0", X64_SETUP).await;
@@ -2705,8 +2847,7 @@ mod tests {
                 .invalid
         );
 
-        // 场景 B：请求在途时发生并发重新登录，写入了新 token；旧 token 迟到返回 401 →
-        // CAS 拒绝覆盖新 token，磁盘保持 valid，且报告 auth_invalidated=false
+        // 复核在途时重新登录：迟到的拒绝不得覆盖新记录。
         crate::github_auth::save_github_auth(
             dir.path(),
             &vault,
@@ -2732,7 +2873,7 @@ mod tests {
 
             async fn execute_with_headers(
                 &self,
-                _req: HttpRequest,
+                req: HttpRequest,
             ) -> Result<crate::http::HttpResponseWithHeaders, HttpError> {
                 let idx = {
                     let mut c = self.calls.lock().unwrap();
@@ -2740,8 +2881,8 @@ mod tests {
                     *c += 1;
                     cur
                 };
-                if idx == 0 {
-                    // 模拟在途期间用户完成了重新登录并落盘新 token
+                if req.url == "https://api.github.com/user" {
+                    // 复核在途时换入新令牌；迟到的拒绝仍针对旧令牌。
                     crate::github_auth::save_github_auth(
                         &self.data_root,
                         &self.vault,
@@ -2749,6 +2890,8 @@ mod tests {
                         Some("bob".into()),
                     )
                     .unwrap();
+                }
+                if idx == 0 || req.url == "https://api.github.com/user" {
                     Ok(crate::http::HttpResponseWithHeaders {
                         response: crate::http::HttpResponse {
                             status: 401,

@@ -106,7 +106,8 @@ fn format_bytes(value: u64) -> String {
 /// 复用持久化 GitHub 登录态与 ETag 缓存执行托管更新检测（显式 `quota update` 与启动自动更新提示共用）。
 ///
 /// 仅当磁盘存在未标记失效的 `github_auth.json` 时按需打开 `vault`（失败平滑降级匿名，
-/// 避免未登录用户或启动提示钩子无谓触碰系统凭据库），其余解密/ETag/401 CAS 标失效/缓存同步
+/// 避免未登录用户或启动提示钩子无谓触碰系统凭据库），其余解密、ETag、
+/// 401 匿名补查与失效复核、缓存同步
 /// 统一委托给 [`quota_core::update::check_update_managed`]。
 pub async fn check_update_with_state(
     direct: &dyn HttpClient,
@@ -203,7 +204,14 @@ async fn run_with_io(
             // 终端无悬停交互，直接展示完整文案（限流 403 等状态异常
             // 在括号内附 GitHub 响应 message）
             let _ = writeln!(err, "{}{}", t(lang, T::UpdateCheckFail), e.full_message());
-            if e.is_rate_limited() && !checked.used_valid_auth {
+            // 临时匿名回退不等于未登录：复核未确认失效时用户无须重新登录。
+            if e.is_rate_limited()
+                && !checked.used_valid_auth
+                && !matches!(
+                    quota_core::load_github_auth(&ctx.data_root()),
+                    Ok(Some(record)) if !record.invalid
+                )
+            {
                 let _ = writeln!(err, "{}", t(lang, T::UpdateRateLimitLoginHint));
             }
             return if e.is_transient() { 2 } else { 1 };
@@ -989,6 +997,14 @@ mod tests {
             .map(|(_, v)| v.as_str())
     }
 
+    fn reject_github_user_probe(
+        req: &HttpRequest,
+    ) -> Result<quota_core::http::HttpResponseWithHeaders, HttpError> {
+        assert_eq!(req.url, "https://api.github.com/user");
+        assert!(req_header(req, "Authorization").is_some());
+        resp_with_headers(401, r#"{"message":"Bad credentials"}"#, vec![])
+    }
+
     fn fresh_ctx(tag: &str, lang: Lang) -> (Ctx, PathBuf) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -1137,7 +1153,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 契约：401 自动回退匿名并持久化 invalid=true、输出双语失效提示；
+    /// 契约：401 自动回退匿名；账户接口确认拒绝时持久化 invalid=true、输出失效提示；
     /// 后续再次检查不再发送失效 token。
     #[tokio::test]
     async fn auth_401_falls_back_anonymously_marks_invalid_and_skips_next_time() {
@@ -1161,6 +1177,7 @@ mod tests {
                 assert!(req_header(req, "Authorization").is_none());
                 resp_with_headers(200, release_json(), vec![])
             }),
+            Box::new(reject_github_user_probe),
             // 下一轮检查因磁盘已标 invalid → 直接匿名（不再带 Authorization）
             Box::new(|req| {
                 assert!(req_header(req, "Authorization").is_none());
@@ -1222,7 +1239,7 @@ mod tests {
             String::from_utf8(err2).unwrap().is_empty(),
             "已标记 invalid 后不应重复刷失效提示"
         );
-        assert_eq!(http.captured().len(), 3);
+        assert_eq!(http.captured().len(), 4, "两轮检测只追加一次账户接口复核");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1279,7 +1296,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 契约：403 限流引导——未登录或 401 回退匿名遇 403 限流时附带 `quota update login` 引导；
+    /// 契约：403 限流引导——未登录或确认令牌失效时附带 `quota update login` 引导；
     /// 已处于有效登录态遇 403 限流时不误导重复登录。
     #[tokio::test]
     async fn rate_limit_403_shows_login_hint_only_when_unauthenticated() {
@@ -1316,13 +1333,14 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
 
-        // 2. 401 回退匿名后再遇 403 限流 → 落盘 invalid=true + 失效提示 + 限流登录引导
+        // 2. 账户接口确认拒绝，且匿名补查遇 403 限流 → 失效提示 + 限流登录引导
         let (ctx, dir) = fresh_ctx("401-then-403", Lang::Zh);
         let vault = ctx.open_vault().unwrap();
         quota_core::save_github_auth(&ctx.data_root(), &vault, "gho_dead_token_123", None).unwrap();
         let http = ScriptedHttp::new(vec![
             Box::new(|_| resp_with_headers(401, r#"{"message":"Bad credentials"}"#, vec![])),
             Box::new(move |_| resp_with_headers(403, rate_limit_body, vec![])),
+            Box::new(reject_github_user_probe),
         ]);
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -1384,6 +1402,50 @@ mod tests {
             "有效登录态不应误导用户重新登录：{err_str}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_401_then_rate_limit_does_not_ask_to_relogin() {
+        let (ctx, dir) = fresh_ctx("unconfirmed-401", Lang::Zh);
+        let vault = ctx.open_vault().unwrap();
+        let saved =
+            quota_core::save_github_auth(&ctx.data_root(), &vault, "gho_mock_token", None).unwrap();
+        let http = ScriptedHttp::new(vec![
+            Box::new(|_| resp_with_headers(401, r#"{"message":"Bad credentials"}"#, vec![])),
+            Box::new(|_| {
+                resp_with_headers(403, r#"{"message":"API rate limit exceeded"}"#, vec![])
+            }),
+            Box::new(|req| {
+                assert_eq!(req.url, "https://api.github.com/user");
+                Err(HttpError::Timeout)
+            }),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_with_io(
+            &http,
+            None,
+            &never_downloader(),
+            &ctx,
+            UpdateArgs {
+                check_only: true,
+                yes: true,
+                output: None,
+            },
+            &mut out,
+            &mut err,
+        )
+        .await;
+        let local_record = quota_core::load_github_auth(&ctx.data_root()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let err = String::from_utf8(err).unwrap();
+        assert_eq!(code, 2);
+        assert!(local_record == Some(saved), "复核超时后应保留现有授权");
+        assert!(err.contains("HTTP 403"));
+        assert!(
+            !err.contains("quota update login"),
+            "已保存授权，不能误导重复登录"
+        );
     }
 
     /// 契约：`quota update login` 完整 Device Flow——遵守 interval 与 SlowDown 退避、
@@ -1733,6 +1795,7 @@ mod tests {
             }),
             // 匿名回退返回 200
             Box::new(|_| resp_with_headers(200, release_json(), vec![])),
+            Box::new(reject_github_user_probe),
         ]);
 
         let mut out = Vec::new();
