@@ -475,8 +475,8 @@ pub async fn download_installer(
                 let state = app.state::<AppState>();
                 // 点击时后台可能刚完成、任务已回收，但前端尚未来得及更新按钮。
                 // 在任务内部检查落盘结果，避免跨过任务回收边界时重复请求。
-                if let Some(cached) = cached_installer(&name) {
-                    return Ok(record_downloaded(&state, cached));
+                if let Some(path) = reusable_installer(&state, &name) {
+                    return Ok(path);
                 }
                 let downloader =
                     ReqwestAssetDownloader::try_with_proxy(proxy_url(&state).as_deref())
@@ -517,6 +517,17 @@ fn cached_installer(name: &str) -> Option<DownloadedInstaller> {
         path: path.to_string_lossy().into_owned(),
         asset_name: name.to_string(),
     })
+}
+
+fn reusable_installer(state: &AppState, name: &str) -> Option<String> {
+    let recorded = state.update_ctl.read().unwrap().downloaded.clone()?;
+    if recorded.asset_name != name {
+        return None;
+    }
+    // 同名文件只能在更新检测时按既有规则恢复。下载入口必须有已确认的记录。
+    cached_installer(name)
+        .filter(|cached| cached == &recorded)
+        .map(|cached| cached.path)
 }
 
 fn record_downloaded(state: &AppState, downloaded: DownloadedInstaller) -> String {
@@ -1315,20 +1326,23 @@ mod tests {
             downloadable: true,
             asset_url: Some("https://x/s".into()),
         });
-        let path = save_installer(&state, &name, b"hello", Lang::Zh).unwrap();
         let expected = installer_dir().join(&name);
+        std::fs::create_dir_all(installer_dir()).unwrap();
+        std::fs::write(&expected, b"partial").unwrap();
+        let before_save = reusable_installer(&state, &name);
+        let path = save_installer(&state, &name, b"hello", Lang::Zh).unwrap();
         assert_eq!(PathBuf::from(&path), expected, "落盘到下载目录");
         assert_eq!(std::fs::read(&expected).unwrap(), b"hello");
         let d = state.update_ctl.read().unwrap().downloaded.clone().unwrap();
         assert_eq!(d.path, path);
         assert_eq!(d.asset_name, name);
-        assert_eq!(
-            cached_installer(&name),
-            Some(d),
-            "任务结束后仍可复用同一文件"
-        );
+        let after_save = reusable_installer(&state, &name);
         std::fs::remove_file(&expected).ok();
+        let after_removal = reusable_installer(&state, &name);
         std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(before_save, None, "临时目录里未登记的同名文件不算下载完成");
+        assert_eq!(after_save, Some(path), "任务结束后可复用已登记的安装包");
+        assert_eq!(after_removal, None, "已登记文件丢失时允许重下");
     }
 
     /// 契约：dto_of 透传已下载路径。
