@@ -9,13 +9,15 @@
 //!   `RetrieveUserQuotaSummary`（空时回退 `GetUserStatus`）。
 //! - **路径 2（Electron CDP 渲染器代理）**：Antigravity v2.34.0+ 不再暴露
 //!   `--csrf_token`；读取 `DevToolsActivePort` 候选，经 `/json/version` 核对
-//!   浏览器实例与端口绑定后，连接同端口合法页面目标并执行只读
-//!   `Runtime.evaluate`，借宿主渲染器内既有的 LS 实例按需调用
-//!   `retrieveUserQuotaSummary({})` 或 `getUserStatus({})`。
+//!   浏览器实例、版本与端口绑定后，连接同端口合法页面目标并执行只读
+//!   `Runtime.evaluate`：`< 2.38` 保留宿主 `ls.retrieveUserQuotaSummary({})`，
+//!   `>= 2.38` 只走当前 LS 对应的 `cloudCodeService`，版本未知时依次尝试两者；
+//!   无可用摘要时按需回退 `ls.getUserStatus({})`。
 //!
 //! 冷却保护：从不主动发送 `forceRefresh: true`，生产路径保留 15 秒进程内
 //! 短期缓存与并发单飞合并（仅缓存完整成功结果，失败不入缓存）。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(not(target_os = "android"))]
 use std::sync::LazyLock;
@@ -1188,6 +1190,7 @@ async fn probe_cdp_family(
     if !verify_cdp_version_payload(&ver, candidate, probe_host) {
         return Err(CdpAttemptError::PortUnreachable);
     }
+    let summary_order = detect_cdp_summary_order(&ver);
 
     // `/json/version` 已确认实例存活、指纹与进程实例归属；后续 `/json/list` 与 WS 必须匹配同一 pinned_owner（M3）
     let targets_val = match env
@@ -1240,6 +1243,7 @@ async fn probe_cdp_family(
             &pinned_owner,
             target.page,
             target_deadline,
+            summary_order,
         )
         .await
         {
@@ -1287,16 +1291,74 @@ fn renderer_reports_region_unavailable(value: &Value) -> bool {
 }
 
 #[cfg_attr(target_os = "android", allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CdpSummaryOrder {
+    /// Antigravity < 2.38：严格保留原方式（`ls.retrieveUserQuotaSummary({})`）。
+    LsOnly,
+    /// Antigravity >= 2.38：只走新版 cloudCodeService 摘要接口。
+    CloudOnly,
+    /// 版本未知：先尝试 LS 摘要，未得到可用结构时再尝试 cloudCodeService。
+    LsThenCloud,
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn parse_antigravity_version(raw: &str) -> Option<(u32, u32)> {
+    let lower = raw.to_ascii_lowercase();
+    const PREFIX: &str = "antigravity/";
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find(PREFIX) {
+        let start = offset + rel;
+        let prev_ok = start == 0
+            || !lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let ver_start = start + PREFIX.len();
+        if prev_ok {
+            let token = raw[ver_start..]
+                .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ';'))
+                .next()
+                .unwrap_or_default();
+            let parts: Vec<_> = token.split('.').collect();
+            if let [major, minor] | [major, minor, _] = parts.as_slice()
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                && let (Ok(major), Ok(minor)) = (major.parse(), minor.parse())
+            {
+                return Some((major, minor));
+            }
+        }
+        offset = ver_start;
+    }
+    None
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn detect_cdp_summary_order(version_payload: &Value) -> CdpSummaryOrder {
+    let parsed = ["User-Agent", "Browser"]
+        .into_iter()
+        .filter_map(|key| version_payload.get(key).and_then(Value::as_str))
+        .find_map(parse_antigravity_version);
+    match parsed {
+        Some(version) if version >= (2, 38) => CdpSummaryOrder::CloudOnly,
+        Some(_) => CdpSummaryOrder::LsOnly,
+        None => CdpSummaryOrder::LsThenCloud,
+    }
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
 async fn eval_cdp_target(
     env: &dyn DesktopEnv,
     ws_url: &str,
     expected_owner: &ProcessInstance,
     page: CdpPageScope,
     deadline: tokio::time::Instant,
+    summary_order: CdpSummaryOrder,
 ) -> Result<Option<Vec<UsageData>>, TargetEvalErr> {
     let summary_val = match tokio::time::timeout_at(
         deadline,
-        env.eval_cdp(ws_url, CDP_SUMMARY_EVAL_EXPR, expected_owner, page),
+        env.eval_cdp(ws_url, summary_order.eval_expr(), expected_owner, page),
     )
     .await
     {
@@ -1516,7 +1578,8 @@ macro_rules! cdp_region_classifier {
     };
 }
 
-/// CDP 公共前置脚本：遍历 React Fiber 查找宿主 LS 客户端并以只保留结构、不做任何 JS 类型强转的 `rawJson` 透传给 Rust 解析。
+/// CDP 公共前置脚本：遍历 React Fiber 查找宿主 LS 客户端及当前 LS 所属的云端服务，
+/// 并以只保留结构、不做任何 JS 类型强转的 `rawJson` 透传给 Rust 解析。
 macro_rules! cdp_common_prefix {
     () => {
         r#"const isStrongLs = (v) => Boolean(
@@ -1530,12 +1593,21 @@ macro_rules! cdp_common_prefix {
     typeof v === 'object' &&
     (typeof v.retrieveUserQuotaSummary === 'function' || typeof v.getUserStatus === 'function')
   );
-  const findLs = () => {
+  const fiberValue = (node) => node.memoizedProps?.value;
+  const findReturnedAncestorLs = (node) => {
+    for (let parent = node.return, hops = 0; parent && hops < 60; parent = parent.return, hops += 1) {
+      const v = fiberValue(parent);
+      if (isWeakLs(v)) return v;
+    }
+    return null;
+  };
+  const findClients = (includeCloudCode) => {
+    const maxVisit = 8000;
     const roots = [document.getElementById('root'), document.body].filter(Boolean);
     const q = [];
     const seen = new Set();
-    const pushNode = (node) => {
-      if (node && typeof node === 'object' && !seen.has(node)) q.push(node);
+    const pushNode = (node, ancestorLs = null) => {
+      if (node && typeof node === 'object' && !seen.has(node)) q.push({ node, ancestorLs });
     };
     for (const root of roots) {
       for (const k of Object.keys(root)) {
@@ -1553,21 +1625,44 @@ macro_rules! cdp_common_prefix {
         }
       }
     }
-    let fallback = null;
-    for (let qi = 0, vis = 0; qi < q.length && vis < 4000; qi += 1) {
-      const f = q[qi];
-      if (!f || seen.has(f)) continue;
-      seen.add(f);
+    let strongLs = null;
+    let weakLs = null;
+    const coreByLs = new Map();
+    for (let qi = 0, vis = 0; qi < q.length && vis < maxVisit; qi += 1) {
+      const { node, ancestorLs } = q[qi];
+      if (seen.has(node)) continue;
+      seen.add(node);
       vis += 1;
-      const v = f.memoizedProps && f.memoizedProps.value;
-      if (isStrongLs(v)) return v;
-      if (!fallback && isWeakLs(v)) fallback = v;
-      if (f.current) pushNode(f.current);
-      if (f.child) pushNode(f.child);
-      if (f.sibling) pushNode(f.sibling);
+      const v = fiberValue(node);
+      const lsHere = isWeakLs(v) ? v : null;
+      if (lsHere) {
+        weakLs ??= lsHere;
+        if (!strongLs && isStrongLs(lsHere)) strongLs = lsHere;
+      }
+      if (includeCloudCode) {
+        const service = v?.core?.cloudCodeService;
+        if (typeof service?.retrieveUserQuotaSummary === 'function') {
+          // React 的回链可核实从多个 DOM 入口直接发现的 Fiber 所属的 LS。
+          const owner = lsHere ?? findReturnedAncestorLs(node) ?? ancestorLs;
+          if (!coreByLs.has(owner)) coreByLs.set(owner, service);
+        }
+      }
+      if (strongLs && (!includeCloudCode || coreByLs.has(strongLs))) break;
+      const childAncestorLs = lsHere ?? ancestorLs;
+      pushNode(node.current, childAncestorLs);
+      pushNode(node.child, childAncestorLs);
+      pushNode(node.sibling, ancestorLs);
     }
-    return fallback;
+    const activeLs = strongLs || weakLs;
+    if (!includeCloudCode) return { activeLs, cloud: null };
+    const direct = activeLs?.cloudCodeService;
+    if (typeof direct?.retrieveUserQuotaSummary === 'function') {
+      return { activeLs, cloud: { client: direct, arg: {} } };
+    }
+    const bound = coreByLs.get(activeLs);
+    return { activeLs, cloud: bound ? { client: bound, arg: false } : null };
   };
+  const findLs = () => findClients(false).activeLs;
   const rawJson = (v, depth = 7) => {
     if (v === undefined) return undefined;
     if (v === null) return null;
@@ -1621,53 +1716,73 @@ macro_rules! cdp_common_prefix {
     };
 }
 
-/// 摘要通道只读表达式：只调用 `retrieveUserQuotaSummary({})` 并原样透传字段，由 Rust `parse_quota_summary` 裁决有效性与回退（#6/#7）。
-#[cfg_attr(target_os = "android", allow(dead_code))]
-const CDP_SUMMARY_EVAL_EXPR: &str = concat!(
-    r#"(async () => {
+/// 摘要通道按版本给定的顺序尝试来源，并原样透传字段给 Rust 裁决（#6/#7）。
+macro_rules! cdp_summary_eval_expr {
+    ($sources:literal) => {
+        concat!(
+            r#"(async () => {
   "#,
-    cdp_common_prefix!(),
-    cdp_region_classifier!(),
-    r#"
-  const ls = findLs();
-  if (!ls) return { ok: false, error: 'renderer_ls_unavailable', hasGetUserStatus: false };
-  const hasGetUserStatus = typeof ls.getUserStatus === 'function';
-  if (typeof ls.retrieveUserQuotaSummary !== 'function') {
-    return { ok: false, error: 'no_summary', hasGetUserStatus };
-  }
-  try {
-    const r = await ls.retrieveUserQuotaSummary({});
-    const root = (r && typeof r === 'object' && !Array.isArray(r) && r.response && typeof r.response === 'object' && !Array.isArray(r.response))
-      ? r.response
-      : (r && typeof r === 'object' && !Array.isArray(r) ? r : {});
-    const mapGroup = (g) => {
-      if (!g || typeof g !== 'object' || Array.isArray(g)) return rawJson(g, 2);
-      return {
-        groupId: rawJson(g.groupId, 1),
-        id: rawJson(g.id, 1),
-        poolId: rawJson(g.poolId, 1),
-        displayName: rawJson(g.displayName, 1),
-        description: rawJson(g.description, 1),
-        disabled: rawJson(g.disabled, 1),
-        buckets: Array.isArray(g.buckets) ? g.buckets.slice(0, 256).map(mapBucket) : rawJson(g.buckets, 2),
-      };
+            cdp_common_prefix!(),
+            cdp_region_classifier!(),
+            "\n  const sources = ",
+            $sources,
+            r#";
+  const { activeLs, cloud } = findClients(sources.includes('cloud'));
+  if (!activeLs && !cloud) return { ok: false, error: 'renderer_ls_unavailable', hasGetUserStatus: false };
+  const hasGetUserStatus = typeof activeLs?.getUserStatus === 'function';
+  const mapGroup = (g) => {
+    if (!g || typeof g !== 'object' || Array.isArray(g)) return rawJson(g, 2);
+    return {
+      groupId: rawJson(g.groupId, 1),
+      id: rawJson(g.id, 1),
+      poolId: rawJson(g.poolId, 1),
+      displayName: rawJson(g.displayName, 1),
+      description: rawJson(g.description, 1),
+      disabled: rawJson(g.disabled, 1),
+      buckets: Array.isArray(g.buckets) ? g.buckets.slice(0, 256).map(mapBucket) : rawJson(g.buckets, 2),
     };
-    const groups = root.groups !== undefined
-      ? (Array.isArray(root.groups) ? root.groups.slice(0, 128).map(mapGroup) : rawJson(root.groups, 2))
-      : undefined;
-    const buckets = root.buckets !== undefined
-      ? (Array.isArray(root.buckets) ? root.buckets.slice(0, 256).map(mapBucket) : rawJson(root.buckets, 2))
-      : undefined;
-    const summary = {};
-    if (groups !== undefined) summary.groups = groups;
-    if (buckets !== undefined) summary.buckets = buckets;
-    const error = groups?.length || buckets?.length ? undefined : errorKind(undefined, root);
-    return { ok: true, summary, userStatus: null, hasGetUserStatus, error };
-  } catch (e) {
-    return { ok: false, error: errorKind('summary_err', e), hasGetUserStatus };
+  };
+  const isObject = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  let error = 'no_summary';
+  for (const src of sources) {
+    const client = src === 'ls' ? activeLs : cloud?.client;
+    if (typeof client?.retrieveUserQuotaSummary !== 'function') continue;
+    try {
+      const r = await client.retrieveUserQuotaSummary(src === 'ls' ? {} : cloud.arg);
+      const root = isObject(r?.response) ? r.response : (isObject(r) ? r : {});
+      const { groups, buckets } = root;
+      const hasGroups = Array.isArray(groups) && groups.length > 0;
+      const hasBuckets = Array.isArray(buckets) && buckets.length > 0;
+      if (hasGroups || hasBuckets) {
+        // 所有窗口停用也有意义：交给 Rust 保留停用信息，再决定是否查用户状态。
+        const summary = {
+          groups: Array.isArray(groups) ? groups.slice(0, 128).map(mapGroup) : rawJson(groups, 2),
+          buckets: Array.isArray(buckets) ? buckets.slice(0, 256).map(mapBucket) : rawJson(buckets, 2),
+        };
+        return { ok: true, summary, hasGetUserStatus };
+      }
+      error = errorKind('no_summary', root);
+    } catch (e) {
+      error = errorKind('summary_err', e);
+    }
+    if (error === 'region_unavailable') break;
   }
+  return { ok: false, error, hasGetUserStatus };
 })()"#
-);
+        )
+    };
+}
+
+#[cfg_attr(target_os = "android", allow(dead_code))]
+impl CdpSummaryOrder {
+    fn eval_expr(self) -> &'static str {
+        match self {
+            Self::LsOnly => cdp_summary_eval_expr!("['ls']"),
+            Self::CloudOnly => cdp_summary_eval_expr!("['cloud']"),
+            Self::LsThenCloud => cdp_summary_eval_expr!("['ls', 'cloud']"),
+        }
+    }
+}
 
 /// 兜底通道只读表达式：仅当 Rust 确认摘要不可用时按需执行，原样透传字段不做 JS 强转（#7）。
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -1704,7 +1819,12 @@ const CDP_USER_STATUS_EVAL_EXPR: &str = concat!(
             : rawJson(qi, 2);
           const moa = c.modelOrAlias;
           const mappedMoa = moa && typeof moa === 'object' && !Array.isArray(moa)
-            ? { model: rawJson(moa.model, 1) }
+            ? {
+                model: rawJson(moa.model, 1),
+                choice: moa.choice && typeof moa.choice === 'object' && !Array.isArray(moa.choice)
+                  ? { case: rawJson(moa.choice.case, 1), value: rawJson(moa.choice.value, 1) }
+                  : rawJson(moa.choice, 2),
+              }
             : rawJson(moa, 2);
           return {
             label: rawJson(c.label, 1),
@@ -3284,15 +3404,29 @@ pub(crate) fn parse_user_status_fallback(payload: &Value) -> Result<Vec<UsageDat
         let qi = &cfg_obj["quotaInfo"];
         let label = first_non_empty_str(cfg_obj, &["label", "displayName"]);
         let explicit_group_id = first_non_empty_str(cfg_obj, &["groupId", "poolId"]);
-        let moa_model = cfg_obj
-            .get("modelOrAlias")
-            .and_then(Value::as_object)
-            .map(|m| first_non_empty_str(m, &["model"]))
-            .filter(|s| !s.is_empty());
-        let model_id =
-            moa_model.unwrap_or_else(|| first_non_empty_str(cfg_obj, &["model", "modelId"]));
-        let tech_ids: [&str; 1] = [model_id];
-        let tech_slice: &[&str] = if model_id.is_empty() { &[] } else { &tech_ids };
+        let moa = cfg_obj.get("modelOrAlias").and_then(Value::as_object);
+        let model_choice = moa
+            .and_then(|m| m.get("choice"))
+            .filter(|c| c.get("case").and_then(Value::as_str) == Some("model"))
+            .and_then(|c| c.get("value"));
+        let model_id = [
+            moa.map_or("", |m| first_non_empty_str(m, &["model"])),
+            model_choice
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default(),
+            first_non_empty_str(cfg_obj, &["model", "modelId"]),
+        ]
+        .into_iter()
+        .find(|id| !id.is_empty())
+        .map(Cow::Borrowed)
+        .or_else(|| {
+            model_choice
+                .and_then(Value::as_u64)
+                .map(|n| Cow::Owned(format!("model-enum-{n}")))
+        });
+        let model_id = model_id.as_deref();
+        let tech_slice = model_id.as_slice();
         let is_disabled = qi_obj.get("disabled").and_then(Value::as_bool) == Some(true);
         let has_stable_src = !explicit_group_id.is_empty() || !tech_slice.is_empty();
         if is_disabled {
@@ -3406,9 +3540,6 @@ pub(crate) fn parse_user_status_fallback(payload: &Value) -> Result<Vec<UsageDat
 
 fn infer_brand(hint: &str) -> Option<(&'static str, &'static str, usize)> {
     let low = hint.to_ascii_lowercase();
-    if contains_word(&low, "argon") || contains_word(&low, "wtu") {
-        return Some(("gemini-argon", "Gemini (Argon)", 2));
-    }
     if contains_word(&low, "claude")
         || contains_word(&low, "anthropic")
         || contains_word(&low, "sonnet")
@@ -3428,6 +3559,7 @@ fn infer_brand(hint: &str) -> Option<(&'static str, &'static str, usize)> {
         || contains_word(&low, "neon")
         || contains_word(&low, "hydrogen")
         || contains_word(&low, "carbon")
+        || contains_word(&low, "argon")
         || contains_word(&low, "orchestrator")
     {
         return Some(("gemini", "Gemini", 0));
@@ -9127,7 +9259,8 @@ mod tests {
           }}; }} }};
         "#
         );
-        let (cdp, calls) = eval_quickjs_with_rust_fallback(&setup).await;
+        let (cdp, calls) =
+            eval_quickjs_with_rust_fallback(&setup, CdpSummaryOrder::LsThenCloud).await;
         let ls =
             parse_user_status_fallback(&payload).expect("LS 必须接受 CDP 已支持的 response 包裹");
         assert_eq!(calls, 1);
@@ -9417,75 +9550,84 @@ mod tests {
         );
     }
 
-    /// 使用真实 QuickJS + `eval_cdp_target` 执行两步摘要→兜底裁决。
-    async fn eval_quickjs_target(
-        setup_js: &str,
-    ) -> (Result<Option<Vec<UsageData>>, TargetEvalErr>, u32) {
-        type JsJob = (String, tokio::sync::oneshot::Sender<Value>);
-        struct QuickJsEnv {
-            tx: Mutex<Option<std::sync::mpsc::Sender<JsJob>>>,
-        }
-        #[async_trait]
-        impl DesktopEnv for QuickJsEnv {
-            async fn read_log_ports(&self) -> Vec<u16> {
-                Vec::new()
-            }
-            async fn discover_processes(&self) -> DiscoveryResult<Vec<DiscoveredProcess>> {
-                Ok(Vec::new())
-            }
-            async fn has_antigravity_running(&self) -> Option<bool> {
-                Some(true)
-            }
-            async fn read_cdp_candidates(&self) -> Vec<CdpCandidate> {
-                Vec::new()
-            }
-            async fn verify_cdp_port(
-                &self,
-                _probe_host: &str,
-                _port: u16,
-            ) -> DiscoveryResult<Option<ProcessInstance>> {
-                Ok(Some(ProcessInstance {
-                    pid: 999,
-                    start_token: 1,
-                }))
-            }
-            async fn fetch_cdp_json(
-                &self,
-                _http: &dyn HttpClient,
-                _probe_host: &str,
-                _port: u16,
-                _path: &str,
-                _expected_owner: &ProcessInstance,
-            ) -> Result<Value, LoopbackHttpErr> {
-                Err(LoopbackHttpErr::Refused)
-            }
-            async fn eval_cdp(
-                &self,
-                _ws_url: &str,
-                expr: &str,
-                _expected_owner: &ProcessInstance,
-                _page: CdpPageScope,
-            ) -> Result<Value, CdpEvalError> {
-                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                {
-                    let guard = self.tx.lock().unwrap();
-                    let tx = guard.as_ref().ok_or(CdpEvalError::Closed)?;
-                    tx.send((expr.to_string(), reply_tx))
-                        .map_err(|_| CdpEvalError::Closed)?;
-                }
-                reply_rx.await.map_err(|_| CdpEvalError::Closed)
-            }
-            async fn post_ls_rpc(
-                &self,
-                _http: &dyn HttpClient,
-                _ep: &LsEndpoint,
-                _method: &str,
-                _body: &Value,
-            ) -> Result<Value, SourceError> {
-                Err(QueryError::deterministic("unused").into())
-            }
-        }
+    type JsJob = (String, tokio::sync::oneshot::Sender<Value>);
 
+    struct QuickJsEnv {
+        tx: std::sync::mpsc::Sender<JsJob>,
+    }
+
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct QuickJsCalls {
+        ls_summary: u32,
+        cloud: u32,
+        cloud_reads: u32,
+        status: u32,
+    }
+
+    #[async_trait]
+    impl DesktopEnv for QuickJsEnv {
+        async fn read_log_ports(&self) -> Vec<u16> {
+            Vec::new()
+        }
+        async fn discover_processes(&self) -> DiscoveryResult<Vec<DiscoveredProcess>> {
+            Ok(Vec::new())
+        }
+        async fn has_antigravity_running(&self) -> Option<bool> {
+            Some(true)
+        }
+        async fn read_cdp_candidates(&self) -> Vec<CdpCandidate> {
+            vec![CdpCandidate {
+                port: 9229,
+                browser_ws_path: Some("/devtools/browser/ag1".into()),
+                explicit: false,
+            }]
+        }
+        async fn verify_cdp_port(
+            &self,
+            _probe_host: &str,
+            _port: u16,
+        ) -> DiscoveryResult<Option<ProcessInstance>> {
+            Ok(Some(ProcessInstance {
+                pid: 999,
+                start_token: 1,
+            }))
+        }
+        async fn fetch_cdp_json(
+            &self,
+            http: &dyn HttpClient,
+            probe_host: &str,
+            port: u16,
+            path: &str,
+            _expected_owner: &ProcessInstance,
+        ) -> Result<Value, LoopbackHttpErr> {
+            let req = HttpRequest::get(format!("http://{probe_host}:{port}{path}"));
+            fetch_loopback_json_inner(http, req, port, "Antigravity 本地调试接口").await
+        }
+        async fn eval_cdp(
+            &self,
+            _ws_url: &str,
+            expr: &str,
+            _expected_owner: &ProcessInstance,
+            _page: CdpPageScope,
+        ) -> Result<Value, CdpEvalError> {
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            self.tx
+                .send((expr.to_string(), reply_tx))
+                .map_err(|_| CdpEvalError::Closed)?;
+            reply_rx.await.map_err(|_| CdpEvalError::Closed)
+        }
+        async fn post_ls_rpc(
+            &self,
+            _http: &dyn HttpClient,
+            _ep: &LsEndpoint,
+            _method: &str,
+            _body: &Value,
+        ) -> Result<Value, SourceError> {
+            panic!("QuickJS 测试应只走 CDP");
+        }
+    }
+
+    fn start_quickjs(setup_js: &str) -> (QuickJsEnv, std::thread::JoinHandle<QuickJsCalls>) {
         let (req_tx, req_rx) = std::sync::mpsc::channel::<JsJob>();
         let setup = setup_js.to_string();
         let worker = std::thread::spawn(move || {
@@ -9515,14 +9657,27 @@ mod tests {
                 let _ = reply.send(val);
             }
             ctx.with(|ctx| {
-                ctx.eval::<u32, _>("globalThis.__statusCalls || 0")
-                    .unwrap_or(0)
+                let count = |name| {
+                    ctx.eval::<u32, _>(format!("globalThis.{name} ?? 0"))
+                        .unwrap()
+                };
+                QuickJsCalls {
+                    ls_summary: count("__lsSummaryCalls"),
+                    cloud: count("__cloudCalls"),
+                    cloud_reads: count("__cloudReads"),
+                    status: count("__statusCalls"),
+                }
             })
         });
+        (QuickJsEnv { tx: req_tx }, worker)
+    }
 
-        let env = QuickJsEnv {
-            tx: Mutex::new(Some(req_tx)),
-        };
+    /// 执行真实 CDP 表达式与 Rust 的两步摘要→兜底裁决。
+    async fn eval_quickjs_target(
+        setup_js: &str,
+        summary_order: CdpSummaryOrder,
+    ) -> (Result<Option<Vec<UsageData>>, TargetEvalErr>, QuickJsCalls) {
+        let (env, worker) = start_quickjs(setup_js);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let owner = ProcessInstance {
             pid: 999,
@@ -9534,16 +9689,19 @@ mod tests {
             &owner,
             CdpPageScope::Workbench,
             deadline,
+            summary_order,
         )
         .await;
-        drop(env.tx.lock().unwrap().take());
-        let calls = worker.join().unwrap();
-        (rows, calls)
+        drop(env);
+        (rows, worker.join().unwrap())
     }
 
-    async fn eval_quickjs_with_rust_fallback(setup_js: &str) -> (Vec<UsageData>, u32) {
-        let (result, calls) = eval_quickjs_target(setup_js).await;
-        (result.unwrap().unwrap_or_default(), calls)
+    async fn eval_quickjs_with_rust_fallback(
+        setup_js: &str,
+        summary_order: CdpSummaryOrder,
+    ) -> (Vec<UsageData>, u32) {
+        let (result, calls) = eval_quickjs_target(setup_js, summary_order).await;
+        (result.unwrap().unwrap_or_default(), calls.status)
     }
 
     #[tokio::test]
@@ -9556,7 +9714,7 @@ mod tests {
           var root = { '__reactContainer$fixture': {memoizedProps: {value: ls}} };
           var document = { getElementById: () => root };
         "#;
-        let (result, _) = eval_quickjs_target(setup).await;
+        let (result, _) = eval_quickjs_target(setup, CdpSummaryOrder::LsThenCloud).await;
         assert!(
             result.is_err(),
             "桌面摘要明确报告地区受限却只得到窗口未就绪"
@@ -9570,7 +9728,7 @@ mod tests {
           var root = { '__reactContainer$fixture': {memoizedProps: {value: ls}} };
           var document = { getElementById: () => root };
         "#;
-        let (result, _) = eval_quickjs_target(setup).await;
+        let (result, _) = eval_quickjs_target(setup, CdpSummaryOrder::LsThenCloud).await;
         assert!(
             result.is_err(),
             "桌面用户状态明确报告地区受限却只得到窗口未就绪"
@@ -9589,8 +9747,8 @@ mod tests {
           };
           var getComputedStyle = () => ({ visibility: 'visible' });
         "#;
-        let (result, content_reads) = eval_quickjs_target(setup).await;
-        assert_eq!(content_reads, 0, "只检查额度 RPC，不读取工作区通知");
+        let (result, calls) = eval_quickjs_target(setup, CdpSummaryOrder::LsThenCloud).await;
+        assert_eq!(calls.status, 0, "只检查额度 RPC，不读取工作区通知");
         assert!(matches!(result, Ok(None)));
     }
 
@@ -9631,6 +9789,7 @@ mod tests {
               body: null
             };
             "#,
+            CdpSummaryOrder::LsThenCloud,
         )
         .await;
         assert_eq!(status_calls, 0, "summary 已足够时不得调用 getUserStatus");
@@ -9660,6 +9819,7 @@ mod tests {
               body: null
             };
             "#,
+            CdpSummaryOrder::LsThenCloud,
         )
         .await;
         assert_eq!(crate::remaining_percent(&parsed2[0]), Some(55.0));
@@ -9704,6 +9864,7 @@ mod tests {
               body: null
             };
             "#,
+            CdpSummaryOrder::LsThenCloud,
         )
         .await;
         assert_eq!(status_calls3, 1, "无效 summary 必须退回 getUserStatus");
@@ -10437,6 +10598,7 @@ mod tests {
               body: null
             };
             "#,
+            CdpSummaryOrder::LsThenCloud,
         )
         .await;
         assert_eq!(calls, 1, "summary 仅有空 window 时必须继续调 getUserStatus");
@@ -10931,7 +11093,8 @@ mod tests {
                 }};
                 "#
             );
-            let (rows, calls) = eval_quickjs_with_rust_fallback(&setup).await;
+            let (rows, calls) =
+                eval_quickjs_with_rust_fallback(&setup, CdpSummaryOrder::LsThenCloud).await;
             assert_eq!(calls, 1, "{name}: 必须经 Rust 裁决回退 getUserStatus");
             assert_eq!(rows[0].extra.as_ref().unwrap()["pool_id"], "exp-g-fallback");
             assert!(rows[0].reset_at.is_some());
@@ -11007,7 +11170,8 @@ mod tests {
             }};
             "#
         );
-        let (cdp_flat, cdp_calls) = eval_quickjs_with_rust_fallback(&cdp_flat_setup).await;
+        let (cdp_flat, cdp_calls) =
+            eval_quickjs_with_rust_fallback(&cdp_flat_setup, CdpSummaryOrder::LsThenCloud).await;
         assert_eq!(cdp_calls, 0);
         assert_eq!(
             http_flat
@@ -11053,7 +11217,8 @@ mod tests {
             }};
             "#
         );
-        let (cdp_us, _) = eval_quickjs_with_rust_fallback(&cdp_us_setup).await;
+        let (cdp_us, _) =
+            eval_quickjs_with_rust_fallback(&cdp_us_setup, CdpSummaryOrder::LsThenCloud).await;
         assert_eq!(
             http_us[0].extra.as_ref().unwrap()["window_key"],
             cdp_us[0].extra.as_ref().unwrap()["window_key"]
@@ -11323,7 +11488,8 @@ mod tests {
           body: null
         };
         "#;
-        let (parity_rows, parity_calls) = eval_quickjs_with_rust_fallback(setup_parity).await;
+        let (parity_rows, parity_calls) =
+            eval_quickjs_with_rust_fallback(setup_parity, CdpSummaryOrder::LsThenCloud).await;
         assert_eq!(
             parity_calls, 1,
             "字符串 \"0x1\" 与 \"false\" 不得在 JS 被强转绕过回退"
@@ -11671,7 +11837,8 @@ mod tests {
             }};
             "#
         );
-        let (cdp_rows, status_calls) = eval_quickjs_with_rust_fallback(&cdp_setup).await;
+        let (cdp_rows, status_calls) =
+            eval_quickjs_with_rust_fallback(&cdp_setup, CdpSummaryOrder::LsThenCloud).await;
         assert_eq!(status_calls, 1);
         assert_eq!(ls_rows.len(), 2);
         assert_eq!(cdp_rows.len(), 2);
@@ -11839,7 +12006,8 @@ mod tests {
             "#
             );
             let expected = expected.unwrap();
-            let (cdp, calls) = eval_quickjs_with_rust_fallback(&setup).await;
+            let (cdp, calls) =
+                eval_quickjs_with_rust_fallback(&setup, CdpSummaryOrder::LsThenCloud).await;
             assert_eq!(calls, status_calls);
             assert_eq!(expected.len(), 1);
             assert_eq!(
@@ -12411,5 +12579,552 @@ mod tests {
         .unwrap_err();
         assert!(cand_err.is_transient());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn detect_cdp_summary_order_distinguishes_legacy_modern_and_unknown_versions() {
+        assert_eq!(
+            detect_cdp_summary_order(&json!({
+                "Browser": "Chrome/152.0.7977.167",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Antigravity/2.39.0 Chrome/152.0.7977.167 Electron/44.9.1 Safari/537.36"
+            })),
+            CdpSummaryOrder::CloudOnly
+        );
+        assert_eq!(
+            detect_cdp_summary_order(&json!({
+                "Browser": "Antigravity/2.38"
+            })),
+            CdpSummaryOrder::CloudOnly
+        );
+        assert_eq!(
+            detect_cdp_summary_order(&json!({
+                "Browser": "Antigravity/2.37.9"
+            })),
+            CdpSummaryOrder::LsOnly
+        );
+        assert_eq!(
+            detect_cdp_summary_order(&json!({
+                "User-Agent": "Mozilla/5.0 Antigravity/2.34.0 Electron/35.0.0"
+            })),
+            CdpSummaryOrder::LsOnly
+        );
+        assert_eq!(
+            detect_cdp_summary_order(&json!({
+                "Browser": "Electron/35.0.0",
+                "User-Agent": "Mozilla/5.0 NotAntigravity/2.39.0"
+            })),
+            CdpSummaryOrder::LsThenCloud
+        );
+    }
+
+    #[test]
+    fn cdp_summary_version_parsing_rejects_malformed_tokens() {
+        for token in ["2..38", ".2.38", "2.38.", "2.38.0.1", "2.38x", "2.３８"] {
+            let product = format!("Antigravity/{token}");
+            assert!(parse_antigravity_version(&product).is_none(), "{product}");
+        }
+    }
+
+    const CDP_DUAL_SUMMARY_FIXTURE: &str = r#"
+        var __lsSummaryCalls = 0, __cloudCalls = 0, __cloudReads = 0, __statusCalls = 0;
+        var lsSummary = { buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0.65 }] };
+        var ls = {
+          retrieveUserQuotaSummary(arg) {
+            __lsSummaryCalls++;
+            if (this !== ls || !arg || typeof arg !== 'object' || Object.keys(arg).length !== 0)
+              throw Error('expected ls.retrieveUserQuotaSummary({})');
+            return lsSummary;
+          },
+          getUserStatus() {
+            __statusCalls++;
+            return { userStatus: { cascadeModelConfigData: {
+              clientModelConfigs: [{ modelId: 'gemini', quotaInfo: { remainingFraction: 0.72 } }]
+            } } };
+          },
+          get cloudCodeService() { __cloudReads++; return undefined; }
+        };
+        var svc = {
+          retrieveUserQuotaSummary(arg) {
+            __cloudCalls++;
+            if (this !== svc || arg !== false)
+              throw Error('expected core.cloudCodeService.retrieveUserQuotaSummary(false)');
+            return { response: { buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0.88 }] } };
+          }
+        };
+        var coreFiber = { memoizedProps: { value: { core: {
+          get cloudCodeService() { __cloudReads++; return svc; }
+        } } } };
+        var lsFiber = { memoizedProps: { value: ls }, child: coreFiber };
+        var rootEl = { __reactContainer$fixture: lsFiber };
+        var document = { getElementById: () => rootEl };
+    "#;
+
+    /// 通过 mock /json/version、/json/list 与真实 QuickJS 贯通版本识别和查询。
+    async fn query_quickjs_version(
+        version: &str,
+        setup_js: &str,
+    ) -> (Vec<UsageData>, QuickJsCalls) {
+        let version_payload = json!({
+            "Browser": "Chrome/152.0.7977.167",
+            "User-Agent": format!("Mozilla/5.0 Antigravity/{version} Electron/44.9.1"),
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9229/devtools/browser/ag1",
+        })
+        .to_string();
+        let http = MockHttp::seq(&[
+            (200, &version_payload),
+            (
+                200,
+                r#"[{"id":"1","type":"page","url":"app://antigravity/index.html","webSocketDebuggerUrl":"ws://127.0.0.1:9229/devtools/page/1"}]"#,
+            ),
+        ]);
+        let (env, worker) = start_quickjs(setup_js);
+        let rows = query_with_env(&env, &http).await;
+        drop(env);
+        (rows.unwrap(), worker.join().unwrap())
+    }
+
+    #[tokio::test]
+    async fn cdp_summary_version_payload_routes_the_end_to_end_query() {
+        let (legacy, calls) = query_quickjs_version("2.37.9", CDP_DUAL_SUMMARY_FIXTURE).await;
+        assert_eq!(crate::remaining_percent(&legacy[0]), Some(65.0));
+        assert_eq!(
+            calls,
+            QuickJsCalls {
+                ls_summary: 1,
+                ..Default::default()
+            }
+        );
+
+        let (modern, calls) = query_quickjs_version("2.39.0", CDP_DUAL_SUMMARY_FIXTURE).await;
+        assert_eq!(crate::remaining_percent(&modern[0]), Some(88.0));
+        assert_eq!((calls.ls_summary, calls.cloud, calls.status), (0, 1, 0));
+
+        let empty_cloud = format!(
+            "{CDP_DUAL_SUMMARY_FIXTURE}\nsvc.retrieveUserQuotaSummary = () => {{ __cloudCalls++; return {{ groups: [] }}; }};"
+        );
+        let (modern, calls) = query_quickjs_version("2.39.0", &empty_cloud).await;
+        assert_eq!(crate::remaining_percent(&modern[0]), Some(72.0));
+        assert_eq!((calls.ls_summary, calls.cloud, calls.status), (0, 1, 1));
+
+        let empty_ls = format!("{CDP_DUAL_SUMMARY_FIXTURE}\nlsSummary = {{ groups: [] }};");
+        let (unknown, calls) = query_quickjs_version("2..38", &empty_ls).await;
+        assert_eq!(crate::remaining_percent(&unknown[0]), Some(88.0));
+        assert_eq!((calls.ls_summary, calls.cloud, calls.status), (1, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn cdp_summary_cloud_does_not_steal_a_sibling_ls_service() {
+        let setup = format!(
+            r#"{CDP_DUAL_SUMMARY_FIXTURE}
+            var ls2 = {{ getUserStatus() {{ return {{}}; }}, getCascadeTrajectory() {{}} }};
+            lsFiber.child = null;
+            lsFiber.sibling = {{ memoizedProps: {{ value: ls2 }}, child: coreFiber }};
+            "#
+        );
+        let (rows, calls) = query_quickjs_version("2.39.0", &setup).await;
+        assert_eq!(crate::remaining_percent(&rows[0]), Some(72.0));
+        assert_eq!((calls.ls_summary, calls.cloud, calls.status), (0, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn cdp_summary_cloud_verifies_fiber_return_ancestry() {
+        let setup = format!(
+            "{CDP_DUAL_SUMMARY_FIXTURE}\nlsFiber.child = null;\n\
+             rootEl.__reactFiber$core = coreFiber;\ncoreFiber.return = lsFiber;"
+        );
+        let (rows, calls) = eval_quickjs_target(&setup, CdpSummaryOrder::CloudOnly).await;
+        assert_eq!(
+            crate::remaining_percent(&rows.unwrap().unwrap()[0]),
+            Some(88.0)
+        );
+        assert_eq!((calls.ls_summary, calls.cloud, calls.status), (0, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn cdp_summary_cloud_prefers_the_service_on_active_ls() {
+        let setup = format!(
+            r#"{CDP_DUAL_SUMMARY_FIXTURE}
+            var direct = {{
+              retrieveUserQuotaSummary(arg) {{
+                __cloudCalls++;
+                if (this !== direct || !arg || typeof arg !== 'object' || Object.keys(arg).length !== 0)
+                  throw Error('expected activeLs.cloudCodeService.retrieveUserQuotaSummary({{}})');
+                return {{ buckets: [{{ bucketId: 'gemini-5h', remainingFraction: 0.81 }}] }};
+              }}
+            }};
+            Object.defineProperty(ls, 'cloudCodeService', {{ value: direct }});
+            "#
+        );
+        let (rows, calls) = eval_quickjs_target(&setup, CdpSummaryOrder::CloudOnly).await;
+        assert_eq!(
+            crate::remaining_percent(&rows.unwrap().unwrap()[0]),
+            Some(81.0)
+        );
+        assert_eq!((calls.ls_summary, calls.cloud, calls.status), (0, 1, 0));
+    }
+
+    #[tokio::test]
+    async fn cdp_summary_status_fallback_reaches_the_same_ls_past_4000_fibers() {
+        let setup = format!(
+            r#"{CDP_DUAL_SUMMARY_FIXTURE}
+            lsFiber.child = null;
+            ls.retrieveUserQuotaSummary = undefined;
+            var node = lsFiber;
+            for (let i = 0; i < 4500; i++) node = {{ child: node }};
+            rootEl.__reactContainer$fixture = node;
+            "#
+        );
+        let (rows, calls) = eval_quickjs_target(&setup, CdpSummaryOrder::CloudOnly).await;
+        assert_eq!(
+            crate::remaining_percent(&rows.unwrap().unwrap()[0]),
+            Some(72.0)
+        );
+        assert_eq!((calls.ls_summary, calls.cloud, calls.status), (0, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn cdp_summary_ls_then_cloud_retries_empty_or_non_array_summary() {
+        for unusable in ["{ groups: [] }", "{ buckets: 'pending' }"] {
+            let setup = format!("{CDP_DUAL_SUMMARY_FIXTURE}\nlsSummary = {unusable};");
+            let (rows, calls) = eval_quickjs_target(&setup, CdpSummaryOrder::LsThenCloud).await;
+            assert_eq!(
+                crate::remaining_percent(&rows.unwrap().unwrap()[0]),
+                Some(88.0)
+            );
+            assert_eq!((calls.ls_summary, calls.cloud, calls.status), (1, 1, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn cdp_summary_ls_then_cloud_retains_region_errors_and_disabled_sentinels() {
+        let setup = format!(
+            "{CDP_DUAL_SUMMARY_FIXTURE}\nls.getUserStatus = undefined;\n\
+             lsSummary = {{ groups: [], error: {{ reason: 'UNSUPPORTED_LOCATION' }} }};"
+        );
+        let (rows, calls) = eval_quickjs_target(&setup, CdpSummaryOrder::LsThenCloud).await;
+        assert!(matches!(
+            rows,
+            Err(TargetEvalErr::RegionUnavailable { transient: false })
+        ));
+        assert_eq!((calls.ls_summary, calls.cloud), (1, 0));
+
+        let setup = format!(
+            "{CDP_DUAL_SUMMARY_FIXTURE}\nls.getUserStatus = undefined;\n\
+             lsSummary = {{ groups: [{{ groupId: 'disabled-pool', disabled: true }}] }};"
+        );
+        let (rows, calls) = eval_quickjs_target(&setup, CdpSummaryOrder::LsThenCloud).await;
+        let rows = rows.unwrap().unwrap();
+        assert!(is_disabled_only_sentinel(&rows));
+        assert_eq!(
+            rows[0].extra.as_ref().unwrap()["disabled_pool_ids"],
+            json!(["exp-disabled-pool"])
+        );
+        assert_eq!((calls.ls_summary, calls.cloud), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn cdp_summary_status_fallback_resolves_model_oneof_in_priority_order() {
+        let configs = json!([
+            {"modelOrAlias": {"model": "direct-model", "choice": {"case": "model", "value": "ignored"}}},
+            {"modelOrAlias": {"choice": {"case": "model", "value": "string-model"}}},
+            {"modelId": "declared-model", "modelOrAlias": {"choice": {"case": "model", "value": 1532}}},
+            {"modelOrAlias": {"choice": {"case": "model", "value": 1681}}},
+            {"modelOrAlias": {"choice": {"case": "alias", "value": "ignored"}}},
+            {"modelOrAlias": {"choice": {"case": "model", "value": -1}}},
+            {"modelOrAlias": {"choice": {"case": "model", "value": 1.5}}}
+        ]);
+        let setup = format!(
+            r#"
+            var ls = {{
+              getUserStatus() {{
+                return {{ userStatus: {{ cascadeModelConfigData: {{
+                  clientModelConfigs: {configs}.map(c => ({{ ...c, quotaInfo: {{ remainingFraction: 0.5 }} }}))
+                }} }} }};
+              }}
+            }};
+            var rootEl = {{ __reactContainer$fixture: {{ memoizedProps: {{ value: ls }} }} }};
+            var document = {{ getElementById: () => rootEl }};
+            "#
+        );
+        let (rows, _) = eval_quickjs_target(&setup, CdpSummaryOrder::CloudOnly).await;
+        let rows = rows.unwrap().unwrap();
+        let pool_ids: Vec<_> = rows
+            .iter()
+            .map(|r| r.extra.as_ref().unwrap()["pool_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            pool_ids,
+            [
+                "anon-0",
+                "anon-1",
+                "anon-2",
+                "inferred-stem-declared-model",
+                "inferred-stem-direct-model",
+                "inferred-stem-model-enum-1681",
+                "inferred-stem-string-model",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cdp_version_routing_preserves_legacy_and_uses_cloud_code_service_for_v238_plus() {
+        let modern_fixture = r#"
+            globalThis.__statusCalls = 0;
+            globalThis.__cloudCalls = 0;
+            var ls = {
+              getCascadeTrajectory: function() { return {}; },
+              getUserStatus: function() {
+                globalThis.__statusCalls += 1;
+                return new Promise(function() {});
+              }
+            };
+            var coreCtx = {
+              core: {
+                cloudCodeService: {
+                  retrieveUserQuotaSummary: function(arg) {
+                    globalThis.__cloudCalls++;
+                    if (arg !== false) throw Error('expected forceRefresh=false');
+                    return Promise.resolve({
+                      response: {
+                        groups: [
+                          {
+                            displayName: 'Gemini Models',
+                            buckets: [
+                              {
+                                bucketId: 'gemini-weekly',
+                                window: 'weekly',
+                                remaining: { case: 'remainingFraction', value: 0.59 },
+                                resetTime: { seconds: '1797127773', nanos: 0 }
+                              },
+                              {
+                                bucketId: 'gemini-5h',
+                                window: '5h',
+                                remaining: { case: 'remainingFraction', value: 0.95 },
+                                resetTime: { seconds: '1796828448', nanos: 0 }
+                              }
+                            ]
+                          },
+                          {
+                            displayName: 'Claude and GPT models',
+                            buckets: [
+                              {
+                                bucketId: '3p-weekly',
+                                window: 'weekly',
+                                remaining: { case: 'remainingFraction', value: 0.99 },
+                                resetTime: { seconds: '1797125854', nanos: 0 }
+                              },
+                              {
+                                bucketId: '3p-5h',
+                                window: '5h',
+                                remaining: { case: 'remainingFraction', value: 1 }
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    });
+                  }
+                }
+              }
+            };
+            var rootEl = {
+              __reactContainer$1: {
+                memoizedProps: { value: ls },
+                child: { memoizedProps: { value: coreCtx } }
+              }
+            };
+            globalThis.document = {
+              getElementById: function(id) { return id === 'root' ? rootEl : null; },
+              body: null
+            };
+        "#;
+
+        // 1) >= 2.38（CloudOnly）：通过 core.cloudCodeService 获取全部 4 个窗口，且传入布尔 false（非 {}）
+        let (modern_rows, calls) =
+            eval_quickjs_target(modern_fixture, CdpSummaryOrder::CloudOnly).await;
+        let modern_rows = modern_rows.unwrap().expect("v2.38+ 应返回完整摘要窗口");
+        assert_eq!((calls.ls_summary, calls.cloud, calls.status), (0, 1, 0));
+        assert_eq!(modern_rows.len(), 4);
+        assert!(
+            modern_rows
+                .iter()
+                .any(|r| r.plan_name.as_deref() == Some("Antigravity（Gemini · week）"))
+        );
+        assert!(
+            modern_rows
+                .iter()
+                .any(|r| r.plan_name.as_deref() == Some("Antigravity（Claude / GPT · week）"))
+        );
+
+        // 用带 ls.getUserStatus 返回的版本再验证 LsOnly绝不读取 core.cloudCodeService
+        let legacy_only_cloud_fixture = r#"
+            globalThis.__statusCalls = 0;
+            globalThis.__cloudCalls = 0;
+            var ls = {
+              getCascadeTrajectory: function() { return {}; },
+              getUserStatus: function() {
+                globalThis.__statusCalls += 1;
+                return Promise.resolve({
+                  userStatus: {
+                    cascadeModelConfigData: {
+                      clientModelConfigs: [{
+                        label: 'Gemini 3 Pro',
+                        modelId: 'gemini-3-pro',
+                        quotaInfo: { remainingFraction: 0.72 }
+                      }]
+                    }
+                  }
+                });
+              }
+            };
+            var coreCtx = {
+              core: {
+                cloudCodeService: {
+                  retrieveUserQuotaSummary: function() {
+                    globalThis.__cloudCalls += 1;
+                    return Promise.resolve({ response: { groups: [] } });
+                  }
+                }
+              }
+            };
+            var rootEl = {
+              __reactContainer$1: {
+                memoizedProps: { value: ls },
+                child: { memoizedProps: { value: coreCtx } }
+              }
+            };
+            globalThis.document = {
+              getElementById: function(id) { return id === 'root' ? rootEl : null; },
+              body: null
+            };
+        "#;
+        let (legacy_rows, calls) =
+            eval_quickjs_target(legacy_only_cloud_fixture, CdpSummaryOrder::LsOnly).await;
+        let legacy_rows = legacy_rows.unwrap().unwrap();
+        assert_eq!(calls.cloud, 0);
+        assert_eq!(calls.status, 1, "<2.38 必须只走原方式并回退 getUserStatus");
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(crate::remaining_percent(&legacy_rows[0]), Some(72.0));
+
+        // 2) CloudOnly 传入的 forceRefresh 参数必须是布尔 false，而不是对象 {}
+        let arg_check_fixture = r#"
+            globalThis.__statusCalls = 0;
+            var coreCtx = {
+              core: {
+                cloudCodeService: {
+                  retrieveUserQuotaSummary: function(arg) {
+                    if (arg !== false) {
+                      throw Error('unexpected forceRefresh arg: ' + typeof arg);
+                    }
+                    return Promise.resolve({
+                      response: {
+                        groups: [{
+                          displayName: 'Gemini Models',
+                          buckets: [{ bucketId: 'gemini-5h', window: '5h', remaining: { case: 'remainingFraction', value: 0.88 } }]
+                        }]
+                      }
+                    });
+                  }
+                }
+              }
+            };
+            var rootEl = { __reactContainer$1: { memoizedProps: { value: coreCtx } } };
+            globalThis.document = { getElementById: function() { return rootEl; }, body: null };
+        "#;
+        let (checked_rows, _) =
+            eval_quickjs_target(arg_check_fixture, CdpSummaryOrder::CloudOnly).await;
+        let checked_rows = checked_rows
+            .unwrap()
+            .expect("必须以 false 调用 cloudCodeService");
+        assert_eq!(crate::remaining_percent(&checked_rows[0]), Some(88.0));
+
+        // 3) 旧宿主直接挂在 ls 上时保持传入对象 {}
+        let legacy_direct_fixture = r#"
+            globalThis.__statusCalls = 0;
+            var ls = {
+              retrieveUserQuotaSummary: function(arg) {
+                if (!arg || typeof arg !== 'object' || Array.isArray(arg)) {
+                  throw Error('legacy expected {} object');
+                }
+                return Promise.resolve({
+                  response: {
+                    groups: [{
+                      displayName: 'Gemini Models',
+                      buckets: [{ bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.65 }]
+                    }]
+                  }
+                });
+              },
+              getUserStatus: function() {
+                globalThis.__statusCalls += 1;
+                return Promise.resolve({});
+              }
+            };
+            var rootEl = { __reactContainer$1: { memoizedProps: { value: ls } } };
+            globalThis.document = { getElementById: function() { return rootEl; }, body: null };
+        "#;
+        let (legacy_direct_rows, calls) =
+            eval_quickjs_target(legacy_direct_fixture, CdpSummaryOrder::LsOnly).await;
+        let legacy_direct_rows = legacy_direct_rows.unwrap().unwrap();
+        assert_eq!(calls.status, 0);
+        assert_eq!(crate::remaining_percent(&legacy_direct_rows[0]), Some(65.0));
+    }
+
+    #[tokio::test]
+    async fn antigravity_removes_argon_pool_and_handles_v239_user_status_fallback() {
+        let fallback_fixture = r#"
+            globalThis.__statusCalls = 0;
+            var ls = {
+              getCascadeTrajectory: function() { return {}; },
+              getUserStatus: function() {
+                globalThis.__statusCalls += 1;
+                return Promise.resolve({
+                  userStatus: {
+                    cascadeModelConfigData: {
+                      clientModelConfigs: [
+                        {
+                          label: 'Gemini 4 Neon (High)',
+                          modelId: 'gemini-4-neon-high',
+                          modelOrAlias: { choice: { case: 'model', value: 1532 } },
+                          quotaInfo: { remainingFraction: 0.95, resetTime: { seconds: '1796828448', nanos: 0 } }
+                        },
+                        {
+                          label: 'Orchestrator (Argon)',
+                          modelId: 'gemini-pro-orchestrator-argon',
+                          modelOrAlias: { choice: { case: 'model', value: 1681 } },
+                          quotaInfo: { remainingFraction: 0.95, resetTime: { seconds: '1796828448', nanos: 0 } }
+                        },
+                        {
+                          label: 'Claude Opus 5.5 (High)',
+                          modelId: 'claude-opus-5-5-high',
+                          modelOrAlias: { choice: { case: 'model', value: 1402 } },
+                          quotaInfo: { remainingFraction: 1, resetTime: { seconds: '1796836695', nanos: 0 } }
+                        }
+                      ]
+                    }
+                  }
+                });
+              }
+            };
+            var rootEl = { __reactContainer$1: { memoizedProps: { value: ls } } };
+            globalThis.document = { getElementById: function() { return rootEl; }, body: null };
+        "#;
+        let (rows, calls) = eval_quickjs_target(fallback_fixture, CdpSummaryOrder::CloudOnly).await;
+        let rows = rows.unwrap().unwrap();
+        assert_eq!(calls.status, 1);
+        assert_eq!(
+            rows.len(),
+            2,
+            "Argon 已合并入 Gemini，不得再拆出第 3 个池：{rows:?}"
+        );
+        assert!(!rows.iter().any(|r| {
+            r.plan_name.as_deref().is_some_and(|n| n.contains("Argon"))
+                || r.extra
+                    .as_ref()
+                    .and_then(|e| e.get("pool_id"))
+                    .and_then(Value::as_str)
+                    == Some("inferred-gemini-argon")
+        }));
+        assert_eq!(infer_brand("argon"), Some(("gemini", "Gemini", 0)));
     }
 }
