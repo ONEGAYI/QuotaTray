@@ -335,8 +335,11 @@ pub(crate) struct CdpTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CdpPageScope {
     Workbench,
-    /// Antigravity for Windows 的本机 Hub 源；执行查询前另核验监听归属。
-    WindowsHub(u16),
+    /// Windows Hub 固定在 127.0.0.1；保留协议与端口，执行查询前另核验监听归属。
+    WindowsHub {
+        port: u16,
+        https: bool,
+    },
 }
 
 impl CdpPageScope {
@@ -344,7 +347,7 @@ impl CdpPageScope {
     fn matches_frame(self, url: &str) -> bool {
         match self {
             Self::Workbench => is_eligible_cdp_target_url(url),
-            Self::WindowsHub(port) => windows_hub_page_port(url) == Some(port),
+            Self::WindowsHub { .. } => windows_hub_scope(url) == Some(self),
         }
     }
 }
@@ -2778,24 +2781,26 @@ fn cdp_target_scope(
     if is_eligible_cdp_target_url(url) {
         Some(CdpPageScope::Workbench)
     } else if cfg!(any(target_os = "windows", test)) {
-        windows_hub_page_port(url).map(CdpPageScope::WindowsHub)
+        windows_hub_scope(url)
     } else {
         None
     }
 }
 
-/// Windows 独立客户端的 Hub 从首页进入同源的工作区路由。
-/// 配对 CDP 主框架时只比较 HTTPS 源，执行查询前仍须核验端口由同一安装的 Language Server 监听。
-fn windows_hub_page_port(raw_url: &str) -> Option<u16> {
+/// Windows Hub 兼容 HTTP（2.40.0）与 HTTPS；从首页进入工作区时允许切换路由，但不能换源。
+fn windows_hub_scope(raw_url: &str) -> Option<CdpPageScope> {
     let url = url::Url::parse(raw_url.trim()).ok()?;
-    if url.scheme() != "https"
-        || url.host_str() != Some("127.0.0.1")
-        || !url.username().is_empty()
-        || url.password().is_some()
+    let https = match url.scheme() {
+        "http" => false,
+        "https" => true,
+        _ => return None,
+    };
+    if url.host_str() != Some("127.0.0.1") || !url.username().is_empty() || url.password().is_some()
     {
         return None;
     }
-    url.port().filter(|&port| port > 0)
+    let port = url.port().filter(|&port| port > 0)?;
+    Some(CdpPageScope::WindowsHub { port, https })
 }
 
 /// 校验 CDP 页面目标与 `Page.getFrameTree` 主框架 URL 是否命中受信任的 Antigravity 工作台入口（#4/#5）。
@@ -7449,7 +7454,7 @@ mod desktop {
             return Err(CdpEvalError::Protocol);
         }
         let unique_context_id = matching_unique_ids[0].to_string();
-        if let CdpPageScope::WindowsHub(port) = page {
+        if let CdpPageScope::WindowsHub { port, .. } = page {
             match verify_hub(port).await {
                 Ok(true) => {}
                 Ok(false) => {
@@ -7794,10 +7799,11 @@ mod tests {
             _expected_owner: &ProcessInstance,
             page: CdpPageScope,
         ) -> Result<Value, CdpEvalError> {
-            let expected = self
-                .cdp_hub_port
-                .map_or(CdpPageScope::Workbench, CdpPageScope::WindowsHub);
-            if page != expected {
+            let hub_port = match page {
+                CdpPageScope::Workbench => None,
+                CdpPageScope::WindowsHub { port, .. } => Some(port),
+            };
+            if hub_port != self.cdp_hub_port {
                 return Err(CdpEvalError::UnverifiedPage);
             }
             self.cdp_eval_calls.lock().unwrap().push(ws_url.to_string());
@@ -9028,14 +9034,27 @@ mod tests {
         );
     }
 
+    fn windows_hub_target(url: &str) -> Value {
+        json!({
+            "id": "hub",
+            "type": "page",
+            "title": "Antigravity",
+            "url": url,
+            "webSocketDebuggerUrl": "ws://127.0.0.1:43123/devtools/page/hub",
+        })
+    }
+
     #[tokio::test]
-    async fn reads_quota_from_verified_windows_236_hub_window() {
-        for url in ["/", "/agent/fixture?view=conversation"] {
-            assert_reads_quota_from_verified_windows_hub(url).await;
+    async fn reads_quota_from_verified_windows_hub_over_http_and_https() {
+        for scheme in ["https", "http"] {
+            for path in ["/", "/agent/fixture?view=conversation"] {
+                let url = format!("{scheme}://127.0.0.1:45231{path}");
+                assert_reads_quota_from_verified_windows_hub(&url).await;
+            }
         }
     }
 
-    async fn assert_reads_quota_from_verified_windows_hub(path: &str) {
+    async fn assert_reads_quota_from_verified_windows_hub(url: &str) {
         let env = FakeEnv {
             running: true,
             cdp_candidates: vec![CdpCandidate {
@@ -9054,14 +9073,7 @@ mod tests {
             cdp_hub_port: Some(45231),
             ..FakeEnv::empty()
         };
-        let target = json!([{
-            "id": "hub",
-            "type": "page",
-            "title": "Antigravity",
-            "url": format!("https://127.0.0.1:45231{path}"),
-            "webSocketDebuggerUrl": "ws://127.0.0.1:43123/devtools/page/hub",
-        }])
-        .to_string();
+        let target = json!([windows_hub_target(url)]).to_string();
         let replies = [
             (
                 200,
@@ -9090,21 +9102,35 @@ mod tests {
     }
 
     #[test]
-    fn windows_236_hub_frame_must_keep_the_selected_https_origin() {
-        let scope = CdpPageScope::WindowsHub(45231);
-        assert!(scope.matches_frame("https://127.0.0.1:45231/#fixture"));
-        assert!(scope.matches_frame("https://127.0.0.1:45231/agent/fixture?view=conversation"));
-        for other in [
-            "https://127.0.0.1:45232/",
-            "https://127.0.0.2:45231/",
-            "https://localhost:45231/",
-            "http://127.0.0.1:45231/",
-            "https://fixture@127.0.0.1:45231/",
-            "https://example.test:45231/",
-            "app://antigravity/index.html",
-        ] {
-            assert!(!scope.matches_frame(other), "{other}");
+    fn windows_hub_frame_must_keep_the_selected_origin() {
+        for (scheme, other_scheme) in [("https", "http"), ("http", "https")] {
+            let origin = format!("{scheme}://127.0.0.1:45231");
+            let target = windows_hub_target(&format!("{origin}/"));
+            let scope = cdp_target_scope(&target, Some(43123), Some("127.0.0.1"))
+                .unwrap_or_else(|| panic!("未识别 {origin}"));
+            assert!(scope.matches_frame(&format!("{origin}/#fixture")));
+            assert!(scope.matches_frame(&format!("{origin}/agent/fixture?view=conversation")));
+            assert!(!scope.matches_frame(&format!("{other_scheme}://127.0.0.1:45231/")));
+            assert!(!scope.matches_frame(&format!("{scheme}://127.0.0.1:45232/")));
+            assert!(!scope.matches_frame("app://antigravity/index.html"));
+            for authority in [
+                "127.0.0.2:45231",
+                "localhost:45231",
+                "fixture@127.0.0.1:45231",
+                "example.test:45231",
+                "127.0.0.1:0",
+                "127.0.0.1",
+            ] {
+                let url = format!("{scheme}://{authority}/");
+                assert!(
+                    cdp_target_scope(&windows_hub_target(&url), None, None).is_none(),
+                    "{url}"
+                );
+                assert!(!scope.matches_frame(&url), "{url}");
+            }
         }
+        let target = windows_hub_target("ws://127.0.0.1:45231/");
+        assert!(cdp_target_scope(&target, None, None).is_none());
     }
 
     #[cfg(not(target_os = "android"))]
