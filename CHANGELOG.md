@@ -2,6 +2,17 @@
 
 本项目所有显著变更记录于此文件。格式基于 [Keep a CHANGELOG](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.22.4] - 2026-12-12
+
+本版本修复 Windows 上 Antigravity 2.40.0 主窗口已在前台，QuotaTray 仍提示「未找到可查询的主窗口」的问题。
+
+### Bug 修复
+
+**Antigravity 桌面窗口识别**（Windows 桌面端 / CLI，#192）
+
+- 现在可以从使用本机 HTTP 的工作页读取额度，原有 HTTPS 工作页继续可用
+- 从首页进入工作区后，仍要求页面协议、地址和端口一致，并核实监听端口的服务属于同一套 Antigravity 安装
+
 ## [0.22.3] - 2026-12-09
 
 本版本适配 Antigravity v2.38+ 桌面端新版额度接口并移除已下线的 Argon 分组，同时合并同一更新安装包的后台与手动下载进度，避免重复拉取。
@@ -1144,6 +1155,7 @@
 - CLI 中 clap 内置的错误骨架文案（`error:` / `Usage:`）为库英文原文，无法翻译（生态限制）（#4）
 
 <!-- 变更链接 -->
+[0.22.4]: https://github.com/ONEGAYI/QuotaTray/compare/v0.22.3...v0.22.4
 [0.22.3]: https://github.com/ONEGAYI/QuotaTray/compare/v0.22.2...v0.22.3
 [0.22.2]: https://github.com/ONEGAYI/QuotaTray/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/ONEGAYI/QuotaTray/compare/v0.22.0...v0.22.1
