@@ -11,6 +11,7 @@ import { AccountCardsSkeleton, MainWindowSkeleton, parseBootSurfaceHints, PanelP
 import { MainPanelTabs } from "./components/MainPanelTabs";
 import { MobileBottomNavigation, MobileTopBar } from "./components/MobileChrome";
 import { ProviderCard } from "./components/ProviderCard";
+import { DesktopQuotas, useWebDav } from "./components/DesktopQuotas";
 import type { SettingsTab } from "./components/settingsView";
 import { TitleBar } from "./components/TitleBar";
 import { useSessionMessages } from "./useSessionMessages";
@@ -89,6 +90,7 @@ function AppInner({ platform, initialTab, reveals }: {
   }, [qc]);
   const providers = useProviders(invalidateList);
   const settings = useSettings();
+  const desktopQuotas = useWebDav(runtime.mobile);
   const hasAccounts = Boolean(providers.data?.length);
   const snapshots = useSnapshots(!runtime.backendPolling || (observe && hasAccounts && states.isPending));
   const waitingForSamples = runtime.backendPolling && hasAccounts
@@ -243,7 +245,7 @@ function AppInner({ platform, initialTab, reveals }: {
       )}
 
       <main className="qt-main-content">
-        <header className="qt-page-heading">
+        {!(runtime.mobile && mainPanel.visible === "accounts" && (desktopQuotas.data?.enabled || desktopQuotas.isPending)) && <header className="qt-page-heading">
           <div>
             {!runtime.bottomNavigation && (
               <MainPanelTabs
@@ -271,7 +273,7 @@ function AppInner({ platform, initialTab, reveals }: {
               {t("app.addAccount")}
             </Button>
           </div>}
-        </header>
+        </header>}
 
         <div
           id="qt-main-panel"
@@ -295,7 +297,8 @@ function AppInner({ platform, initialTab, reveals }: {
                 {t("app.configError", { msg: String(providers.error) })}
               </p>
             )}
-            {providers.data != null && providers.data.length === 0 && (
+            {runtime.mobile && <DesktopQuotas localCount={providers.data?.length ?? 0} />}
+            {!(runtime.mobile && desktopQuotas.data?.enabled) && providers.data != null && providers.data.length === 0 && (
               <div className="qt-empty-state">
                 <p>{t("app.emptyTitle")}</p>
                 <span>{t("app.emptyHint")}</span>

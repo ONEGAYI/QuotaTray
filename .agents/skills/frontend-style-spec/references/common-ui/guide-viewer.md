@@ -30,8 +30,10 @@
 | 行内代码 | `qt-guide-code-inline`：0.92em 等宽（`ui-monospace, Consolas`），`padding 1px 5px`，surface 底 + border + radius-xs |
 | 引用块 | 13px，行高 1.6，`text-soft` 色，accent 左边线 3px + surface-soft 底 + radius-xs，`padding 8px 12px` |
 | 分隔线 | border-top 1px，`margin 4px 0` |
-| 图片 | `max-width: 100%` + border + radius-sm；资产未命中渲染虚线框占位（`padding 6px 10px`，text-faint，12px） |
-| 指引入口 | EditDialog 第二凭据槽 / `cliCredentialField` hint 行内的行内文字链接（`qt-guide-entry` + `qt-guide-link` 复用，`margin-top 2px`），及 ProviderCard 报错态 meta 行的 `qt-card-guide-btn`（移动端 `min-height: 44px` 且禁用 `::before` 负 inset 防邻接 `详情` 钮冲突）与错误区 `qt-provider-error-guide .qt-btn`；仅登记过指引（`GUIDE_FOR_PROVIDER`）的 native 平台渲染；`type="button"`（form 内防提交） |
+| 图片 | `max-width: min(100%, 480px)`（窄屏随正文缩小，保持原图比例） + border + radius-sm；资产未命中渲染虚线框占位（`padding 6px 10px`，text-faint，12px） |
+| 指引入口 | WebDavSettings 的配置指引按钮、EditDialog 第二凭据槽 / `cliCredentialField` hint 行内的行内文字链接（`qt-guide-entry` + `qt-guide-link` 复用，`margin-top 2px`），及 ProviderCard 报错态 meta 行的 `qt-card-guide-btn`（移动端 `min-height: 44px` 且禁用 `::before` 负 inset 防邻接 `详情` 钮冲突）与错误区 `qt-provider-error-guide .qt-btn`；仅登记过指引（`GUIDE_FOR_PROVIDER`）的 native 平台渲染；`type="button"`（form 内防提交） |
+
+2026-12-17 读图补充（草案）：指引截图以按钮承载，至少 44px 可触区域，图下 12px 操作文字。点击或键盘激活按原宽或当前 1.6 倍中较大者展开，只在图内横滚；再按恢复。
 
 **交互**：行内外链为文字链接式按钮（`qt-guide-link`，accent-strong 字 +
 hover 下划线，T-004 行内链接式），点击经 `openConsoleUrl` 打开（白名单

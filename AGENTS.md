@@ -230,7 +230,14 @@ QuotaTray/
 │   ├── Android端预览版说明.md # Android预览端说明
 │   ├── assets/          # 指引打包资产根目录
 │   │   └── bundle/ # 随应用打包的指引图片
-│   │       └── README.md # 图片资产目录说明
+│   │       ├── jianguoyun-01-account.jpg        # 坚果云账户菜单
+│   │       ├── jianguoyun-02-security.jpg       # 坚果云安全选项
+│   │       ├── jianguoyun-03-webdav-client.jpg  # 坚果云客户端关联提示
+│   │       ├── jianguoyun-04-windows-manage.png # 坚果云第三方应用管理入口
+│   │       ├── jianguoyun-05-windows-add.png    # 坚果云添加应用密码按钮
+│   │       ├── README.md                        # 图片资产目录说明
+│   │       ├── webdav-pair-en.webp              # 安卓配对界面（英文）
+│   │       └── webdav-pair-zh.webp              # 安卓配对界面（中文）
 │   ├── design/          # 设计文档
 │   │   └── tray-ring-demo.html # 托盘圆环交互演示
 │   ├── file-subtrees/   # 文件树子树视图文档目录
@@ -240,10 +247,12 @@ QuotaTray/
 │   ├── guide/           # 平台配置指引（zh/en 语言子目录）
 │   │   ├── en/ # 英文版配置指引
 │   │   │   ├── aliyun-balance-setup-guide.md # 阿里云余额监控配置指引（英文版）
-│   │   │   └── antigravity-setup-guide.md    # Antigravity 指引（英文版）
+│   │   │   ├── antigravity-setup-guide.md    # Antigravity 指引（英文版）
+│   │   │   └── webdav-setup-guide.md         # WebDAV 配置指引（英文版）
 │   │   └── zh/ # 中文版配置指引
 │   │       ├── aliyun-balance-setup-guide.md # 阿里云余额监控配置指引（中文版）
-│   │       └── antigravity-setup-guide.md    # Antigravity 指引（中文版）
+│   │       ├── antigravity-setup-guide.md    # Antigravity 指引（中文版）
+│   │       └── webdav-setup-guide.md         # WebDAV 配置指引（中文版）
 │   ├── specs/           # 规格文档
 │   │   ├── CLI-spec.md          # CLI 规格（M2b）
 │   │   ├── console-link-spec.md # 控制台直达规格（#59）

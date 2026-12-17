@@ -1,7 +1,7 @@
 // 配置指引文档与打包图片资产的唯一收集点（vite import 管线）。
 //
 // 进包方式（预研 §六定案）：md 经 `?raw` eager glob 编译期内联为字符串；
-// 图片源放 docs/assets/bundle/（目录暂无图片资产，所有者 2026-08-30 定），
+// 图片源放 docs/assets/bundle/，
 // 经 `?url` glob 引用后由 vite 复制进 dist/assets 哈希命名——dev/build/
 // 桌面/Android/便携版天然一致，文档内引用名与打包名经本模块映射解耦。
 //

@@ -46,6 +46,8 @@ export default defineConfig({
   plugins: [react(), tailwindcss(), bundleInventory()],
   clearScreen: false,
   server: {
+    // 指引位于应用根外，dev 与 jsdom 懒加载只额外放行这两处公开资源。
+    fs: { allow: [".", "../../docs/guide", "../../docs/assets/bundle"] },
     port: devPort,
     strictPort: true,
   },

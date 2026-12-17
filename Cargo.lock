@@ -3463,6 +3463,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b66c2058c55a409d601666cffe35f04333cf1013010882cec174a7467cd4e21c"
 dependencies = [
  "memchr",
+ "serde",
 ]
 
 [[package]]
@@ -3579,14 +3580,19 @@ dependencies = [
 name = "quota-desktop"
 version = "0.22.4"
 dependencies = [
+ "aes-gcm",
+ "argon2",
  "async-trait",
  "base64 0.22.1",
  "dirs 6.0.0",
+ "getrandom 0.3.4",
  "image",
  "jni",
  "log",
  "ndk-context",
+ "quick-xml",
  "quota-core",
+ "reqwest 0.12.28",
  "rusqlite",
  "serde",
  "serde_json",
@@ -3609,6 +3615,7 @@ dependencies = [
  "windows-core 0.61.2",
  "windows-sys 0.61.2",
  "winreg 0.55.0",
+ "zeroize",
 ]
 
 [[package]]

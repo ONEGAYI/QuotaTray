@@ -6,6 +6,11 @@ const css = await readFile(new URL("../src/index.css", import.meta.url), "utf8")
 const ui = await readFile(new URL("../src/components/ui.tsx", import.meta.url), "utf8");
 const usageStats = await readFile(new URL("../src/components/UsageStatsPage.tsx", import.meta.url), "utf8");
 
+test("Android 系统安全区上报为零时，顶栏与底栏也不碰系统图标和手势条", () => {
+  assert.match(css, /\.qt-mobile-topbar\s*\{[^}]*padding:\s*max\(28px, env\(safe-area-inset-top\)\)/);
+  assert.match(css, /\.qt-mobile-bottom-nav\s*\{[^}]*padding:\s*4px 10px max\(24px, env\(safe-area-inset-bottom\)\)/);
+});
+
 test("统计曲线色槽由明暗成对 CSS 令牌单一维护（DT-001/T-013）", () => {
   const darkRoot = css.match(/:root\.dark\s*\{(?<body>[^}]*)\}/s)?.groups?.body ?? "";
   for (let slot = 1; slot <= 4; slot += 1) {

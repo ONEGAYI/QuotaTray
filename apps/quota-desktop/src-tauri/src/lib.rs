@@ -51,6 +51,7 @@ mod tray;
 mod tray;
 mod update_ctl;
 mod update_download;
+mod webdav;
 mod webview_memory;
 
 use quota_core::{RuntimeMode, SecretStore};
@@ -128,6 +129,7 @@ fn setup_surfaces(app: &tauri::AppHandle) -> Result<(), String> {
             .commit_guard
             .with_config_write(|| poll_sched::reload(app, &state));
         theme_watch::spawn(app.clone());
+        webdav::spawn(app.clone());
         // 更新检测轮询调度：spawn 后立即首次判定，「启动时检测」由首判覆盖
         update_ctl::spawn_scheduler(app.clone());
     }
@@ -417,6 +419,10 @@ pub fn run() {
             commands::test_template,
             commands::validate_script,
             commands::test_script,
+            webdav::webdav_status,
+            webdav::webdav_configure,
+            webdav::webdav_disable,
+            webdav::webdav_sync,
             commands::query_provider,
             commands::get_provider_state,
             commands::get_provider_states,

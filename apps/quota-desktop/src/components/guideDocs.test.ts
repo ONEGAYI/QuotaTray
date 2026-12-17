@@ -5,6 +5,22 @@ import { BUNDLE_ASSETS, GUIDE_DOCS, GUIDE_FOR_PROVIDER, bundleImageSrc, resolveG
 // 缺失回退；以及手写 GUIDE_FOR_PROVIDER 与 vite glob 实际收录的一致性。
 
 describe("resolveGuideDoc", () => {
+  it.each(["zh", "en"] as const)("WebDAV 指引可在 %s 版中离线打开", (lang) => {
+    const key = "webdav-setup-guide.md";
+    expect(resolveGuideDoc("webdav", lang)).toEqual({ lang, key });
+    expect(GUIDE_DOCS[lang][key]).toContain("QuotaTray/quota-v1.bin");
+    const refs = [...GUIDE_DOCS[lang][key].matchAll(/!\[[^\]]*\]\((assets\/bundle\/[^)]+)\)/g)];
+    const sources = refs.map(([, src]) => src);
+    expect(sources).toEqual(expect.arrayContaining([
+      "assets/bundle/jianguoyun-04-windows-manage.png",
+      "assets/bundle/jianguoyun-05-windows-add.png",
+      "assets/bundle/jianguoyun-01-account.jpg",
+      "assets/bundle/jianguoyun-02-security.jpg",
+      "assets/bundle/jianguoyun-03-webdav-client.jpg",
+      `assets/bundle/webdav-pair-${lang}.webp`,
+    ]));
+    for (const [, src] of refs) expect(bundleImageSrc(src), src).toBeTruthy();
+  });
   it("契约：请求语言收录了同名文档时返回该语言档", () => {
     expect(resolveGuideDoc("aliyun_bss", "zh")).toEqual({
       lang: "zh",

@@ -8,8 +8,10 @@
 
 - 文档内写相对仓库 `docs/` 的路径：`![截图说明](assets/bundle/文件名.png)`
 - 支持扩展名：`png` / `jpg` / `jpeg` / `svg` / `webp`
-- 暂无图片资产（2026-08-30 所有者定案：渲染器先具备图片能力，资产
-  后续按需补充）；文件缺失时指引页渲染「图片缺失」占位，不阻塞文档
+- `webdav-pair-{zh,en}.webp`：QuotaTray Android 调试版配对表单实截（API 36.1 模拟器，未填写账号与凭据），仅裁取表单区域。
+- `jianguoyun-*.jpg`：2026-12-17 在 Codex 内置浏览器实拍的坚果云网页局部，依次为账户菜单、安全选项和转至客户端的提示；中英文指引共用。
+- `jianguoyun-04-windows-manage.png`、`jianguoyun-05-windows-add.png`：用户提供的坚果云 Windows 7.2.12 实拍控件裁图，仅含管理入口和添加应用密码按钮。
+- 文件缺失时指引页渲染「图片缺失」占位，不阻塞文档
 
 ## 注意
 

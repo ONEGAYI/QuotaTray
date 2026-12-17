@@ -49,6 +49,7 @@ QuotaTray/
         │   │   ├── clearConfigView.ts                     # 清空确认纯逻辑
         │   │   ├── configTransferView.test.ts             # 迁移视图测试
         │   │   ├── configTransferView.ts                  # 迁移视图纯逻辑
+        │   │   ├── DesktopQuotas.tsx                      # 电脑额度只读快照
         │   │   ├── dragSortView.test.ts                   # 拖拽排序逻辑测试
         │   │   ├── dragSortView.ts                        # 拖拽排序几何纯逻辑
         │   │   ├── EditDialog.test.tsx                    # 编辑页控件渲染测试
@@ -81,6 +82,7 @@ QuotaTray/
         │   │   ├── MetricFallbackToast.test.tsx           # 回退toast渲染测试
         │   │   ├── MetricFallbackToast.tsx                # 试查回退警告toast
         │   │   ├── MobileChrome.tsx                       # 移动端应用壳组件
+        │   │   ├── MobileQuotaWindow.tsx                  # 移动端共用额度窗口
         │   │   ├── nativeProviderGroups.test.ts           # 平台分组测试
         │   │   ├── nativeProviderGroups.ts                # 平台分组纯逻辑
         │   │   ├── NativeProviderPicker.tsx               # 跨端平台聚合选择器
@@ -126,7 +128,9 @@ QuotaTray/
         │   │   ├── usageLegendView.ts                     # 聚焦组合浮层纯逻辑
         │   │   ├── UsageStatsPage.refresh.test.tsx        # 统计页刷新同步集成测试
         │   │   ├── UsageStatsPage.test.ts                 # 使用统计窗口名契约测试
-        │   │   └── UsageStatsPage.tsx                     # 跨端使用统计页
+        │   │   ├── UsageStatsPage.tsx                     # 跨端使用统计页
+        │   │   ├── WebDav.test.tsx                        # 额度同步交互契约
+        │   │   └── WebDavSettings.tsx                     # 额度同步配对与管理
         │   ├── display.test.ts           # display 文案测试
         │   ├── display.ts                # 时间与百分比文案
         │   ├── i18n/                     # 轻量自写 i18n
@@ -194,6 +198,7 @@ QuotaTray/
         │   │   ├── tray_mobile.rs          # 移动托盘空实现
         │   │   ├── update_ctl.rs           # 更新检测控制
         │   │   ├── update_download.rs      # 合并安装包并发下载
+        │   │   ├── webdav.rs               # WebDAV 加密快照同步
         │   │   ├── webview_memory.rs       # 悬停窗显隐与内存策略
         │   │   └── window_geometry.rs      # 主窗本机几何与多屏恢复纯函数
         │   ├── tauri.android.conf.json # Android Tauri配置
