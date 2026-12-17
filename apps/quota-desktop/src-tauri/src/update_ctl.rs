@@ -840,6 +840,7 @@ mod tests {
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(UpdateCtlState::default()),
             installer_downloads: Default::default(),
+            webdav: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: std::sync::RwLock::new(HashMap::new()),
             catalog: std::sync::RwLock::new(catalog),

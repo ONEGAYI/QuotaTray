@@ -19,6 +19,13 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+getrandom.workspace = true
+reqwest.workspace = true
+quick-xml = { version = "0.38", features = ["serialize"] }
+zeroize.workspace = true
+base64.workspace = true
 quota-core = { path = "../../../crates/quota-core", features = ["flexi-logging"] }
 tauri = { version = "2", features = ["image-png"] }
 tauri-plugin-dialog = "2.7.2"
@@ -68,7 +75,6 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 rusqlite = { workspace = true } # 迁移降级契约测试：并发独占连接注入历史库写失败（#130）
-base64 = { workspace = true }   # 头像规整测试：回解 data URL 校验缩放结果
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dev-dependencies]
 tauri = { version = "2", features = ["test"] } # 单实例插件初始化早于 AppState 的状态契约

@@ -1243,6 +1243,9 @@ pub(crate) fn clear_all_data_with_barrier(state: &AppState) -> Result<(), String
         failures.push(format!("本次运行的查询历史清空失败：{e}"));
     }
     // 同步中止任何在途 GitHub 授权并清空持久化凭据与 ETag 缓存
+    if crate::webdav::clear(state).is_err() {
+        failures.push("清空 WebDAV 配对和快照失败".into());
+    }
     state.github_auth.cancel_active();
     let github_auth_err = quota_core::github_auth::clear_github_auth(state.paths.root())
         .err()
@@ -2934,6 +2937,8 @@ pub(crate) async fn refetch_for_source(
     let (outcome, maybe_action) = result?;
     #[cfg(desktop)]
     if outcome.ok {
+        // 原生、模板、脚本共享同一条成功提交链；同步只读取已通过来源校验的额度投影。
+        state.webdav.changed.notify_one();
         crate::message_center::prune(app, &state);
     }
 
@@ -7165,6 +7170,7 @@ mod tests {
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             installer_downloads: Default::default(),
+            webdav: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: std::sync::RwLock::new(std::collections::HashMap::new()),
             catalog: std::sync::RwLock::new(catalog),
@@ -7343,6 +7349,7 @@ mod tests {
             resolved_theme: std::sync::RwLock::new(false),
             update_ctl: std::sync::RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             installer_downloads: Default::default(),
+            webdav: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: std::sync::RwLock::new(std::collections::HashMap::new()),
             catalog: std::sync::RwLock::new(catalog),

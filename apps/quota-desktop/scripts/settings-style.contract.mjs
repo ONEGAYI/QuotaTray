@@ -8,6 +8,21 @@ const app = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
 const zh = await readFile(new URL("../src/i18n/zh.ts", import.meta.url), "utf8");
 const en = await readFile(new URL("../src/i18n/en.ts", import.meta.url), "utf8");
 const types = await readFile(new URL("../src/types.ts", import.meta.url), "utf8");
+const css = await readFile(new URL("../src/index.css", import.meta.url), "utf8");
+
+test("弹窗右上关闭提示在裁剪框内向下展开，右侧对齐", () => {
+  const rule = css.match(/\.qt-dialog-header > \.qt-icon-btn\[data-tooltip\]::after\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(rule, /bottom:\s*auto/);
+  assert.match(rule, /top:\s*calc\(100% \+ 7px\)/);
+  assert.match(rule, /right:\s*0/);
+  assert.match(rule, /left:\s*auto/);
+  assert.match(css, /\.qt-dialog-header > \.qt-icon-btn\[data-tooltip\]:is\(:hover, :focus-visible\)::after\s*\{[^}]*transform:\s*none/);
+});
+
+test("同步弹窗避开 45px 标题栏，Android 导航路径在零安全区时仍避开状态栏", () => {
+  assert.match(css, /\.qt-dialog\.qt-dialog-dav\s*\{[^}]*max-height:\s*calc\(100dvh - 106px\)/);
+  assert.match(css, /:is\(\.qt-dialog-settings, \.qt-dialog-dav, \.qt-dialog-guide\) \.qt-dialog-header\s*\{[^}]*padding-top:\s*max\(28px, env\(safe-area-inset-top\)\)/);
+});
 
 test("设置页签类型单一事实源：SettingsTab 含 network（#133）", () => {
   // 页签字面量此前散布 SettingsDialog 与 App 两处、加页签常漏同步——

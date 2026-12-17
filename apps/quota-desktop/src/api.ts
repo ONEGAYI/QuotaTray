@@ -35,7 +35,35 @@ export interface MessageCenterSnapshot {
   seen: string[];
 }
 
+export interface WebDavPair { base: string; user: string; password: string; secret: string }
+type WebDavStep = "base" | "folder" | "read" | "create" | "upload";
+export type WebDavFault = string | { http: { step: WebDavStep; status: number; property?: number } }
+  | { connection: { step: WebDavStep } };
+export interface WebDavView {
+  enabled: boolean;
+  error: WebDavFault | null;
+  rows: {
+    provider: string;
+    name?: string;
+    slot?: string;
+    at: number;
+    windows: {
+      label: string;
+      remaining: number | null;
+      unit?: string;
+      used?: number;
+      total?: number;
+      valid?: boolean;
+      reset_at: number | null;
+    }[];
+  }[];
+}
+
 export const api = {
+  webdavStatus: (): Promise<WebDavView> => invoke("webdav_status"),
+  webdavConfigure: (pair: WebDavPair, test: boolean): Promise<WebDavView> => invoke("webdav_configure", { pair, test }),
+  webdavSync: (): Promise<WebDavView> => invoke("webdav_sync"),
+  webdavDisable: (): Promise<void> => invoke("webdav_disable"),
   /** 启动状态：pendingPortableInit=true 时前端渲染便携首启确认页。 */
   getBootState: (): Promise<BootStateDto> => invoke("get_boot_state"),
   setMainWindowTab: (tab: MainPanel): Promise<void> => invoke("set_main_window_tab", { tab }),

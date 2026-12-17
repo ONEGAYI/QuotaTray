@@ -832,6 +832,7 @@ pub struct AppState {
     pub(crate) installer_downloads: crate::update_download::InstallerDownloads,
     /// GitHub OAuth Device Flow 在途授权会话控制器（更新检测提额用）。
     pub github_auth: crate::github_auth_ctl::GithubAuthCtl,
+    pub(crate) webdav: crate::webdav::Controller,
     /// 上次峰谷检测时全部启用条目的判定快照（条目 id → 峰/谷）。
     /// 每分钟调度比对（`tray::rebuild_on_peak_flip`，覆盖全部有峰谷配置
     /// 的条目而非仅图标条目——主窗卡片与悬停面板同样消费该判定），
@@ -1211,6 +1212,7 @@ impl AppState {
                 ..Default::default()
             }),
             installer_downloads: Default::default(),
+            webdav: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: RwLock::new(HashMap::new()),
             history: Mutex::new(history),
@@ -1404,6 +1406,7 @@ mod tests {
             resolved_theme: RwLock::new(false),
             update_ctl: RwLock::new(crate::update_ctl::UpdateCtlState::default()),
             installer_downloads: Default::default(),
+            webdav: Default::default(),
             github_auth: crate::github_auth_ctl::GithubAuthCtl::default(),
             last_peak: RwLock::new(HashMap::new()),
             catalog: RwLock::new(catalog),

@@ -106,6 +106,7 @@ function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => 
       case "reorder_providers": return immediate(args);
       case "plugin:window|close": return close();
       case "get_message_center_state": return { messages: [], seen: [] };
+      case "webdav_status": case "webdav_sync": return samples.webdav ?? { enabled:false, rows:[], error:null };
       case "get_snapshots": case "get_provider_states": return samples[cmd] ?? {};
       case "get_querying_providers": case "list_native_metas": case "set_app_foreground": case "get_history": return [];
       case "plugin:window|is_maximized": return false;
@@ -113,6 +114,24 @@ function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => 
   }, { shouldMockEvents: true });
   return { reorder, immediate, close };
 }
+
+it.each([{ids: []}, {ids: ["Local"]}])("电脑快照和本机条目各自计数，本机为空不显示零账户 $ids", async ({ids}) => {
+  history.replaceState(null, "", "/index.html?platform=android");
+  const webdav = { enabled:true, error:null, rows:[{provider:"codex",at:Date.now(),windows:[
+    {label:"week",remaining:44,unit:"%",reset_at:Date.now()+86_400_000},
+  ]}] };
+  mockMain(Promise.resolve({platform:"android"}), ids, () => false, { webdav });
+  await mountWindow();
+  const panel=await screen.findByRole("tabpanel");
+  await within(panel).findByText("44%");
+  expect(screen.queryByText("0 个账户")).toBeNull();
+  expect(within(panel).getByRole("heading",{name:/电脑快照.*1/})).toBeTruthy();
+  expect(within(panel).queryAllByRole("heading",{name:/本机账户.*1/})).toHaveLength(ids.length);
+  expect(within(panel).getByText("每周额度")).toBeTruthy();
+  expect(within(panel).getByRole("meter").getAttribute("aria-valuenow")).toBe("44");
+  expect(screen.queryByText("week")).toBeNull();
+  expect(screen.queryByText(zh["app.emptyTitle"])).toBeNull();
+});
 
 it.each(["get_snapshots", "get_provider_states"])("账户已返回时仍显示骨架，首份 %s 读数到达立即显示", async (first) => {
   const ipc = pending<object>();

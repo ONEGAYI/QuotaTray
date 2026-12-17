@@ -82,6 +82,28 @@ function renderWithSnapshot(
   return html;
 }
 
+it.each(["amount", "auto"] as const)("手机脚本多窗口沿用主度量 %s 和各自阈值", (metric) => {
+  const client = new QueryClient();
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <ProviderCard mobile intervalMinutes={5} thresholdPercent={20} onEdit={() => {}}
+        entry={{ id: "custom", name: "用量", kind: { type: "script", code: "" }, enabled: true, primary_metric: metric }}
+        snapshot={{ at: 123, data: [
+          { plan_name: "five_hour", used: 7, remaining: 3, total: 10, unit: "credits" },
+          { plan_name: "week", used: 85, unit: "%", reset_at: 1800000000000 },
+        ] }} />
+    </QueryClientProvider>,
+  );
+  client.clear();
+  expect(html).toContain("5 小时额度");
+  expect(html).toContain("每周额度");
+  expect(html).toContain(metric === "amount" ? "3 credits" : "30%");
+  expect(html).toContain('aria-valuenow="30"');
+  expect(html).toContain('aria-valuenow="15"');
+  expect(html).toMatch(/class="is-alert">15%/);
+  expect(html).toContain(new Date(1800000000000).toISOString());
+});
+
 describe("主窗定价的实际渲染", () => {
   it("桌面卡片从共享结果显示实际额度，不依赖轮询缓存", () => {
     const client = new QueryClient();

@@ -6,6 +6,7 @@ const paths = new Set(Object.keys(import.meta.glob("../../../../docs/guide/{zh,e
 export const GUIDE_FOR_PROVIDER: Readonly<Record<string, string>> = {
   aliyun_bss: "aliyun-balance-setup-guide.md",
   antigravity: "antigravity-setup-guide.md",
+  webdav: "webdav-setup-guide.md",
 };
 
 export function resolveGuideDoc(

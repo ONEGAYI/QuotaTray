@@ -232,6 +232,98 @@ button:disabled, .qt-btn[aria-disabled="true"] { cursor: not-allowed; }
   to { transform: translateY(0); filter: blur(0); opacity: 1; }
 }
 .qt-provider-list { display: grid; gap: 11px; }
+.qt-dav-stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; font-size: 13px; }
+.qt-dav-stack p { margin: 0; line-height: 1.55; }
+.qt-dav-stack h3 { font-size: 14px; font-weight: 600; margin: 0; }
+.qt-dav-line { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.qt-dav-remote, .qt-dav-entry { margin-bottom: 12px; }
+/* 桌面 45px 标题栏高于遮罩，居中弹窗上下各留 53px。 */
+body:not(.qt-mobile-runtime) .qt-dialog.qt-dialog-dav { max-height: calc(100dvh - 106px); }
+.qt-dav-remote { gap: 10px; }
+.qt-dav-group { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 16px; font-weight: 650; }
+.qt-dav-group .qt-badge { padding: 1px 7px; font-weight: 500; background: var(--qt-accent-soft); color: var(--qt-accent-strong); }
+.qt-dav-local { margin: 22px 0 12px; }
+.qt-dav-remote .qt-dav-refresh { color: var(--qt-accent-strong); padding: 0 6px; }
+.qt-dav-card { min-width: 0; padding: 16px; border: 1px solid var(--qt-border); background: var(--qt-surface); border-radius: var(--qt-radius-lg); }
+.qt-dav-brand { display: flex; gap: 9px; align-items: center; margin-bottom: 16px; }
+.qt-dav-brand .qt-dav-logo { width: 32px; height: 32px; border-radius: var(--qt-radius-sm); }
+.qt-dav-brand .qt-dav-logo img { width: 22px; height: 22px; }
+.qt-dav-identity { flex: 1; min-width: 0; }
+.qt-dav-brand h3 { font-size: 16px; font-weight: 650; overflow-wrap: anywhere; }
+.qt-dav-meta { display: flex; flex-wrap: wrap; gap: 2px 8px; justify-content: space-between; margin-top: 2px; font-size: 12px; line-height: 1.5; color: var(--qt-text-soft); overflow-wrap: anywhere; }
+.qt-quota-pool h4 { margin: 0 0 12px; color: var(--qt-text-soft); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.qt-quota-tabs { display: flex; overflow-x: auto; margin: -8px 0 14px; box-shadow: inset 0 -1px var(--qt-border); }
+.qt-quota-tabs button {
+  flex: 1 0 auto; min-width: 44px; min-height: 44px; padding: 0 14px; border: 0;
+  background: transparent; color: var(--qt-text-soft); font-size: 14px; font-weight: 600; white-space: nowrap;
+}
+.qt-quota-tabs button[aria-selected="true"] { color: var(--qt-accent-strong); box-shadow: inset 0 -2px var(--qt-accent); }
+.qt-quota-tabs button:active { background: var(--qt-accent-soft); }
+.qt-quota-tabs button:focus-visible { outline-offset: -3px; }
+.qt-quota-window + .qt-quota-window { margin-top: 16px; }
+.qt-quota-line, .qt-quota-details { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; justify-content: space-between; }
+.qt-quota-label { font-size: 14px; font-weight: 550; overflow-wrap: anywhere; }
+.qt-quota-value, .qt-quota-details { color: var(--qt-text-soft); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.qt-quota-value { margin-left: auto; text-align: right; }
+.qt-quota-value strong { color: var(--qt-accent-strong); font-size: 21px; line-height: 1.2; letter-spacing: -.02em; font-weight: 650; }
+.qt-quota-value strong.is-alert { color: var(--qt-danger); }
+.qt-quota-unavailable { display: block; color: var(--qt-warning); }
+.qt-quota-track { height: 6px; border-radius: var(--qt-radius-xs); background: var(--qt-border); margin-top: 9px; overflow: hidden; }
+.qt-quota-track > span { display: block; height: 100%; border-radius: inherit; background: var(--qt-accent); }
+.qt-quota-track > span.is-alert { background: var(--qt-danger); }
+.qt-quota-details { margin-top: 8px; }
+.qt-quota-details time { display: flex; align-items: center; gap: 5px; }
+.qt-quota-details time svg { flex: none; }
+
+/* 同步管理：区分“已启用”和本次操作成功，时间按各订阅的实际查询记录展示。 */
+body:not(.qt-mobile-runtime) .qt-dialog.qt-dav-manager { width: min(100%, 510px); }
+.qt-dialog-dav .qt-dialog-footer { flex-wrap: wrap; font-size: 14px; }
+.qt-dialog-dav .qt-btn { white-space: nowrap; }
+.qt-dialog-dav .qt-dav-stop { margin-right: auto; padding-inline: 6px; }
+.qt-dialog-dav .qt-dav-stop:hover { color: var(--qt-danger); background: var(--qt-danger-soft); }
+.qt-dav-manager .qt-dav-stack { gap: 18px; }
+.qt-dav-guide { justify-self: start; color: var(--qt-accent-strong); padding-inline: 6px; font-size: 13px; }
+.qt-dav-overview, .qt-dav-state, .qt-dav-route, .qt-dav-route > span { display: flex; align-items: center; }
+.qt-dav-overview { flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.qt-dav-state { gap: 12px; }
+.qt-dav-state h3 { font-size: 16px; line-height: 1.4; }
+.qt-dav-route { color: var(--qt-text-soft); font-size: 12px; gap: 10px; margin-top: 4px; flex-wrap: wrap; }
+.qt-dav-route > span + span { border-left: 1px solid var(--qt-border-strong); padding-left: 10px; gap: 4px; line-height: 1.1; }
+.qt-dav-symbol, .qt-dav-logo { display: grid; place-items: center; flex: none; }
+.qt-dav-symbol { width: 42px; height: 42px; color: var(--qt-accent-strong); background: var(--qt-accent-soft); border-radius: var(--qt-radius-md); }
+.qt-dav-symbol.is-success { color: var(--qt-success); background: var(--qt-success-soft); }
+.qt-dav-symbol.is-warning { color: var(--qt-warning); background: var(--qt-warning-soft); }
+.qt-dav-waiting { color: var(--qt-text-soft); }
+.qt-dav-summary { padding: 0 14px; background: var(--qt-surface-soft); border-radius: var(--qt-radius-md); }
+.qt-dav-columns, .qt-dav-summary li { display: flex; gap: 8px; align-items: center; padding: 10px 0; }
+.qt-dav-columns { color: var(--qt-text-soft); font-size: 12px; justify-content: space-between; }
+.qt-dav-summary ul { padding: 0; margin: 0; list-style: none; }
+.qt-dav-summary li { border-top: 1px solid var(--qt-border); }
+.qt-dav-logo { width: 24px; height: 24px; border-radius: var(--qt-radius-xs); background: var(--qt-logo-chip-bg); }
+.qt-dav-logo img { width: 17px; height: 17px; }
+.qt-dav-logo svg { color: var(--qt-logo-chip-fg); }
+.qt-dav-logo[data-source="template"] { background: var(--qt-accent-soft); }
+.qt-dav-logo[data-source="template"] svg { color: var(--qt-accent-strong); }
+.qt-dav-logo[data-source="script"] { background: var(--qt-success-soft); }
+.qt-dav-logo[data-source="script"] svg { color: var(--qt-success); }
+.qt-dav-summary .qt-dav-logo svg { width: 16px; height: 16px; }
+.qt-dav-provider { font-weight: 600; overflow-wrap: anywhere; }
+.qt-dav-summary .qt-dav-count, .qt-dav-summary time { flex-shrink: 0; }
+.qt-dav-count { font-size: 12px; color: var(--qt-text-soft); }
+.qt-dav-summary time { font-size: 12px; margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; }
+@media (max-width: 460px) {
+  .qt-dav-summary li { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; row-gap: 2px; }
+  .qt-dav-summary time { grid-column: 3; grid-row: 1 / span 2; max-width: 116px; }
+  .qt-dav-logo { grid-row: 1 / span 2; }
+  .qt-dav-count { grid-column: 2; }
+  .qt-dialog-dav .qt-dialog-footer .qt-btn { padding-inline: 8px; font-size: 13px; }
+  .qt-dav-manager .qt-dialog-footer { align-items: center; }
+}
+body.qt-mobile-runtime .qt-dav-manager .qt-dav-guide { padding-left: 0; }
+body.qt-mobile-runtime .qt-dialog-dav .qt-dialog-footer { row-gap: 4px; }
+
+body.qt-mobile-runtime .qt-dav-stack :is(.qt-btn, .qt-select, .qt-input),
+body.qt-mobile-runtime .qt-dav-entry .qt-btn { min-height: 44px; }
 /* ---- 卡片拖拽排序（左侧把手 + transform 让位动效） ---- */
 /* 把手：卡片左缘竖条药丸，内部五点间歇点列；常显半透明、hover/聚焦高亮 */
 .qt-drag-handle {
@@ -710,6 +802,11 @@ button:focus-visible {
 .qt-dialog-lg { width: min(100%, 760px); }
 .qt-dialog-header { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 18px; border-bottom: 1px solid var(--qt-border); }
 .qt-dialog-header h2 { margin: 0; font-size: 18px; font-weight: 600; }
+/* 右上角关闭钮：不能向弹窗的 overflow:hidden 边界外展开。 */
+.qt-dialog-header > .qt-icon-btn[data-tooltip]::after {
+  bottom: auto; top: calc(100% + 7px); left: auto; right: 0; transform: translateY(-3px);
+}
+.qt-dialog-header > .qt-icon-btn[data-tooltip]:is(:hover, :focus-visible)::after { transform: none; }
 .qt-dialog-header p { margin: 4px 0 0; color: var(--qt-text-soft); font-size: 13px; }
 .qt-dialog-body { min-height: 0; flex: 1; overflow-y: auto; padding: 18px; }
 .qt-dialog-footer { display: flex; flex: none; justify-content: flex-end; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--qt-border); }
@@ -1188,7 +1285,12 @@ ol.qt-guide-list { list-style: decimal; }
 .qt-guide-link { position: relative; padding: 0; border: 0; background: none; color: var(--qt-accent-strong); font: inherit; cursor: pointer; }
 .qt-guide-link:hover { text-decoration: underline; }
 .qt-guide-link::before { content: ""; position: absolute; inset: -15px -8px; }
-.qt-guide-img { max-width: 100%; border: 1px solid var(--qt-border); border-radius: var(--qt-radius-sm); }
+.qt-guide-img { display: block; max-width: min(100%, 480px); height: auto; border: 1px solid var(--qt-border); border-radius: var(--qt-radius-sm); }
+.qt-guide-pan { display: block; min-width: 0; max-width: 100%; overflow-x: auto; padding: 4px; }
+.qt-guide-zoom { display: block; max-width: 100%; min-height: 44px; text-align: left; padding: 0; border: 0; background: transparent; color: var(--qt-accent-strong); font-size: 12px; cursor: zoom-in; }
+.qt-guide-zoom[aria-expanded="true"] { cursor: zoom-out; max-width: none; width: max-content; }
+.qt-guide-zoom[aria-expanded="true"] .qt-guide-img { max-width: none; }
+.qt-guide-content, .qt-guide-p { min-width: 0; }
 .qt-guide-img-missing { display: inline-block; padding: 6px 10px; border: 1px dashed var(--qt-border); border-radius: var(--qt-radius-sm); color: var(--qt-text-faint); font-size: 12px; }
 
 /* 指引入口：第二凭据槽 hint 行内的行内文字链接（qt-guide-link 复用） */
@@ -1499,12 +1601,12 @@ body.qt-mobile-runtime { overflow: hidden; overscroll-behavior: none; }
   position: relative;
   z-index: 40;
   display: flex;
-  min-height: calc(56px + env(safe-area-inset-top));
+  min-height: calc(56px + max(28px, env(safe-area-inset-top)));
   flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: env(safe-area-inset-top) 14px 0;
+  padding: max(28px, env(safe-area-inset-top)) 14px 0;
   border-bottom: 1px solid var(--qt-border);
   background: color-mix(in srgb, var(--qt-shell) 92%, transparent);
   backdrop-filter: blur(18px);
@@ -1522,10 +1624,10 @@ body.qt-mobile-runtime { overflow: hidden; overscroll-behavior: none; }
 .qt-mobile-bottom-nav {
   z-index: 35;
   display: grid;
-  min-height: calc(64px + env(safe-area-inset-bottom));
+  min-height: calc(64px + max(24px, env(safe-area-inset-bottom)));
   flex: none;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  padding: 4px 10px env(safe-area-inset-bottom);
+  padding: 4px 10px max(24px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--qt-border);
   background: color-mix(in srgb, var(--qt-shell) 94%, transparent);
   backdrop-filter: blur(18px);
@@ -1595,6 +1697,9 @@ body.qt-mobile-runtime .qt-provider-card.is-expanded .qt-provider-route-label { 
 body.qt-mobile-runtime .qt-provider-card.is-expanded .qt-provider-model-select { visibility: visible; }
 body.qt-mobile-runtime .qt-drag-handle { width: 44px; height: 44px; top: calc(50% - 22px); left: -6px; }
 body.qt-mobile-runtime .qt-provider-primary { padding-left: 35px; }
+.qt-provider-primary.has-mobile-windows { grid-template-columns: minmax(0, 1fr); gap: 13px; }
+.qt-mobile-quota-windows { min-width: 0; }
+.qt-mobile-quota-windows + .qt-provider-meta { grid-column: 1 / -1; flex-direction: row; align-items: center; justify-content: space-between; }
 body.qt-mobile-runtime .qt-provider-actions .qt-btn,
 body.qt-mobile-runtime .qt-provider-actions .qt-icon-btn,
 body.qt-mobile-runtime .qt-menu-item { min-height: 44px; }
@@ -1615,6 +1720,13 @@ body.qt-mobile-runtime .qt-dialog {
 }
 body.qt-mobile-runtime .qt-dialog-header { min-height: calc(56px + env(safe-area-inset-top)); padding-top: env(safe-area-inset-top); }
 body.qt-mobile-runtime .qt-dialog-header .qt-icon-btn { width: 44px; height: 44px; }
+/* 部分 Android WebView 进入沉浸布局后上报零安全区。 */
+body.qt-mobile-runtime :is(.qt-dialog-settings, .qt-dialog-dav, .qt-dialog-guide) .qt-dialog-header {
+  padding-top: max(28px, env(safe-area-inset-top));
+}
+body.qt-mobile-runtime :is(.qt-dialog-settings, .qt-dialog-dav, .qt-dialog-guide) .qt-dialog-footer {
+  padding-bottom: max(24px, env(safe-area-inset-bottom));
+}
 body.qt-mobile-runtime .qt-dialog-body { padding: 16px 14px; }
 body.qt-mobile-runtime .qt-dialog-footer { min-height: calc(60px + env(safe-area-inset-bottom)); align-items: center; padding-bottom: env(safe-area-inset-bottom); }
 body.qt-mobile-runtime .qt-dialog-footer .qt-btn { min-height: 44px; }
@@ -1630,7 +1742,7 @@ body.qt-mobile-runtime .qt-dialog-settings { height: 100dvh; }
 body.qt-mobile-runtime .qt-dialog-edit { height: 100dvh; }
 body.qt-mobile-runtime .qt-settings-layout { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
 body.qt-mobile-runtime .qt-settings-nav { flex-direction: row; border-right: 0; border-bottom: 1px solid var(--qt-border); padding: 8px; }
-body.qt-mobile-runtime .qt-settings-nav button { min-height: 44px; flex: 1; justify-content: center; }
+body.qt-mobile-runtime .qt-settings-nav button { min-height: 44px; flex: 1; justify-content: center; gap: 4px; padding-inline: 6px; }
 body.qt-mobile-runtime .qt-settings-content { padding: 10px 14px; }
 
 body.qt-mobile-runtime .qt-native-picker-trigger { min-height: 44px; }

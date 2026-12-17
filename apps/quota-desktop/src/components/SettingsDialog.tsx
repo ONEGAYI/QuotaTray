@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { api } from "../api";
+import { WebDavSettings } from "./WebDavSettings";
 import { relativeTime } from "../display";
 import { useLang } from "../i18n";
 import type { TextKey } from "../i18n";
@@ -1254,6 +1255,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
             </>
           ) : (
             <>
+              <WebDavSettings mobile={mobile} />
               <div className="qt-transfer-intro">
                 <span className="qt-transfer-intro-icon">
                   <AlertTriangle size={18} aria-hidden="true" />

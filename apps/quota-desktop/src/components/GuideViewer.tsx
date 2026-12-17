@@ -93,6 +93,23 @@ function GuideBlockView({
   }
 }
 
+function GuideImage({ src, alt }: { src: string; alt: string }) {
+  const { t } = useLang();
+  const [width, setWidth] = useState<number>();
+  return (
+    <span className="qt-guide-pan">
+      <button type="button" className="qt-guide-zoom" aria-expanded={width != null}
+        onClick={event => {
+          const img = event.currentTarget.querySelector("img");
+          if (img) setWidth(width ? undefined : Math.max(img.naturalWidth, img.clientWidth * 1.6));
+        }}>
+        <img src={src} alt={alt} className="qt-guide-img" loading="lazy" style={{ width }} />
+        <span>{t(width ? "guide.shrink" : "guide.zoom")}</span>
+      </button>
+    </span>
+  );
+}
+
 function InlineTokens({
   tokens,
   onOpenLink,
@@ -127,13 +144,7 @@ function InlineTokens({
           case "image": {
             const src = bundleImageSrc(token.src);
             return src ? (
-              <img
-                key={i}
-                src={src}
-                alt={token.alt}
-                className="qt-guide-img"
-                loading="lazy"
-              />
+              <GuideImage key={i} src={src} alt={token.alt} />
             ) : (
               <span key={i} className="qt-guide-img-missing">
                 {t("edit.guideImageMissing", { alt: token.alt })}

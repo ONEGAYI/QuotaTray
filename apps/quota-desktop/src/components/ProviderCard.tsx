@@ -48,6 +48,7 @@ import {
 } from "./providerCardView";
 import { resolveGuideDoc } from "./guideIndex";
 import { ProviderAvatar } from "./ProviderAvatar";
+import { MobileQuotaWindow } from "./MobileQuotaWindow";
 import {
   pricingModelChoices,
   resolveProviderPricingView,
@@ -193,6 +194,8 @@ export const ProviderCard = memo(function ProviderCard({
   const activeItems = activePool?.items ?? [];
   const mainData = activeItems[0]?.data ?? view.data[0];
   const multiWindow = activeItems.length > 1;
+  // 迁移的本机 AGY 条目保留原有池选择与单池布局；手机上的 AGY 查询走电脑快照。
+  const mobileWindows = mobile && !isAntigravity && activeItems.length > 0;
   // 即使选中的池或单池返回只剩 1 个窗口，仍保留其周期（或池·周期）标签，不退化成笼统「剩余额度」
   const hasPoolMeta = isAntigravity && Boolean(mainData && hasPooledWindowMeta(mainData));
   const singleWindowLabel = hasPoolTabs
@@ -388,7 +391,7 @@ export const ProviderCard = memo(function ProviderCard({
           onKeyDown={dragHandleProps.onKeyDown}
         />
       )}
-      <div className="qt-provider-primary">
+      <div className={mobileWindows ? "qt-provider-primary has-mobile-windows" : "qt-provider-primary"}>
         <div className="qt-provider-identity">
           <ProviderAvatar
             avatar={entry.avatar}
@@ -475,7 +478,13 @@ export const ProviderCard = memo(function ProviderCard({
           </div>
         </div>
 
-        {hasPoolTabs ? (
+        {mobileWindows ? (
+          <div className="qt-mobile-quota-windows">
+            {activeItems.map(({ data, index }) =>
+              <MobileQuotaWindow key={index} data={data} index={index} single={!multiWindow}
+                metric={entry.primary_metric ?? "auto"} alert={thresholdStates[index]} />)}
+          </div>
+        ) : hasPoolTabs ? (
           <div className="qt-provider-balance-col">
             {poolGroups.length <= 5 ? (
               <SegmentedControl
