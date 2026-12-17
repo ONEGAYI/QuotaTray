@@ -135,18 +135,27 @@ export function DesktopQuotas({ localCount = 0 }: { localCount?: number }) {
   const labels = useSnapshotLabels(data?.rows ?? []);
   const running = useRef(false);
   const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
   const refresh = useCallback(async () => {
     if (running.current) return;
     running.current = true;
     setBusy(true);
     try {
-      await api.webdavSync();
-      setFailed(false);
-    } catch {
-      setFailed(true);
-    } finally {
+      const before = qc.getQueryData<WebDavView>(["webdav"]);
+      let failed = false;
+      try {
+        await api.webdavSync();
+      } catch {
+        failed = true;
+      }
+      // 账户页与管理页共用一份状态。后端优先提供具体失败步骤；仅 IPC
+      // 未返回状态且没有新结果时补通用提示，不让旧警告盖住另一个入口的成功。
       await qc.invalidateQueries({ queryKey: ["webdav"] });
+      if (failed) {
+        qc.setQueryData<WebDavView>(["webdav"], current =>
+          current?.enabled && !current.error && current.rows === before?.rows
+            ? { ...current, error: "network" } : current);
+      }
+    } finally {
       setBusy(false);
       running.current = false;
     }
@@ -166,7 +175,7 @@ export function DesktopQuotas({ localCount = 0 }: { localCount?: number }) {
         <Button variant="ghost" className="qt-dav-refresh" icon={RefreshCw} disabled={busy}
           aria-label={t("dav.pull")} onClick={refresh}>{t(busy ? "dav.working" : "dav.refresh")}</Button>
       </div>
-      {(data.error || failed) && <p role="status" className="qt-inline-warning">{davError(data.error, t)} {data.rows.length > 0 && t("dav.cached")}</p>}
+      {data.error && <p role="status" className="qt-inline-warning">{davError(data.error, t)} {data.rows.length > 0 && t("dav.cached")}</p>}
       {data.rows.map(({ provider, slot, at, windows }, i) =>
         <article key={slot ?? i} className="qt-dav-card">
           <div className="qt-dav-brand">

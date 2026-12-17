@@ -16,6 +16,7 @@ use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
 const LIMIT: usize = 256 * 1024;
+const MAX_DATE_MS: i64 = 8_640_000_000_000_000;
 const MAGIC: &[u8] = b"QuotaTray:quota:v1:";
 const FOLDER: &str = "QuotaTray/";
 const FILE: &str = "QuotaTray/quota-v1.bin";
@@ -257,11 +258,15 @@ fn project(provider: &str, at: u64, data: &[UsageData]) -> Option<Row> {
             } else {
                 numeric(d.remaining).or_else(|| numeric(Some(total? - used?)))
             };
+            // 先按实际传输字段判空。脚本可能给出无效时间或仅有百分比总量，
+            // 不能让一个空窗口导致整份快照无法通过接收端校验。
+            let reset_at = d.reset_at.filter(|t| (1..=MAX_DATE_MS).contains(t));
+            let (total, used) = if percent { (None, None) } else { (total, used) };
             if remaining.is_none()
                 && total.is_none()
                 && used.is_none()
                 && d.is_valid.is_none()
-                && d.reset_at.is_none()
+                && reset_at.is_none()
             {
                 return None;
             }
@@ -269,10 +274,10 @@ fn project(provider: &str, at: u64, data: &[UsageData]) -> Option<Row> {
                 label: label(provider, d, &mut unnamed),
                 remaining,
                 unit: unit.into(),
-                total: if percent { None } else { total },
-                used: if percent { None } else { used },
+                total,
+                used,
                 valid: d.is_valid,
-                reset_at: d.reset_at.filter(|t| *t > 0),
+                reset_at,
             })
         })
         .collect();
@@ -306,8 +311,7 @@ fn accept(old: Option<&Snapshot>, s: &Snapshot) -> Result<(), Fault> {
                             && w.valid.is_none()
                             && w.reset_at.is_none())
                         || w.label.len() > 80
-                        || w.reset_at
-                            .is_some_and(|t| !(1..=8_640_000_000_000_000).contains(&t))
+                        || w.reset_at.is_some_and(|t| !(1..=MAX_DATE_MS).contains(&t))
                 })
         })
     {
@@ -431,6 +435,7 @@ fn load(path: &Path, vault: &Vault) -> Result<Option<Record>, Fault> {
 struct Reply {
     status: u16,
     body: Vec<u8>,
+    etag: Option<header::HeaderValue>,
 }
 #[async_trait::async_trait]
 trait Transport: Sync {
@@ -452,7 +457,8 @@ impl Transport for Client {
                 body.extend_from_slice(&chunk);
             }
         }
-        Ok(Reply { status, body })
+        let etag = response.headers().get(header::ETAG).cloned();
+        Ok(Reply { status, body, etag })
     }
 }
 
@@ -532,7 +538,7 @@ impl Step {
         p: &Pair,
         base: &Url,
         body: Option<Vec<u8>>,
-        create_only: bool,
+        condition: Option<(header::HeaderName, header::HeaderValue)>,
     ) -> Result<Request, Fault> {
         let (method, path) = match self {
             Self::Base => ("PROPFIND", ""),
@@ -565,9 +571,8 @@ impl Step {
                     .into(),
             );
         }
-        if create_only {
-            req.headers_mut()
-                .insert(header::IF_NONE_MATCH, header::HeaderValue::from_static("*"));
+        if let Some((name, value)) = condition {
+            req.headers_mut().insert(name, value);
         }
         if let Some(bytes) = body {
             req.headers_mut().insert(
@@ -587,6 +592,13 @@ impl Step {
     }
 }
 
+// RFC 9110 §13.1.1：仅回送单个强实体标签。不能让弱标签、通配符或标签列表
+// 意外放宽覆盖条件。无强标签的服务仍按单台电脑上传的约定工作。
+fn strong_etag(tag: &header::HeaderValue) -> bool {
+    matches!(tag.as_bytes(), [b'"', opaque @ .., b'"']
+        if opaque.iter().all(|&b| b >= 0x21 && b != b'"' && b != 0x7f))
+}
+
 async fn exchange(
     dav: &dyn Transport,
     p: &Pair,
@@ -594,8 +606,8 @@ async fn exchange(
     probe_only: bool,
 ) -> Result<Option<Snapshot>, Fault> {
     let base = p.validate()?;
-    let send = |step: Step, body: Option<Vec<u8>>, create_only: bool| {
-        let request = step.request(p, &base, body, create_only);
+    let send = |step: Step, body: Option<Vec<u8>>, condition| {
+        let request = step.request(p, &base, body, condition);
         async move {
             dav.send(request?).await.map_err(|fault| match fault {
                 Fault::Network => Fault::Connection { step },
@@ -605,22 +617,22 @@ async fn exchange(
     };
     // 连接验证仅验证用户给出的目录。首传前子目录和快照均可不存在。
     if probe_only {
-        check_collection(Step::Base, send(Step::Base, None, false).await?)?;
+        check_collection(Step::Base, send(Step::Base, None, None).await?)?;
         return Ok(None);
     }
-    let current = send(Step::Read, None, false).await?;
+    let current = send(Step::Read, None, None).await?;
     let prev = match current.status {
         200 => Some(open(&p.secret, &current.body)?),
         404 if outgoing.is_none() => return Err(Step::Read.error(404)),
         404 | 409 => {
             // 坚果云缺父目录时 GET 可返回 409。只有父目录明确 404 且 MKCOL
             // 确实创建成功，才能把这种冲突视为首次上传；并发创建留给下次重试。
-            let parent = send(Step::Folder, None, false).await?;
+            let parent = send(Step::Folder, None, None).await?;
             if parent.status == 404 {
                 if outgoing.is_none() {
                     return Err(Step::Folder.error(404));
                 }
-                let created = send(Step::Create, None, false).await?;
+                let created = send(Step::Create, None, None).await?;
                 if created.status != 201 {
                     return Err(Step::Create.error(created.status));
                 }
@@ -637,7 +649,15 @@ async fn exchange(
     let Some(s) = outgoing else { return Ok(prev) };
     accept(prev.as_ref(), &s)?;
     let bytes = seal(&p.secret, &s)?;
-    let written = send(Step::Upload, Some(bytes), prev.is_none()).await?;
+    let condition = if prev.is_none() {
+        Some((header::IF_NONE_MATCH, header::HeaderValue::from_static("*")))
+    } else {
+        current
+            .etag
+            .filter(strong_etag)
+            .map(|tag| (header::IF_MATCH, tag))
+    };
+    let written = send(Step::Upload, Some(bytes), condition).await?;
     if !matches!(written.status, 200 | 201 | 204) {
         return Err(Step::Upload.error(written.status));
     }
@@ -1214,6 +1234,7 @@ mod tests {
             Ok(Reply {
                 status,
                 body: self.body.as_bytes().to_vec(),
+                etag: None,
             })
         }
     }
@@ -1372,8 +1393,90 @@ mod tests {
                 }
                 _ => panic!("unexpected method"),
             };
-            Ok(Reply { status, body })
+            Ok(Reply {
+                status,
+                body,
+                etag: None,
+            })
         }
+    }
+
+    #[test]
+    fn malformed_reset_or_empty_percent_does_not_break_good_windows() {
+        let data = [
+            UsageData {
+                remaining: Some(8.),
+                reset_at: Some(i64::MAX),
+                ..Default::default()
+            },
+            UsageData {
+                reset_at: Some(0),
+                ..Default::default()
+            },
+            UsageData {
+                unit: Some("%".into()),
+                total: Some(100.),
+                ..Default::default()
+            },
+        ];
+        let row = project("script", 12, &data).unwrap();
+        assert_eq!(row.windows.len(), 1);
+        assert_eq!(row.windows[0].reset_at, None);
+        assert_eq!(row.windows[0].remaining, Some(8.));
+        let mut snapshot = sample(15);
+        snapshot.rows.push(row);
+        assert!(accept(None, &snapshot).is_ok());
+    }
+
+    #[test]
+    fn only_a_single_strong_etag_can_be_used_for_replacement() {
+        for value in ["*", r#"W/"abc""#, r#""one","two""#, r#""a b""#, "unquoted"] {
+            assert!(!strong_etag(&header::HeaderValue::from_static(value)));
+        }
+        assert!(strong_etag(&header::HeaderValue::from_static(r#""rev,2""#)));
+    }
+
+    #[tokio::test]
+    async fn existing_snapshot_update_honors_strong_validator_and_stops_on_conflict() {
+        struct Race {
+            before: Vec<u8>,
+            puts: Mutex<Vec<Option<header::HeaderValue>>>,
+        }
+        #[async_trait::async_trait]
+        impl Transport for Race {
+            async fn send(&self, request: Request) -> Result<Reply, Fault> {
+                match request.method().as_str() {
+                    "GET" => Ok(Reply {
+                        status: 200,
+                        body: self.before.clone(),
+                        etag: Some(header::HeaderValue::from_static(r#""prior""#)),
+                    }),
+                    "PUT" => {
+                        self.puts
+                            .lock()
+                            .unwrap()
+                            .push(request.headers().get(header::IF_MATCH).cloned());
+                        Ok(Reply {
+                            status: 412,
+                            body: vec![],
+                            etag: None,
+                        })
+                    }
+                    _ => panic!("unexpected request"),
+                }
+            }
+        }
+        let p = pair();
+        let race = Race {
+            before: seal(&p.secret, &sample(10)).unwrap(),
+            puts: Mutex::default(),
+        };
+        let result = exchange(&race, &p, Some(sample(12)), false).await;
+        assert_eq!(result.err(), Some(Step::Upload.error(412)));
+        assert_eq!(
+            *race.puts.lock().unwrap(),
+            [Some(header::HeaderValue::from_static(r#""prior""#))]
+        );
     }
 
     #[tokio::test]
@@ -1435,6 +1538,7 @@ mod tests {
             async fn send(&self, _: Request) -> Result<Reply, Fault> {
                 Ok(Reply {
                     status: self.0,
+                    etag: None,
                     body: b"private account error".to_vec(),
                 })
             }

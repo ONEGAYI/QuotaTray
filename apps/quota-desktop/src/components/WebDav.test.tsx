@@ -32,6 +32,8 @@ it("手机启动、手动刷新与回前台失败后保留各窗口和原查询�
   await waitFor(() => expect(api.webdavSync).toHaveBeenCalledTimes(1));
   fireEvent.click(screen.getByRole("button", {name:"刷新快照"}));
   await waitFor(() => expect(api.webdavSync).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(screen.getByRole("button", {name:"刷新快照"}).hasAttribute("disabled")).toBe(false));
+  expect(screen.getByText(/仍显示上次成功的快照/)).toBeTruthy();
   fireEvent(document, new Event("visibilitychange"));
   await waitFor(() => expect(api.webdavSync).toHaveBeenCalledTimes(3));
   expect(screen.getByText(/电脑查询.*2023/)).toBeTruthy();
@@ -67,6 +69,22 @@ it.each([false, true])("已配对管理页显示实际快照和查询时间，�
   fireEvent.click(screen.getByText("取消"));
   expect(screen.getByText("Codex")).toBeTruthy();
   expect(api.webdavDisable).not.toHaveBeenCalled();
+});
+
+it("账户页自动拉取失败后，从管理同步重试成功立即清除旧警告", async () => {
+  const cached = { enabled: true, error: null, rows: [
+    { provider: "codex", at: 123, windows: [{ label: "week", remaining: 17, reset_at: null }] },
+  ] };
+  const fresh = { ...cached, rows: [{ ...cached.rows[0], at: 456,
+    windows: [{ label: "week", remaining: 91, reset_at: null }] }] };
+  vi.mocked(api.webdavStatus).mockResolvedValue(cached);
+  vi.mocked(api.webdavSync).mockRejectedValueOnce("network").mockResolvedValueOnce(fresh);
+  show(<><DesktopQuotas /><WebDavSettings mobile /></>);
+  expect(await screen.findByText(/仍显示上次成功的快照/)).toBeTruthy();
+  fireEvent.click(screen.getByText("管理同步"));
+  fireEvent.click(screen.getByText("刷新快照"));
+  expect(await screen.findByText("91%")).toBeTruthy();
+  expect(screen.queryByText(/仍显示上次成功的快照/)).toBeNull();
 });
 
 it("手机区分余额、用量、百分比与同类自定义查询", async () => {
