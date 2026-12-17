@@ -125,7 +125,10 @@ test("组件侧同步维护交互锁定：遮罩在退场期间保留、行移�
 });
 
 test("多窗口直接点选态具焦点环、圆环弧长过渡与因果脉冲动画", () => {
-  assert.match(block("button:focus-visible {"), /outline:\s*2px solid var\(--qt-accent\)/);
+  // 只核对全局按钮兜底，不能把滚动区内的局部 button:focus-visible 当成全局规则。
+  const globalFocus = css.match(/^button:focus-visible\s*\{([^}]*)\}/m)?.[1] ?? "";
+  assert.match(globalFocus, /outline:\s*2px solid var\(--qt-accent\)/);
+  assert.match(globalFocus, /outline-offset:\s*2px;/);
   assert.doesNotMatch(css, /\.qt-hover-usage\.is-selectable:focus-visible\s*\{/);
   assert.match(block(".qt-hover-ring .qt-hover-ring-value {"), /transition:\s*stroke-dasharray/);
   assert.match(block(".qt-hover-target-value {"), /transition:\s*stroke-dasharray/);

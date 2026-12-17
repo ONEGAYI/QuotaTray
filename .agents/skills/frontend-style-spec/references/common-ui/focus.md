@@ -20,6 +20,7 @@
 **特例覆盖**（specificity 高于全局兜底，改动需在本条登记）：
 
 - `qt-page-tab`：控件档但 `offset 6px`（大标题页签视觉需要）。
+- `qt-quota-tabs` 内的按钮：沿用全局 2px 焦点环，`offset -3px` 内收，避免被横向滚动区裁掉。
 - `qt-drag-handle`：输入档浓度（把手不宜实心环）。
 - `qt-native-picker-group-button` / `qt-native-picker-option`：背景反馈型
   （`surface-soft` 底变化代替环，`outline: none`）。
