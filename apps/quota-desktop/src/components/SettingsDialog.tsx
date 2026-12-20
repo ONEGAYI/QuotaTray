@@ -651,6 +651,12 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   }, [tab, updateState.data?.last_check]);
 
   if (!open) return null;
+  if (!draft && settings.isError) return <DialogBody>
+    <div role="alert" className="qt-inline-error">
+      {lang === "zh" ? "无法读取设置" : "Could not load settings"}
+      <Button disabled={settings.isFetching} onClick={() => void settings.refetch()}>{t("card.retry")}</Button>
+    </div>
+  </DialogBody>;
   if (!draft) return <DialogBody><p role="status" aria-busy="true">{t("app.loading")}</p></DialogBody>;
   const update = updateState.data;
   const available = update?.available ?? null;

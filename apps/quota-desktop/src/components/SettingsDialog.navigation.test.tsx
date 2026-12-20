@@ -12,7 +12,7 @@ afterEach(async () => {
   localStorage.clear();
 });
 
-function mount(mobile = false, initialAction?: "pair" | "import") {
+function mount(mobile = false, initialAction?: "pair" | "import", failOnce = false) {
   const patch = vi.fn();
   const settings = {
     language: "zh", theme: "light", refresh_interval_minutes: 8,
@@ -23,7 +23,9 @@ function mount(mobile = false, initialAction?: "pair" | "import") {
   mockWindows("main");
   mockIPC((cmd, args) => {
     switch (cmd) {
-      case "get_settings": return { ...settings };
+      case "get_settings":
+        if (failOnce) { failOnce = false; throw new Error("settings unavailable"); }
+        return { ...settings };
       case "patch_settings":
         patch(args);
         Object.assign(settings, (args as { patch: object }).patch);
@@ -45,6 +47,12 @@ function mount(mobile = false, initialAction?: "pair" | "import") {
   return patch;
 }
 const click = async (name: string) => fireEvent.click(await screen.findByRole("button", { name }));
+
+it("设置首次读取失败能重试恢复，不能永远停在加载态",async()=>{
+  mount(false,undefined,true);
+  fireEvent.click(await screen.findByRole("button", { name: /重试|Retry/ }));
+  expect(await screen.findByDisplayValue("8")).toBeTruthy();
+});
 
 it("桌面七类设置：外观即时保存但不会顺带提交或清除刷新草稿，检查更新有旋转状态", async () => {
   const patch = mount();

@@ -2,6 +2,7 @@ import { ArrowDown, ArrowUp, ChartSpline, Check, ChevronRight, Clock, Info, Laye
 import { useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import "../usage.css";
+import type { TrendWindow } from "./homeContext";
 import { ProviderAvatar } from "./ProviderAvatar";
 import { api } from "../api";
 import { markerNetText, markerRateText, markerSpanText, markerUnobservedText } from "../display";
@@ -23,9 +24,9 @@ interface UsageScope extends HistorySeries {
   bucketMs: number;
 }
 
-interface CursorState { timestamp: number; x: number; dock: "top" | "bottom"; }
-interface MarkerDragState { pointerId: number; timestamp: number; list: number[]; dirty: boolean; }
-interface Props { providers: ProviderEntry[]; providersLoading: boolean; providersError?: unknown; mobile?: boolean; onAddProvider?: () => void; initialProviderId?: string; }
+interface CursorState { timestamp: number; dock: "top" | "bottom"; }
+interface MarkerDragState { pointerId: number; offsetX: number; timestamp: number; list: number[]; dirty: boolean; }
+interface Props { providers: ProviderEntry[]; providersLoading: boolean; providersError?: unknown; mobile?: boolean; onAddProvider?: () => void; initialProviderId?: string; initialWindow?: TrendWindow; }
 
 const HISTORY_FETCH_SPAN_MS = Math.max(...Object.values(USAGE_RANGES).map((item) => item.spanMs));
 const SERIES_COLORS = ["var(--qt-series-1)", "var(--qt-series-2)", "var(--qt-series-3)", "var(--qt-series-4)"];
@@ -171,7 +172,7 @@ function clampDomain(min: number, max: number, totalMin: number, totalMax: numbe
   return [min, max];
 }
 
-export function UsageStatsPage({ providers, providersLoading, providersError, mobile = false, onAddProvider, initialProviderId }: Props) {
+export function UsageStatsPage({ providers, providersLoading, providersError, mobile = false, onAddProvider, initialProviderId, initialWindow }: Props) {
   const { lang, t } = useLang();
   const zh = lang === "zh";
   const managerTitle = zh ? "组合管理" : "Manage series";
@@ -194,9 +195,9 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   const [rangeNow, setRangeNow] = useState(() => Date.now());
   const [range, setRange] = useState<UsageRange>("7d");
   const [viewDomain, setViewDomain] = useState<UsageDomain>(() => [rangeNow - USAGE_RANGES["7d"].spanMs, rangeNow]);
-  const [cursor, setCursor] = useState<CursorState | null>(null);
+  const [inspection, setCursor] = useState<CursorState | null>(null);
   const [entryId, setEntryId] = useState(initialProviderId);
-  useEffect(() => setEntryId(initialProviderId), [initialProviderId]);
+  useEffect(() => setEntryId(initialProviderId), [initialProviderId, initialWindow]);
   const [selectedFocus, setSelectedFocus] = useState<string | null>(null);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
@@ -348,7 +349,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     return () => window.removeEventListener("keydown", onKey);
   }, [addDialogOpen, closeLegend, closeNetDetail, legendOpen, markerMode, netDetailOpen]);
   useEffect(() => {
-    if (settings.data?.usage_comparison_series !== null) {
+    if (entryId || settings.data?.usage_comparison_series !== null) {
       autoInitRef.current = false;
       return;
     }
@@ -357,7 +358,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     // 配置仍为 null 时仅保留内存默认值，避免失败后循环写入。
     void saveSelection([{ provider_id: candidates[0].providerId, window_key: candidates[0].windowKey, metric: candidates[0].metric, color_slot: 0 }])
       .catch((err) => setLegendError(t("usage.saveFailed", { msg: String(err) })));
-  }, [candidates, saveSelection, settings.data?.usage_comparison_series, t]);
+  }, [candidates, entryId, saveSelection, settings.data?.usage_comparison_series, t]);
 
   const scopePartition = useMemo(() => {
     const buildScope = (selection: UsageComparisonSeries): UsageScope[] => {
@@ -376,11 +377,15 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     };
     const partition = partitionCompatibleUsageScopes(effectiveSelection.flatMap(buildScope));
     // 账户页直达优先使用已有组合；临时曲线不占用四个已存色槽，也不参与组合编辑。
-    const entry = candidates.find((item) => item.providerId === entryId);
-    const direct = partition.visible.find((scope) => scope.providerId === entryId)
+    // 有指定窗口时不回退到其它池或另一度量；缺测时展示空态。
+    const matches = (item: Pick<UsageScope, "providerId" | "windowKey" | "metric">) =>
+      item.providerId === entryId && (!initialWindow ||
+        (item.windowKey === initialWindow.windowKey && item.metric === initialWindow.metric));
+    const entry = candidates.find(matches);
+    const direct = partition.visible.find(matches)
       ?? (entry ? buildScope({ provider_id: entry.providerId, window_key: entry.windowKey, metric: entry.metric, color_slot: 0 })[0] : null);
     return { ...partition, direct };
-  }, [candidates, effectiveSelection, entryId, historyData, lang, providers, rangeConfig.bucketMs, snapshotWindowLabels, totalDomain]);
+  }, [candidates, effectiveSelection, entryId, initialWindow, historyData, lang, providers, rangeConfig.bucketMs, snapshotWindowLabels, totalDomain]);
   const scopes = scopePartition.visible;
   const focusedScope = entryId ? scopePartition.direct : scopes.find((scope) => scope.id === selectedFocus);
   const focusedId = focusedScope?.id ?? null;
@@ -434,6 +439,8 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   const plotWidth = Math.max(1, chart.right - chart.left);
   const plotHeight = chart.bottom - chart.top;
   const xOf = (timestamp: number) => chart.left + ((timestamp - viewDomain[0]) / (viewDomain[1] - viewDomain[0])) * plotWidth;
+  const cursor = inspection && inspection.timestamp >= viewDomain[0] && inspection.timestamp <= viewDomain[1]
+    ? { ...inspection, x: xOf(inspection.timestamp) } : null;
   const yOf = (scope: UsageScope, value: number) => chart.bottom - (value / (scope.metric === "percent" ? 100 : absoluteScale.max)) * plotHeight;
   const xTickCount = Math.max(2, Math.min(7, Math.floor(plotWidth / 112)));
   const xTicks = Array.from({ length: xTickCount }, (_, index) => viewDomain[0] + ((viewDomain[1] - viewDomain[0]) * index) / (xTickCount - 1));
@@ -471,22 +478,24 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   const dragMarker = (point: { x: number }) => {
     const drag = markerDragRef.current;
     if (!drag) return;
-    const clampedX = Math.min(chart.right, Math.max(chart.left, point.x));
+    const clampedX = Math.min(chart.right, Math.max(chart.left, point.x - drag.offsetX));
     const snapped = snapUsageMarkerTimestamp(timestampAt(clampedX), inViewMarkerSamples, rangeConfig.bucketMs);
     const next = moveUsageMarker(drag.list, drag.timestamp, snapped);
-    markerDragRef.current = next === drag.list ? drag : { pointerId: drag.pointerId, timestamp: snapped, list: next, dirty: true };
+    markerDragRef.current = next === drag.list ? drag : { ...drag, timestamp: snapped, list: next, dirty: true };
     if (next !== drag.list) { setMarkersOverride(next); setCursor(null); }
   };
   const startMarkerDrag = (event: ReactPointerEvent<SVGGElement>, timestamp: number) => {
     event.stopPropagation();
     if (markerDragRef.current || event.isPrimary === false || event.button !== 0) return;
-    markerDragRef.current = { pointerId: event.pointerId, timestamp, list: markers, dirty: false };
+    // 紧邻定位线的把手会错开；以实际按下位置相对真实时间线的偏差跟手。
+    const offsetX = svgPoint(event.clientX, event.clientY).x - xOf(timestamp);
+    markerDragRef.current = { pointerId: event.pointerId, offsetX, timestamp, list: markers, dirty: false };
     setMarkerDragActive(true);
     svgRef.current?.setPointerCapture(event.pointerId);
   };
   const updateCursor = (point: { x: number; y: number }) => {
     if (point.x < chart.left || point.x > chart.right || point.y < chart.top || point.y > chart.bottom) return;
-    setCursor({ timestamp: timestampAt(point.x), x: point.x, dock: usageTooltipDock(point.y, chart.height) });
+    setCursor({ timestamp: timestampAt(point.x), dock: usageTooltipDock(point.y, chart.height) });
   };
   const onPointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
     if (event.isPrimary === false || event.button !== 0 || markerDragRef.current) return;
@@ -569,7 +578,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     }
     event.preventDefault();
     if (next == null) return;
-    if (marker == null) setCursor({ timestamp: next, x: xOf(next), dock: "top" });
+    if (marker == null) setCursor({ timestamp: next, dock: "top" });
     else if (next !== marker) saveMarkers(moveUsageMarker(markers, marker, next));
   };
   const pageState = providersLoading || settings.isLoading ? { kind: "loading", message: t("usage.loadingProviders") }
@@ -754,7 +763,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
           <g role="slider" className="qt-usage-inspect" tabIndex={0} aria-label={zh ? "移动图表游标，按回车放置定位线" : "Inspect time; Enter to set marker"}
             aria-valuemin={viewDomain[0]} aria-valuemax={viewDomain[1]} aria-valuenow={plotTime}
             aria-valuetext={dateFormatter.format(plotTime)}
-            onFocus={() => { if (times.length && !cursor) setCursor({ timestamp: plotTime, x: xOf(plotTime), dock: "top" }); }}
+            onFocus={() => { if (times.length && !cursor) setCursor({ timestamp: plotTime, dock: "top" }); }}
             onBlur={() => { if (!mobile) setCursor(null); }}
             onKeyDown={(event) => onChartKey(event)}>
             <rect x={chart.left} y={chart.top} width={plotWidth} height={plotHeight} fill="transparent" />

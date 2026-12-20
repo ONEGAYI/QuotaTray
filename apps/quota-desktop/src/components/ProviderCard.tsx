@@ -42,12 +42,13 @@ import {
   deriveProviderCardState,
   errorCopyText,
   groupUsageByPool,
+  historyWindowKeys,
   hasPooledWindowMeta,
   resolveConsoleUrl,
 } from "./providerCardView";
 import { resolveGuideDoc } from "./guideIndex";
 import { ProviderAvatar } from "./ProviderAvatar";
-import { HomeContext } from "./homeContext";
+import { HomeContext, type HomeCardStatus } from "./homeContext";
 import { HomeWindows } from "./HomeWindows";
 import {
   pricingModelChoices,
@@ -218,7 +219,8 @@ export const ProviderCard = memo(function ProviderCard({
     : hasPoolMeta && mainData
       ? windowShortLabel(mainData.plan_name, 0, lang)
       : undefined;
-  const [quick, setQuick] = useState("—");
+  const [preview, setPreview] = useState<Pick<HomeCardStatus, "quick" | "trend">>({ quick: "—" });
+  const historyKeys = useMemo(() => historyWindowKeys(view.data), [view.data]);
   const pricingView = resolveProviderPricingView(entry, nativeMeta, peakTick, mainData?.unit);
   const modelChoices = pricingModelChoices(
     nativeMeta?.pricing ?? null,
@@ -281,9 +283,9 @@ export const ProviderCard = memo(function ProviderCard({
   const attention = entry.enabled && (anyOverThreshold || view.errorMessage != null || view.kind === "invalid" || !!query.isError);
   const report = home?.report;
   useEffect(() => {
-    report?.(entry.id, { attention, busy: refreshBusy, quick });
+    report?.(entry.id, { attention, busy: refreshBusy, ...preview });
     return () => report?.(entry.id, null);
-  }, [report, entry.id, attention, refreshBusy, quick]);
+  }, [report, entry.id, attention, refreshBusy, preview]);
 
   const invalidate = async () => {
     if (refreshBusy) return;
@@ -513,7 +515,7 @@ export const ProviderCard = memo(function ProviderCard({
           )}
           <HomeWindows key={activePool.poolId} entry={entry} items={activeItems} pool={activePool.poolId}
             ids={sample?.data != null ? sample.tray_window_ids : snapshot?.tray_window_ids}
-            onQuick={setQuick}
+            historyKeys={historyKeys} onQuick={setPreview}
             mobileWindows={mobileWindows} low={thresholdStates} singleLabel={singleWindowLabel}
             focused={focused} onFocus={() => home?.open(entry.id)} onFeedback={setFeedback} />
         </div>

@@ -92,21 +92,27 @@ pub fn data_ring_input_for_window(
     metric: PrimaryMetric,
     tray_window: Option<&str>,
 ) -> RingInput {
+    display_window_index(data, window_ids, metric, tray_window)
+        .map(|index| datum_ring_input(&data[index], metric))
+        .unwrap_or(RingInput::Empty)
+}
+
+/// 圆环与右键菜单首行使用同一窗口；显式选择失效时不冒用其他窗口。
+pub(crate) fn display_window_index(
+    data: &[UsageData],
+    window_ids: &[String],
+    metric: PrimaryMetric,
+    tray_window: Option<&str>,
+) -> Option<usize> {
     if let Some(target) = tray_window.map(str::trim).filter(|s| !s.is_empty()) {
         return data
             .iter()
             .zip(window_ids)
-            .find_map(|(window, id)| {
-                (id == target && window.is_valid != Some(false))
-                    .then(|| datum_ring_input(window, metric))
-            })
-            .unwrap_or(RingInput::Empty);
+            .position(|(window, id)| id == target && window.is_valid != Some(false));
     }
-    data.iter()
-        .filter(|d| d.is_valid != Some(false))
-        .map(|d| datum_ring_input(d, metric))
-        .find(|input| !matches!(input, RingInput::Empty))
-        .unwrap_or(RingInput::Empty)
+    data.iter().position(|d| {
+        d.is_valid != Some(false) && !matches!(datum_ring_input(d, metric), RingInput::Empty)
+    })
 }
 
 /// 从多窗口数据取圆环输入：取第一个可用窗口（跳过 is_valid=false 与无值窗口）。

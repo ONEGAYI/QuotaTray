@@ -17,6 +17,7 @@ vi.mock("../queries", () => ({ useNativeMetas: () => ({ data: platforms }) }));
 vi.mock("../theme", () => ({ useTheme: () => "light" }));
 const platforms = [
   { id: "deepseek", name: "DeepSeek" },
+  { id: "openrouter", name: "OpenRouter" },
   { id: "claude", name: "Claude", uses_cli_credentials: true },
 ];
 afterEach(() => { cleanup(); vi.clearAllMocks(); });
@@ -28,6 +29,26 @@ function open(mobile = false) {
   </QueryClientProvider>);
   return close;
 }
+
+it("更换平台不复用已存凭据，也不携带上一个平台的临时输入", async () => {
+  render(<QueryClientProvider client={new QueryClient()}>
+    <EditDialog open initial={{id:"a", name:"Work", enabled:true,
+      kind:{type:"native", provider:"deepseek"}, api_key_enc:"v1:configured"}} onClose={vi.fn()} />
+  </QueryClientProvider>);
+  fireEvent.change(screen.getByPlaceholderText(zh["edit.keyConfigured"]), {target:{value:"temporary"}});
+  fireEvent.click(screen.getByRole("button", {name:"DeepSeek"}));
+  fireEvent.click(screen.getByRole("button", {name:"OpenRouter"}));
+  expect(screen.queryByPlaceholderText(zh["edit.keyConfigured"])).toBeNull();
+  const field = screen.getByPlaceholderText(zh["edit.keyMissing"]);
+  expect((field as HTMLInputElement).value).toBe("");
+  fireEvent.click(screen.getByText(zh["common.save"]));
+  await screen.findByRole("alert");
+  expect(api.upsertProvider).not.toHaveBeenCalled();
+  fireEvent.change(field,{target:{value:"replacement"}});
+  fireEvent.click(screen.getByText(zh["common.save"]));
+  await waitFor(()=>expect(api.upsertProvider).toHaveBeenCalledWith(
+    expect.objectContaining({kind:{type:"native",provider:"openrouter"}}), "replacement", null));
+});
 
 it("新建目录按平台类型分区，移动端过滤 CLI；返回前确认丢弃草稿", () => {
   const close = open(true);

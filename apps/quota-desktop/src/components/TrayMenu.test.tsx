@@ -5,8 +5,21 @@ import { MenuContents, type MenuData } from "./TrayMenu";
 
 afterEach(cleanup);
 
+it("多窗口主菜单只展示当前读数，二级页保留全部读数", () => {
+  const lines = Array.from({length: 6}, (_, i) => "窗口 " + i);
+  const pick = vi.fn();
+  render(<MenuContents data={{...menu, lines}} choose={pick} />);
+  expect(screen.getByText(lines[0])).toBeTruthy();
+  expect(screen.queryByText(lines[1])).toBeNull();
+  fireEvent.click(screen.getByRole("button", {name: menu.details}));
+  for (const line of lines) expect(screen.getByText(line)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", {name: menu.details}));
+  expect(screen.getByText(menu.quit)).toBeTruthy();
+  expect(pick).not.toHaveBeenCalled();
+});
+
 const menu: MenuData = {
-  lines: ["Codex · 剩余 94% · 刚刚"], update: "可更新至 2.0",
+  details: "全部读数", lines: ["Codex · 剩余 94% · 刚刚"], update: "可更新至 2.0",
   refresh: "立即刷新", source: "图标显示", show: "打开主窗口", quit: "退出",
   sources: [
     { id: "icon-src-auto", label: "自动（第一个启用条目）", selected: true, effective: false },

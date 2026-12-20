@@ -518,6 +518,8 @@ pub fn rebuild_on_peak_flip(app: &AppHandle, state: &AppState) {
 #[derive(Clone, serde::Serialize)]
 pub(crate) struct MenuData {
     lines: Vec<String>,
+    #[cfg(windows)]
+    details: &'static str,
     update: Option<String>,
     refresh: &'static str,
     source: &'static str,
@@ -539,6 +541,11 @@ impl MenuData {
         let t = lang.texts();
         Self {
             lines: vec![t.config_error.to_owned()],
+            #[cfg(windows)]
+            details: match lang {
+                Lang::Zh => "全部读数",
+                Lang::En => "All readings",
+            },
             update: None,
             refresh: t.refresh_now,
             source: t.icon_source,
@@ -582,6 +589,28 @@ fn menu_data(
             ),
             None => vec![format!("{} · {}", entry.name, t.no_data)],
         };
+        #[cfg(windows)]
+        if let Some(st) = state
+            && let Some(data) = &st.data
+            && state_is_displayable(st, now)
+            && !data.is_empty()
+            && lines.len() == data.len()
+        {
+            if let Some(index) = ring::display_window_index(
+                data,
+                &st.tray_window_ids,
+                entry.primary_metric,
+                entry.tray_window.as_deref(),
+            ) {
+                lines[..=index].rotate_right(1);
+            } else if entry
+                .tray_window
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+            {
+                lines.insert(0, format!("{} · {}", entry.name, t.no_data));
+            }
+        }
         lines.extend(pricing_lines_with(
             catalog,
             entry,
@@ -872,6 +901,34 @@ mod tests {
     const PEAK_NOW: u64 = 1_787_103_000_000;
     /// 北京时间 2026-08-19（周三）04:30（夜间空闲）。
     const OFF_NOW: u64 = 1_787_085_000_000;
+
+    #[cfg(windows)]
+    #[test]
+    fn popup_summary_follows_the_selected_window() {
+        let mut entry = entry_with(None);
+        entry.tray_window = Some("weekly".into());
+        let mut state = ok_state(
+            vec![data(Some(17.0), Some("USD")), data(Some(83.0), Some("USD"))],
+            NOW,
+        );
+        state.tray_window_ids = vec!["hour".into(), "weekly".into()];
+        let results = HashMap::from([(entry.id.clone(), state)]);
+        let cfg = AppConfig {
+            providers: vec![entry],
+            ..Default::default()
+        };
+        let menu = menu_data(
+            quota_core::bundled_catalog(),
+            &cfg,
+            &results,
+            &Settings::default(),
+            Lang::Zh,
+            None,
+            NOW,
+        );
+        assert!(menu.lines[0].contains("83"));
+        assert!(menu.lines[1].contains("17"));
+    }
 
     #[test]
     fn popup_snapshot_uses_effective_source_but_checks_only_the_saved_mode() {

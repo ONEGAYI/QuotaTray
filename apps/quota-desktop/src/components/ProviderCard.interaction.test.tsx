@@ -279,10 +279,10 @@ describe("账户总览与聚焦", () => {
   const paused = { ...entry, id: "off", name: "已暂停", enabled: false };
   const three = ["5h", "weekly", "monthly"].map((plan_name, n) =>
     ({ plan_name, used: [25, 56, 91][n], unit: "%" }));
-  function home(rows = [entry], data = three) {
+  function home(rows = [entry], data = three, onUsage = vi.fn()) {
     const client = new QueryClient();
     const result = render(<QueryClientProvider client={client}>
-      <HomeDeck entries={rows} onUsage={() => {}}>
+      <HomeDeck entries={rows} onUsage={onUsage}>
         <div className="qt-provider-list">
           {rows.map(row => <ProviderCard key={row.id} entry={row} intervalMinutes={5} thresholdPercent={20}
             outcome={{ ok: true, data: row === entry ? data : three.slice(0, 2), error: null, at: 123 }}
@@ -312,6 +312,14 @@ describe("账户总览与聚焦", () => {
     const cards = [...container.querySelectorAll("article")];
     expect(cards.map(card => [...card.querySelectorAll('[role="meter"]')].map(el => el.getAttribute("aria-valuenow"))))
       .toEqual([["44", "9"], ["75", "44"]]);
+  });
+
+  it("查看走势传递聚焦窗口的历史键与度量", () => {
+    const go = vi.fn();
+    home([entry], three, go);
+    fireEvent.click(screen.getByText("44%"));
+    fireEvent.click(screen.getByRole("button", {name:"查看走势"}));
+    expect(go).toHaveBeenCalledWith(entry.id,{windowKey:"weekly",metric:"percent"});
   });
 
   it("Android 系统返回只退出聚焦，回到同一账户总览", async () => {

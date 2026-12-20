@@ -132,6 +132,16 @@ impl PresetPricingDto {
 
 // ---- 纯逻辑（可单测） -----------------------------------------------------
 
+/// 凭据仅在同一预置平台或同一自定义查询类型内沿用。条目 ID 本身不代表平台。
+fn same_credential_scope(old: &ProviderEntry, new: &ProviderEntry) -> bool {
+    match (&old.kind, &new.kind) {
+        (ProviderKind::Native { provider: a }, ProviderKind::Native { provider: b }) => a == b,
+        (ProviderKind::Template(_), ProviderKind::Template(_))
+        | (ProviderKind::Script(_), ProviderKind::Script(_)) => true,
+        _ => false,
+    }
+}
+
 /// 写入保护（安全收口）：
 /// - CLI / 本机客户端型 native 平台永不接收或保存明文 API key（即使 UI 未等及元数据）；
 /// - Android 目标禁止新增（或切换为）依赖桌面文件/本机客户端的平台条目，同时放行既有迁移条目的启停与管理。
@@ -162,11 +172,33 @@ pub(crate) fn enforce_provider_write_policy(
             }
         }
     }
+    if existing.is_some_and(|prev| !same_credential_scope(prev, entry)) {
+        let (primary, secondary) = match &entry.kind {
+            ProviderKind::Native { provider } => (
+                !quota_core::provider::uses_cli_credentials(provider),
+                quota_core::provider::uses_api_key2(provider),
+            ),
+            ProviderKind::Template(t) => (template_needs_api_key(t), template_needs_api_key2(t)),
+            ProviderKind::Script(s) => (
+                quota_core::script::uses_api_key(s),
+                quota_core::script::uses_api_key2(s),
+            ),
+        };
+        if (primary && new_api_key.is_none_or(|key| key.trim().is_empty()))
+            || (secondary && new_api_key2.is_none_or(|key| key.trim().is_empty()))
+        {
+            return Err(match lang {
+                Lang::Zh => "更换平台或查询方式后，请重新填写所需凭据。",
+                Lang::En => "Enter the required credentials after changing provider or query type.",
+            }
+            .to_owned());
+        }
+    }
     Ok(())
 }
 
 /// key 写入策略：`new_api_key` 非空 → vault 加密写入；
-/// 空/缺省 → 保留既有密文（红线 3 的「空值 = 保持不变」在 Rust 侧强制）。
+/// 同平台空/缺省 → 保留既有密文（红线 3 的「空值 = 保持不变」在 Rust 侧强制）。
 /// 无论何种情况，前端传入的 `entry.api_key_enc` 都被忽略（防伪造/错位密文）。
 pub fn apply_key_policy(
     entry: &mut ProviderEntry,
@@ -181,7 +213,9 @@ pub fn apply_key_policy(
             .set_api_key(vault, key)
             .map_err(|e| lang.err_encrypt_failed(&e)),
         None => {
-            entry.api_key_enc = existing.and_then(|e| e.api_key_enc.clone());
+            entry.api_key_enc = existing
+                .filter(|prev| same_credential_scope(prev, entry))
+                .and_then(|e| e.api_key_enc.clone());
             Ok(())
         }
     }
@@ -202,7 +236,9 @@ pub fn apply_key2_policy(
             .set_api_key2(vault, key)
             .map_err(|e| lang.err_encrypt_failed(&e)),
         None => {
-            entry.api_key2_enc = existing.and_then(|e| e.api_key2_enc.clone());
+            entry.api_key2_enc = existing
+                .filter(|prev| same_credential_scope(prev, entry))
+                .and_then(|e| e.api_key2_enc.clone());
             Ok(())
         }
     }
@@ -6040,6 +6076,29 @@ mod tests {
         assert!(enc.starts_with("v1:"));
         assert!(!enc.contains("sk-plain"), "密文不得含明文");
         assert_eq!(vault.decrypt(&enc, "p1").unwrap(), "sk-plain");
+    }
+
+    #[test]
+    fn key_policy_never_carries_either_slot_to_another_provider() {
+        let vault = Vault::open(&InMemoryStore::new()).unwrap();
+        let mut old = entry("p");
+        old.api_key_enc = Some("old-primary".into());
+        old.api_key2_enc = Some("old-secondary".into());
+        for provider in ["openrouter", "aliyun_bss", "codex"] {
+            let mut e = old.clone();
+            e.kind = ProviderKind::Native {
+                provider: provider.into(),
+            };
+            let valid = |a, b| {
+                enforce_provider_write_policy("windows", &e, Some(&old), a, b, Lang::Zh).is_ok()
+            };
+            assert_eq!(valid(None, None), provider == "codex");
+            assert_eq!(valid(Some("replacement"), None), provider == "openrouter");
+            assert_eq!(valid(Some("first"), Some("second")), provider != "codex");
+            apply_key_policy(&mut e, Some(&old), None, &vault, Lang::Zh).unwrap();
+            apply_key2_policy(&mut e, Some(&old), None, &vault, Lang::Zh).unwrap();
+            assert!(e.api_key_enc.is_none() && e.api_key2_enc.is_none());
+        }
     }
 
     /// 契约：空 key / 缺省 key → 保留旧密文不变；前端传入的 api_key_enc 被忽略。

@@ -51,8 +51,10 @@ body:has(.qt-tray-root) { overflow-y: auto; scrollbar-width: thin; }
   overflow-wrap: anywhere;
 }
 .qt-tray-actions p { margin: 0; font-size: 12px; color: var(--qt-text-soft); line-height: 1.6; }
-.qt-tray-actions .qt-tray-summary p:first-child { font-size: 13px; color: var(--qt-text); font-weight: 600; }
-.qt-tray-summary { max-height: 98px; overflow-y: auto; }
+.qt-tray-actions .qt-tray-summary { font-size: 13px; color: var(--qt-text); font-weight: 600; line-height: 1.6; }
+.qt-tray-actions button.qt-tray-summary { width: calc(100% + 22px); margin: -10px -11px; padding: 10px 11px; }
+.qt-tray-readings p { margin: 0; padding: 8px 11px; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; }
+.qt-tray-readings p + p { border-top: 1px solid var(--qt-border); }
 .qt-tray-actions .qt-tray-update { display: flex; align-items: center; gap: 6px; color: var(--qt-accent-strong); }
 .qt-tray-sheet [role=separator] { margin: 5px 10px; border-top: 1px solid var(--qt-border); }
 .qt-tray-sheet .qt-tray-quit, .qt-tray-quit svg { color: var(--qt-text-soft); }

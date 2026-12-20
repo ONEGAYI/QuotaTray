@@ -1,5 +1,6 @@
 import { ArrowLeftRight, Check, SlidersHorizontal } from "lucide-react";
 import { useEffect, useState } from "react";
+import type { HomeCardStatus } from "./homeContext";
 import type { UsagePoolItem } from "./providerCardView";
 import { chosenHomeWindows, homeWindows, primaryValue } from "./providerCardView";
 import type { ProviderEntry } from "../types";
@@ -29,11 +30,12 @@ interface Props {
   singleLabel?: string;
   focused: boolean;
   onFocus: () => void;
-  onQuick: (value: string) => void;
+  historyKeys: (string | null)[];
+  onQuick: (value: Pick<HomeCardStatus, "quick" | "trend">) => void;
   onFeedback: (message: string) => void;
 }
 
-export function HomeWindows({ entry, ids, items, pool, mobileWindows, low, singleLabel, focused, onFocus, onQuick, onFeedback }: Props) {
+export function HomeWindows({ entry, ids, historyKeys, items, pool, mobileWindows, low, singleLabel, focused, onFocus, onQuick, onFeedback }: Props) {
   const { t, lang } = useLang();
   const zh = lang === "zh";
   const storeKey = "qt.home.windows.v1:" + JSON.stringify([entry.id, pool]);
@@ -56,7 +58,11 @@ export function HomeWindows({ entry, ids, items, pool, mobileWindows, low, singl
   const active = visible.find(w => w.key === selected) ?? pinned[0];
   const preview = focused ? active : pinned[0];
   const quick = preview ? [preview.unit, preview.value].filter(Boolean).join(" ") : "—";
-  useEffect(() => { onQuick(quick); }, [onQuick, quick]);
+  const windowKey = preview && historyKeys[preview.index];
+  const metric = preview?.value.endsWith("%") ? "percent" : "absolute";
+  useEffect(() => {
+    onQuick({ quick, trend: windowKey === undefined ? undefined : { windowKey, metric } });
+  }, [onQuick, quick, windowKey, metric]);
   const choice = chosenHomeWindows(windows, draft ?? pins);
   const left = zh ? "左侧" : "Left";
   const right = zh ? "右侧" : "Right";

@@ -10,7 +10,7 @@ import "../home.css";
 export function HomeDeck({ entries, onUsage, children, visible = true }: {
   visible?: boolean;
   entries: ProviderEntry[];
-  onUsage: (id: string) => void;
+  onUsage: (id: string, trend?: HomeCardStatus["trend"]) => void;
   children: ReactNode;
 }) {
   const { t, lang } = useLang();
@@ -108,7 +108,7 @@ export function HomeDeck({ entries, onUsage, children, visible = true }: {
           <Button className="qt-home-back" variant="ghost" icon={ArrowLeft} onClick={() => setTarget(null)}>
             {zh ? "返回总览" : "Back to overview"}
           </Button>
-          <Button icon={ChartSpline} onClick={() => onUsage(focus)}>{zh ? "查看走势" : "View trend"}</Button>
+          <Button icon={ChartSpline} onClick={() => onUsage(focus, cards.get(focus)?.trend)}>{zh ? "查看走势" : "View trend"}</Button>
         </> : <>
           <h2>{zh ? "账户总览" : "Overview"} <small>{t("app.accountCount", { count: entries.length })}</small></h2>
           <Button className="qt-home-filter" icon={TriangleAlert} aria-pressed={only} onClick={() => setOnly(!only)}>

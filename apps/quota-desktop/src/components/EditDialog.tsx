@@ -173,8 +173,10 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, close
   const [error, setError] = useState<string | null>(null);
   // id 在打开期间保持稳定（新增时生成一次）
   const id = useMemo(() => initial?.id ?? newEntryId(), [initial]);
-  const configured = Boolean(initial?.api_key_enc);
-  const configured2 = Boolean(initial?.api_key2_enc);
+  const changedPlatform = !!initial && (initial.kind.type !== tab ||
+    (initial.kind.type === "native" && initial.kind.provider !== nativeProvider));
+  const configured = !changedPlatform && Boolean(initial?.api_key_enc);
+  const configured2 = !changedPlatform && Boolean(initial?.api_key2_enc);
 
   // 峰谷定价：ref 收集（PricingSection 内聚草稿态，mount/变更时上报）
   const pricingRef = useRef<PricingConfig | undefined>(undefined);
@@ -258,6 +260,9 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, close
       let kind: ProviderKind;
       if (tab === "native") {
         if (!nativeProvider) throw new Error(t("edit.nativeRequired"));
+        if (changedPlatform && !desktopNativeCred && (!apiKey.trim() || (nativeKey2Required && !apiKey2.trim()))) {
+          throw new Error(zh ? "更换平台后，请填写新平台所需的凭据。" : "Enter the credentials required by the new provider.");
+        }
         kind = { type: "native", provider: nativeProvider };
       } else if (tab === "script") {
         // 保存前干跑校验（假变量替换 + request() 产物形状），错误带字段定位
@@ -303,7 +308,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, close
           setTemplateSub("template");
           throw new Error(t("edit.templateJsonError"));
         }
-        kind = { type: "template", ...(parsed as object) } as ProviderKind;
+        kind = { ...(parsed as object), type: "template" } as ProviderKind;
       }
       const entry: ProviderEntry = {
         id,
@@ -442,7 +447,9 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, close
   const credentialField = (
     <label className="qt-field">
       <span>{t("edit.apiKey")}</span>
-      <small>{t("edit.apiKeyHint")}</small>
+      <small>{changedPlatform
+        ? (zh ? "更换平台或查询方式后，不会沿用旧凭据。" : "Changing provider or query type does not carry over credentials.")
+        : t("edit.apiKeyHint")}</small>
       <input
         type="password"
         value={apiKey}
@@ -580,7 +587,10 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, close
             type="button"
             key={tabId}
             aria-pressed={tab === tabId}
-            onClick={() => { setError(null); setPicking(false); setTab(tabId); }}
+            onClick={() => {
+              if (tab !== tabId) { setApiKey(""); setApiKey2(""); }
+              setError(null); setPicking(false); setTab(tabId);
+            }}
           >
             {tabId === "native" ? <Layers size={16} aria-hidden /> : tabId === "template"
               ? <FileJson size={16} aria-hidden /> : <Code2 size={16} aria-hidden />}

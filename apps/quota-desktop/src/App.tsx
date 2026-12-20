@@ -11,6 +11,7 @@ import { AccountCardsSkeleton, MainWindowSkeleton, parseBootSurfaceHints, PanelP
 import { MainPanelTabs } from "./components/MainPanelTabs";
 import { MobileBottomNavigation, MobileTopBar } from "./components/MobileChrome";
 import { FirstRun } from "./components/FirstRun";
+import type { TrendWindow } from "./components/homeContext";
 import { HomeDeck } from "./components/HomeDeck";
 import { ProviderCard } from "./components/ProviderCard";
 import { DesktopQuotas, useWebDav } from "./components/DesktopQuotas";
@@ -135,10 +136,10 @@ function AppInner({ platform, initialTab, reveals }: {
     runtime.mobile ? "accounts" : initialTab,
     initialMainPanelState,
   );
-  const [trend, setTrend] = useState<string>();
-  const selectPanel = (panel: MainPanel, id?: string) => {
+  const [trend, setTrend] = useState<{ id: string; target?: TrendWindow }>();
+  const selectPanel = (panel: MainPanel, id?: string, target?: TrendWindow) => {
     if (panel === mainPanel.target) return;
-    if (panel === "usage") setTrend(id);
+    if (panel === "usage") setTrend(id ? { id, target } : undefined);
     dispatchMainPanel({ type: "select", panel });
     if (!runtime.mobile) void api.setMainWindowTab(panel).catch((e) => console.warn("记录主窗口页签失败：", e));
   };
@@ -294,18 +295,25 @@ function AppInner({ platform, initialTab, reveals }: {
             )}
             {reorderFailed && <p className="qt-inline-error" role="alert">{t("app.reorderFailed")}</p>}
             {providers.isError && (
-              <p className="qt-inline-error">
+              <div role="alert" className="qt-inline-error">
                 {t("app.configError", { msg: String(providers.error) })}
-              </p>
+                <Button disabled={providers.isFetching} onClick={() => void providers.refetch()}>{t("card.retry")}</Button>
+              </div>
+            )}
+            {runtime.mobile && desktopQuotas.isError && !desktopQuotas.data && (
+              <div role="alert" className="qt-inline-error">
+                {lang === "zh" ? "无法读取电脑快照状态" : "Could not load desktop sync status"}
+                <Button disabled={desktopQuotas.isFetching} onClick={() => void desktopQuotas.refetch()}>{t("card.retry")}</Button>
+              </div>
             )}
             {runtime.mobile && <DesktopQuotas localCount={providers.data?.length ?? 0} />}
-            {!loadingAccounts && !providers.isError && !(runtime.mobile && (desktopQuotas.data?.enabled || desktopQuotas.isPending)) && providers.data?.length === 0 && (
+            {!loadingAccounts && !providers.isError && (!runtime.mobile || (desktopQuotas.isSuccess && desktopQuotas.data.enabled === false)) && providers.data?.length === 0 && (
               <FirstRun mobile={runtime.mobile} onAdd={openAdd} onSettings={() => {
                 setStartAction(runtime.mobile ? "pair" : "import");
                 openSettingsAt(runtime.mobile ? "network" : "data");
               }} />
             )}
-            <HomeDeck visible={mainPanel.target === "accounts"} entries={waitingForSamples ? [] : displayed ?? []} onUsage={id => selectPanel("usage", id)}>
+            <HomeDeck visible={mainPanel.target === "accounts"} entries={waitingForSamples ? [] : displayed ?? []} onUsage={(id, target) => selectPanel("usage", id, target)}>
               <div
                 ref={listRef}
                 className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
@@ -351,7 +359,8 @@ function AppInner({ platform, initialTab, reveals }: {
             </PanelPage>}>
               <PanelPage panel="usage" reveals={reveals}>
                 <UsageStatsPage
-                  initialProviderId={trend}
+                  initialProviderId={trend?.id}
+                  initialWindow={trend?.target}
                   onAddProvider={openAdd}
                   providers={providers.data ?? []}
                   providersLoading={providers.isLoading}

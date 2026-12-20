@@ -5,6 +5,7 @@ import "./TrayMenu.css";
 
 export interface MenuData {
   lines: string[];
+  details: string;
   update: string | null;
   refresh: string;
   source: string;
@@ -20,27 +21,32 @@ interface Snapshot {
 }
 
 export function MenuContents({ data, choose }: { data: MenuData; choose: (id: string) => void }) {
-  const [sources, setSources] = useState(false);
+  const [page, setPage] = useState<"main" | "sources" | "details">("main");
+  const sources = page === "sources";
   const current = data.sources.find(s => s.effective);
   const ready = data.sources.length > 0;
   return <div className="qt-tray-sheet" onMouseDown={event => event.preventDefault()}
     onContextMenu={event => event.preventDefault()}>
-    {sources ? <div key="choices" className="qt-tray-choices">
-      <button type="button" className="qt-tray-back" onClick={() => setSources(false)}>
-        <ChevronLeft size={16} />{data.source}
+    {page !== "main" ? <div key="choices" className="qt-tray-choices">
+      <button type="button" className="qt-tray-back" onClick={() => setPage("main")}>
+        <ChevronLeft size={16} />{sources ? data.source : data.details}
       </button>
-      <div role="menu" aria-label={data.source} className="qt-tray-options">
+      {sources ? <div role="menu" aria-label={data.source} className="qt-tray-options">
         {data.sources.map(option => <button key={option.id} type="button" role="menuitemradio"
           aria-checked={option.selected} onClick={() => choose(option.id)}>
           <span>{option.label}</span>
           {option.selected ? <Check size={16} /> : option.effective && <CircleDot size={14} />}
         </button>)}
-      </div>
+      </div> : <div className="qt-tray-options qt-tray-readings">
+        {data.lines.map((line, i) => <p key={i}>{line}</p>)}
+      </div>}
     </div> : <div key="actions" className="qt-tray-actions">
       <header>
-        <div className="qt-tray-summary">
-          {data.lines.map((line, i) => <p key={i}>{line}</p>)}
-        </div>
+        {data.lines.length > 1 ?
+          <button type="button" className="qt-tray-summary" aria-label={data.details}
+            onClick={() => setPage("details")}>
+            <span>{data.lines[0]}</span><ChevronRight size={15} />
+          </button> : <p className="qt-tray-summary">{data.lines[0]}</p>}
         {data.update && <p className="qt-tray-update"><Sparkles size={14} />{data.update}</p>}
       </header>
       <div role="menu" aria-label="QuotaTray">
@@ -48,7 +54,7 @@ export function MenuContents({ data, choose }: { data: MenuData; choose: (id: st
           <button type="button" role="menuitem" onClick={() => choose("refresh")}>
             <RefreshCw size={16} />{data.refresh}
           </button>
-          <button type="button" role="menuitem" aria-haspopup="menu" onClick={() => setSources(true)}>
+          <button type="button" role="menuitem" aria-haspopup="menu" onClick={() => setPage("sources")}>
             <CircleGauge size={16} /><span>{data.source}</span>
             <small>{current?.label}</small><ChevronRight size={15} />
           </button>

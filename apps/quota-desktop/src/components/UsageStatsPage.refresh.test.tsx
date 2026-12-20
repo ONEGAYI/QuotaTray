@@ -385,12 +385,12 @@ describe("UsageStatsPage 刷新同步契约", () => {
     expect(container.querySelectorAll("path.qt-usage-series")).toHaveLength(1);
     qc.clear();
   });
-  function mountChart(mobile = false, providers: ProviderEntry[] = [{ id: "ag", name: "AG", kind: { type: "native", provider: "antigravity" }, enabled: true }], initialProviderId?: string) {
+  function mountChart(mobile = false, providers: ProviderEntry[] = [{ id: "ag", name: "AG", kind: { type: "native", provider: "antigravity" }, enabled: true }], initialProviderId?: string, initialWindow?: {windowKey:string;metric:"absolute"|"percent"}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const onAddProvider = vi.fn();
     const view = render(
       <QueryClientProvider client={client}>
-        <UsageStatsPage providers={providers} providersLoading={false} mobile={mobile} initialProviderId={initialProviderId} onAddProvider={onAddProvider} />
+        <UsageStatsPage providers={providers} providersLoading={false} mobile={mobile} initialProviderId={initialProviderId} initialWindow={initialWindow} onAddProvider={onAddProvider} />
       </QueryClientProvider>,
     );
     return { ...view, onAddProvider };
@@ -401,6 +401,75 @@ describe("UsageStatsPage 刷新同步契约", () => {
     mockState.histories.ag = [20, 50, 40].map((used, i) => ({ ...last, used, sampled_at: last.sampled_at - (2 - i) * 3_600_000 }));
     return mockState.histories.ag.map((point) => point.sampled_at);
   }
+
+  it("相邻定位线错开后垂直移动把手不改变时间", async () => {
+    const [a,b] = withIntervals();
+    mockState.settings!.usage_marker_lines = [a,b];
+    mountChart(true);
+    const handle = await screen.findByRole("slider",{name:/定位线 A/});
+    const svg = handle.closest("svg")!;
+    vi.spyOn(svg,"getBoundingClientRect").mockReturnValue(new DOMRect(0,0,320,260));
+    svg.setPointerCapture = vi.fn();
+    svg.hasPointerCapture = () => false;
+    const clientX = Number(handle.querySelector("circle")!.getAttribute("cx"));
+    vi.stubGlobal("PointerEvent",MouseEvent);
+    try {
+      fireEvent.pointerDown(handle,{button:0,clientX,clientY:22});
+      fireEvent.pointerMove(svg,{buttons:1,clientX,clientY:80});
+      expect(handle.getAttribute("aria-valuenow")).toBe(String(a));
+      fireEvent.pointerUp(svg,{clientX,clientY:80});
+    } finally {vi.unstubAllGlobals();}
+  });
+
+  it("旋转后按游标时间重新计算横坐标", async () => {
+    let resize!: (width:number) => void;
+    vi.stubGlobal("ResizeObserver",class {
+      constructor(cb:ResizeObserverCallback) {
+        resize = width => cb([{contentRect:new DOMRect(0,0,width,260)} as ResizeObserverEntry],this as ResizeObserver);
+      }
+      observe(){} unobserve(){} disconnect(){}
+    });
+    try {
+      const {container}=mountChart(true);
+      const chart = await screen.findByRole("slider", { name: /游标/ });
+      fireEvent.keyDown(chart,{key:"End"});
+      const x = () => Number(container.querySelector(".qt-usage-crosshair")?.getAttribute("x1"));
+      expect(x()).toBeGreaterThan(0);
+      const old = x();
+      act(()=>resize(640));
+      expect(x()).toBeGreaterThan(old+200);
+    } finally {vi.unstubAllGlobals();}
+  });
+
+  it("移动端从满额添加页转管理页只使用一层历史", async () => {
+    const [first]=mockState.settings!.usage_comparison_series!;
+    mockState.settings!.usage_comparison_series=[first,...[1,2,3].map(i=>({...first,window_key:"other"+i,color_slot:i}))];
+    document.body.classList.add("qt-mobile-runtime");
+    const before = history.state;
+    const push=vi.spyOn(history,"pushState");
+    try {
+      mountChart(true);
+      const add = await screen.findByRole<HTMLButtonElement>("button",{name:"添加组合"});
+      await waitFor(()=>expect(add.disabled).toBe(false));
+      fireEvent.click(add);
+      fireEvent.click(await screen.findByRole("button",{name:"管理组合"}));
+      await screen.findByRole("dialog",{name:"组合管理"});
+      expect(push).toHaveBeenCalledTimes(1);
+      history.back();
+      await waitFor(()=>expect(screen.queryByRole("dialog")).toBeNull());
+      expect(history.state).toEqual(before);
+    } finally {push.mockRestore(); document.body.classList.remove("qt-mobile-runtime");}
+  });
+
+  it("直达指定窗口及度量，不误选同账户已保存的其它曲线", async () => {
+    const original=mockState.settings!.usage_comparison_series;
+    const key="Antigravity::claude::week";
+    mockState.histories.ag.push({...mockState.histories.ag[0],window_key:key,unit:"USD",remaining:8});
+    const {container}=mountChart(false,undefined,"ag",{windowKey:key,metric:"absolute"});
+    await waitFor(()=>expect(container.querySelector(".qt-usage-reading")?.textContent).toContain("Claude / GPT"));
+    expect(container.querySelector(".qt-usage-reading")?.textContent).toContain("USD");
+    expect(mockState.settings!.usage_comparison_series).toEqual(original);
+  });
 
   it("连续按方向键不能反转时间索引，Home 和 End 始终命中端点", async () => {
     const last = mockState.histories.ag[0];

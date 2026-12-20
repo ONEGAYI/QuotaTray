@@ -86,6 +86,7 @@ export function useProviders(onListChanged?: () => void) {
     networkMode: "always",
     queryKey: ["providers"],
     queryFn: api.listProviders,
+    retry: false,
   });
 }
 

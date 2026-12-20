@@ -280,8 +280,16 @@ export function DialogFrame({
         ? window.history.state
         : {};
     if (previous.qtDialogId !== dialogId) {
-      parentId.current = previous.qtDialogId;
-      window.history.pushState({ ...previous, qtDialogId: dialogId }, "");
+      // 同一提交内从添加页切到管理页：原弹窗已经卸载，复用它的历史层。
+      const replaced = leavingDialogs.get(previous.qtDialogId);
+      if (replaced && !replaced.node.isConnected) {
+        parentId.current = replaced.parent;
+        leavingDialogs.delete(previous.qtDialogId);
+        window.history.replaceState({ ...previous, qtDialogId: dialogId }, "");
+      } else {
+        parentId.current = previous.qtDialogId;
+        window.history.pushState({ ...previous, qtDialogId: dialogId }, "");
+      }
     }
     const parent = parentId.current;
     const onPopState = (event: PopStateEvent) => {
