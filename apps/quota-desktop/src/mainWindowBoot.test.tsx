@@ -281,6 +281,23 @@ it("指针有效松手立刻托管，落位动画结束不再提交", async () =
   expect(reorder).toHaveBeenCalledTimes(1);
 });
 
+it("Android 放弃草稿同时卸载编辑和确认层，只回到打开编辑器前的位置", async () => {
+  const { DialogFrame } = await import("./components/ui");
+  document.body.classList.add("qt-mobile-runtime");
+  history.replaceState({base:"accounts"}, "");
+  const close = vi.fn();
+  const editor = <DialogFrame title="编辑" onClose={close}>原始内容</DialogFrame>;
+  const view = render(editor);
+  const editId = history.state.qtDialogId;
+  try {
+    view.rerender(<>{editor}<DialogFrame title="放弃" onClose={close}>确认</DialogFrame></>);
+    expect(history.state.qtDialogId).not.toEqual(editId);
+    view.unmount();
+    await waitFor(() => expect(history.state).toEqual({base:"accounts"}));
+    expect(close).not.toHaveBeenCalled();
+  } finally { document.body.classList.remove("qt-mobile-runtime"); }
+});
+
 it("Android 编辑器拦截返回后继续保留编辑页历史层", async () => {
   const { DialogFrame } = await import("./components/ui");
   document.body.classList.add("qt-mobile-runtime");

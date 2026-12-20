@@ -218,4 +218,11 @@ body.qt-mobile-runtime .qt-main-content { overscroll-behavior-y:contain; }
   .qt-dav-remote .qt-dav-refresh[aria-busy=true] svg { animation:none; }
   .qt-press-light { display:none; }
 }
+/* 保留 animationend，以便切页和骨架能正常结束。 */
+:root[data-qt-motion=still] *, :root[data-qt-motion=still] *::before, :root[data-qt-motion=still] *::after {
+  transition-duration: .001ms !important;
+  animation-duration: .001ms !important;
+  animation-iteration-count: 1 !important;
+  scroll-behavior: auto !important;
+}
 :root[data-qt-motion=still] .qt-dav-refresh svg { animation:none; transition:none; }

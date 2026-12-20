@@ -9,10 +9,10 @@ import { installSurfaceLight } from "./surfaceLight";
 import { initAppearance } from "./themePreferences";
 
 document.documentElement.lang = initialLanguage() === "zh" ? "zh-CN" : "en";
-initAppearance();
+const stopAppearance = initAppearance();
 applyInitialThemeClass(window.location.search);
 const stopSurfaceLight = installSurfaceLight();
-if (import.meta.hot) import.meta.hot.dispose(stopSurfaceLight);
+if (import.meta.hot) import.meta.hot.dispose(() => { stopSurfaceLight(); stopAppearance(); });
 const bootHints = parseBootSurfaceHints(window.location.search);
 document.body.classList.toggle("qt-mobile-runtime", bootHints.platform === "android");
 const App = lazyChunk(async () => (await import("./App")).default);

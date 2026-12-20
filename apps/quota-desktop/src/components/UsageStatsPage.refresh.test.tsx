@@ -402,6 +402,20 @@ describe("UsageStatsPage 刷新同步契约", () => {
     return mockState.histories.ag.map((point) => point.sampled_at);
   }
 
+  it("连续按方向键不能反转时间索引，Home 和 End 始终命中端点", async () => {
+    const last = mockState.histories.ag[0];
+    const times = [4,3,2,1,0].map(n => last.sampled_at - n * 3_600_000);
+    mockState.histories.ag = times.map(sampled_at => ({...last, sampled_at}));
+    mountChart();
+    const cursor = await screen.findByRole("slider", {name:/游标/});
+    const sequence = ["End","ArrowLeft","ArrowLeft","ArrowLeft","ArrowRight","Home","End"];
+    const positions = sequence.map(key => {
+      fireEvent.keyDown(cursor, {key});
+      return Number(cursor.getAttribute("aria-valuenow"));
+    });
+    expect(positions).toEqual([4,3,2,1,2,0,4].map(i => times[i]));
+  });
+
   it("键盘定位两条线，区间对比进入聚焦，移动 A 后重算，写失败回退", async () => {
     const [start, mid, end] = withIntervals();
     const { container } = mountChart();

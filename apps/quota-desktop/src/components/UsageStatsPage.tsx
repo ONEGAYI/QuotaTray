@@ -557,7 +557,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     switch (event.key) {
       case "Home": next = available[0]; break;
       case "End": next = available[available.length - 1]; break;
-      case "ArrowLeft": case "ArrowDown": next = available.reverse().find((time) => time < now); break;
+      case "ArrowLeft": case "ArrowDown": next = available.slice().reverse().find((time) => time < now); break;
       case "ArrowRight": case "ArrowUp": next = available.find((time) => time > now); break;
       case "Enter": case " ":
         if (marker == null && markers.length < USAGE_MARKER_LIMIT) {

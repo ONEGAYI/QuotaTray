@@ -7,7 +7,8 @@ import { ProviderAvatar } from "./ProviderAvatar";
 import { HomeContext, type HomeCardStatus } from "./homeContext";
 import "../home.css";
 
-export function HomeDeck({ entries, onUsage, children }: {
+export function HomeDeck({ entries, onUsage, children, visible = true }: {
+  visible?: boolean;
   entries: ProviderEntry[];
   onUsage: (id: string) => void;
   children: ReactNode;
@@ -70,6 +71,23 @@ export function HomeDeck({ entries, onUsage, children }: {
     document.addEventListener("keydown", back);
     return () => document.removeEventListener("keydown", back);
   }, [focus]);
+
+  // 一次聚焦会话只占一层；切换账户和开关子弹窗不另压聚焦记录。
+  const focusedPage = !!focus && visible;
+  useEffect(() => {
+    if (!focusedPage || !document.body.classList.contains("qt-mobile-runtime")) return;
+    const token = crypto.randomUUID();
+    window.history.pushState({ ...window.history.state, qtHomeFocus: token }, "");
+    const pop = (event: PopStateEvent) => {
+      if (event.state?.qtHomeFocus !== token) setTarget(null);
+    };
+    window.addEventListener("popstate", pop);
+    return () => {
+      window.removeEventListener("popstate", pop);
+      const state = window.history.state;
+      if (state?.qtHomeFocus === token && !state.qtDialogId && !state.qtSelect) window.history.back();
+    };
+  }, [focusedPage]);
 
   const count = entries.filter(e => cards.get(e.id)?.attention).length;
   const ready = entries.filter(e => e.enabled && !cards.get(e.id)?.busy);

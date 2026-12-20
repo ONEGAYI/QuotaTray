@@ -268,12 +268,12 @@ body.qt-mobile-runtime .qt-home .qt-home-window .qt-quota-value strong { font-si
   min-width: 34px; font-size: 0; gap: 0; justify-content: center;
 }
 .qt-home .qt-provider-primary > .qt-provider-actions > .qt-btn svg { flex: none; }
-.qt-home .qt-provider-primary > .qt-provider-actions > .qt-btn[data-retry] { font-size: 12px; gap: 4px; }
+.qt-home .qt-provider-primary > .qt-provider-actions > .qt-btn[data-retry] { width: max-content; min-width: max-content; flex: none; white-space: nowrap; font-size: 12px; gap: 4px; }
 .qt-home .qt-provider-primary:has(.qt-provider-pool-tabs,.qt-provider-pool-select) .qt-provider-meta {
   max-width: 100%; min-width: 0;
 }
 @container home (min-width: 681px) {
-  .qt-home:not(.is-focused) .qt-provider-primary { grid-template-columns: minmax(215px,1fr) minmax(0,1.7fr) 92px; }
+  .qt-home:not(.is-focused) .qt-provider-primary { grid-template-columns: minmax(215px,1fr) minmax(0,1.7fr) minmax(92px,max-content); }
   .qt-home:not(.is-focused) .qt-provider-meta { justify-content: start; }
   .qt-home:not(.is-focused) .qt-provider-primary:has(.qt-provider-pool-tabs,.qt-provider-pool-select) .qt-provider-meta { justify-content: end; }
 }

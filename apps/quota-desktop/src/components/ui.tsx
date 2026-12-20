@@ -242,6 +242,23 @@ export function DialogShell({ children, footer, ...frame }: DialogFrameProps & {
   return <DialogFrame {...frame}><DialogBody footer={footer}>{children}</DialogBody></DialogFrame>;
 }
 
+// 一次提交可能同时卸载确认框和其父编辑页。只归还连续、已卸载且由本组件压入的栈顶层。
+const leavingDialogs = new Map<string, { node: HTMLElement; parent?: string }>();
+
+function returnDialogHistory() {
+  let id = window.history.state?.qtDialogId;
+  let depth = 0;
+  while (typeof id === "string") {
+    const frame = leavingDialogs.get(id);
+    if (!frame || frame.node.isConnected) break;
+    leavingDialogs.delete(id);
+    id = frame.parent;
+    depth++;
+  }
+  leavingDialogs.clear();
+  if (depth) window.history.go(-depth);
+}
+
 /** 遮罩、焦点、返回历史和关闭入口同生共灭；懒加载只替换 children。 */
 export function DialogFrame({
   title, description, onClose, children, size = "md", closeLabel = "Close",
@@ -249,6 +266,7 @@ export function DialogFrame({
 }: DialogFrameProps) {
   const dialogRef = useRef<HTMLElement>(null);
   const onCloseRef = useRef(onClose);
+  const parentId = useRef<string>();
   const historyIdRef = useRef(`qt-dialog-${crypto.randomUUID()}`);
   useLayoutEffect(() => {
     onCloseRef.current = onClose;
@@ -261,7 +279,11 @@ export function DialogFrame({
       typeof window.history.state === "object" && window.history.state != null
         ? window.history.state
         : {};
-    if (previous.qtDialogId !== dialogId) window.history.pushState({ ...previous, qtDialogId: dialogId }, "");
+    if (previous.qtDialogId !== dialogId) {
+      parentId.current = previous.qtDialogId;
+      window.history.pushState({ ...previous, qtDialogId: dialogId }, "");
+    }
+    const parent = parentId.current;
     const onPopState = (event: PopStateEvent) => {
       const nextDialogId =
         typeof event.state?.qtDialogId === "string" ? event.state.qtDialogId : null;
@@ -275,9 +297,10 @@ export function DialogFrame({
     return () => {
       window.removeEventListener("popstate", onPopState);
       // StrictMode 会重演 effect，但不会移除 DOM。只在真正关窗后归还这一层。
-      queueMicrotask(() => {
-        if (!dialog?.isConnected && window.history.state?.qtDialogId === dialogId) window.history.back();
-      });
+      if (dialog) {
+        if (!leavingDialogs.size) queueMicrotask(returnDialogHistory);
+        leavingDialogs.set(dialogId, {node: dialog, parent});
+      }
     };
   }, []);
   useLayoutEffect(() => {

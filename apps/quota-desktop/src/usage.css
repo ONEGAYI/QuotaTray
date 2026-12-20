@@ -360,6 +360,12 @@ body.qt-mobile-runtime .qt-usage-row-actions > button { min-width: 44px; min-hei
 @keyframes qt-usage-enter {
   from { transform: translateY(6px) scale(.992); opacity: .25; }
 }
+.qt-usage-page .qt-usage-reading[data-tooltip]::after {
+  width: max-content;
+  max-width: min(300px, 48vw);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .qt-usage-page .qt-usage-reading[data-tooltip]:first-child::after { left: 0; transform: none; }
 .qt-usage-page .qt-usage-reading[data-tooltip]:last-child:not(:first-child)::after { left: auto; right: 0; transform: none; }
 .qt-usage-page .qt-usage-head-actions > .qt-icon-btn,

@@ -314,6 +314,22 @@ describe("账户总览与聚焦", () => {
       .toEqual([["44", "9"], ["75", "44"]]);
   });
 
+  it("Android 系统返回只退出聚焦，回到同一账户总览", async () => {
+    document.body.classList.add("qt-mobile-runtime");
+    const before = history.state;
+    try {
+      home();
+      fireEvent.click(screen.getByText("75%"));
+      expect(history.state?.qtHomeFocus).toBeTruthy();
+      history.back();
+      await waitFor(() => expect(screen.queryByRole("button",{name:"返回总览"})).toBeNull());
+      expect(screen.getByText("75%")).toBeTruthy();
+      expect(history.state).toEqual(before);
+    } finally {
+      document.body.classList.remove("qt-mobile-runtime");
+    }
+  });
+
   it("同一条 SVG 在总览与聚焦间往返；聚焦可选未置顶窗口", () => {
     const { container } = home();
     const path = container.querySelector("[data-home-ink]");

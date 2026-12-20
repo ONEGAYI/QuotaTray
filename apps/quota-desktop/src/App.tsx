@@ -305,7 +305,7 @@ function AppInner({ platform, initialTab, reveals }: {
                 openSettingsAt(runtime.mobile ? "network" : "data");
               }} />
             )}
-            <HomeDeck entries={waitingForSamples ? [] : displayed ?? []} onUsage={id => selectPanel("usage", id)}>
+            <HomeDeck visible={mainPanel.target === "accounts"} entries={waitingForSamples ? [] : displayed ?? []} onUsage={id => selectPanel("usage", id)}>
               <div
                 ref={listRef}
                 className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
