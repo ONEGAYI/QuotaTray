@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use quota_core::pricing::{self, PeakKind};
 use quota_core::{AppConfig, CustomModelDef, PlanKind, PrimaryMetric, ProviderEntry};
+#[cfg(not(windows))]
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Wry};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::i18n::Lang;
 use crate::ring;
@@ -353,45 +354,23 @@ pub fn create(app: &AppHandle, state: &AppState) -> tauri::Result<()> {
         .info
         .as_ref()
         .map(|i| i.version.clone());
-    let menu = match snapshot_views(state) {
-        Some((cfg, results, settings)) => {
-            let lang = Lang::parse(&settings.language);
-            build_menu(
-                app,
-                &cfg,
-                &results,
-                &settings,
-                lang,
-                update_version.as_deref(),
-            )?
-        }
-        None => {
-            // 配置读盘失败，但设置仍可读（语言跟随用户选择）
-            let t = Lang::parse(&state.settings.read().unwrap().language).texts();
-            let menu = Menu::new(app)?;
-            menu.append(&MenuItem::with_id(
-                app,
-                "info-config-error",
-                t.config_error,
-                false,
-                None::<&str>,
-            )?)?;
-            menu.append(&PredefinedMenuItem::separator(app)?)?;
-            menu.append(&MenuItem::with_id(
-                app,
-                "show",
-                t.open_main,
-                true,
-                None::<&str>,
-            )?)?;
-            menu.append(&MenuItem::with_id(app, "quit", t.quit, true, None::<&str>)?)?;
-            menu
-        }
+    let snapshot = snapshot_views(state);
+    let menu = match &snapshot {
+        Some((cfg, results, settings)) => menu_data(
+            &state.catalog_effective().catalog,
+            cfg,
+            results,
+            settings,
+            Lang::parse(&settings.language),
+            update_version.as_deref(),
+            now_ms(),
+        ),
+        None => MenuData::empty(Lang::parse(&state.settings.read().unwrap().language)),
     };
     // 首屏图标：无数据时为灰空环（快照数据由后续 rebuild 反映）
     let dark = *state.resolved_theme.read().unwrap();
     let size = icon_size(app);
-    let icon = match snapshot_views(state) {
+    let icon = match snapshot {
         Some((cfg, results, settings)) => {
             let alert = any_alert(&cfg, &results, &settings, now_ms());
             ring::icon_image(&cfg, &results, &settings, dark, alert, size)
@@ -405,12 +384,17 @@ pub fn create(app: &AppHandle, state: &AppState) -> tauri::Result<()> {
             size,
         ),
     };
-    tauri::tray::TrayIconBuilder::with_id(TRAY_ID)
+    let builder = tauri::tray::TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
         .tooltip("QuotaTray")
-        .menu(&menu)
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| handle_menu_event(app, event.id.as_ref()))
+        .show_menu_on_left_click(false);
+    #[cfg(windows)]
+    crate::tray_menu::install(app, menu);
+    #[cfg(not(windows))]
+    let builder = builder
+        .menu(&native_menu(app, &menu)?)
+        .on_menu_event(|app, event| handle_menu_event(app, event.id.as_ref()));
+    builder
         .on_tray_icon_event(|tray, event| handle_tray_event(tray.app_handle(), &event))
         .build(app)?;
     Ok(())
@@ -436,21 +420,19 @@ pub fn rebuild(app: &AppHandle, state: &AppState) {
         .info
         .as_ref()
         .map(|i| i.version.clone());
-    let menu = match build_menu(
-        app,
+    let menu = menu_data(
+        &state.catalog_effective().catalog,
         &cfg,
         &results,
         &settings,
         lang,
         update_version.as_deref(),
-    ) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("托盘菜单重建失败：{e}");
-            return;
-        }
-    };
-    if let Err(e) = tray.set_menu(Some(menu)) {
+        now_ms(),
+    );
+    #[cfg(windows)]
+    crate::tray_menu::update(app, menu);
+    #[cfg(not(windows))]
+    if let Err(e) = native_menu(app, &menu).and_then(|m| tray.set_menu(Some(m))) {
         eprintln!("托盘菜单应用失败：{e}");
     }
     let dark = *state.resolved_theme.read().unwrap();
@@ -532,154 +514,202 @@ pub fn rebuild_on_peak_flip(app: &AppHandle, state: &AppState) {
     rebuild(app, state);
 }
 
-fn build_menu(
-    app: &AppHandle,
+/// 仅包含菜单可见信息和命令标识，不把配置或原始查询结果传给 WebView。
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct MenuData {
+    lines: Vec<String>,
+    #[cfg(windows)]
+    details: &'static str,
+    update: Option<String>,
+    refresh: &'static str,
+    source: &'static str,
+    show: &'static str,
+    quit: &'static str,
+    sources: Vec<Source>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct Source {
+    id: String,
+    label: String,
+    selected: bool,
+    effective: bool,
+}
+
+impl MenuData {
+    fn empty(lang: Lang) -> Self {
+        let t = lang.texts();
+        Self {
+            lines: vec![t.config_error.to_owned()],
+            #[cfg(windows)]
+            details: match lang {
+                Lang::Zh => "全部读数",
+                Lang::En => "All readings",
+            },
+            update: None,
+            refresh: t.refresh_now,
+            source: t.icon_source,
+            show: t.open_main,
+            quit: t.quit,
+            sources: Vec::new(),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn allows(&self, id: &str) -> bool {
+        matches!(id, "show" | "quit")
+            || (!self.sources.is_empty() && id == "refresh")
+            || self.sources.iter().any(|s| s.id == id)
+    }
+}
+
+fn menu_data(
+    catalog: &quota_core::Catalog,
     cfg: &AppConfig,
     results: &HashMap<String, EntryState>,
     settings: &Settings,
     lang: Lang,
-    update_version: Option<&str>,
-) -> tauri::Result<Menu<Wry>> {
+    version: Option<&str>,
+    now: u64,
+) -> MenuData {
     let t = lang.texts();
-    let now = now_ms();
-    let menu = Menu::new(app)?;
-    let catalog = app.state::<AppState>().catalog_effective().catalog;
-    // 数据/峰谷行只挂「当前展示条目」（圆环数据源，与「图标显示」子菜单
-    // 同一回退语义）：托盘菜单是快捷入口，其余条目在主窗口查看，
-    // 避免灰色信息行随条目数线性膨胀
-    match ring::icon_entry(cfg, settings) {
-        Some(entry) => {
-            let lines = match results.get(&entry.id) {
-                Some(st) => entry_lines(
-                    &entry.name,
-                    st,
-                    settings.low_balance_remaining_percent,
-                    now,
-                    lang,
-                    entry.primary_metric,
-                    &entry.kind,
-                ),
-                None => vec![format!("{} · {}", entry.name, t.no_data)],
-            };
-            for (i, line) in lines.iter().enumerate() {
-                menu.append(&MenuItem::with_id(
-                    app,
-                    format!("info-{}-{i}", entry.id),
-                    line,
-                    false,
-                    None::<&str>,
-                )?)?;
-            }
-            // 峰谷行（disabled，id 独立前缀避免与数据行混同）
-            let currency_hint = pricing_currency_hint(entry, results.get(&entry.id));
-            for (i, line) in pricing_lines_with(
-                &catalog,
-                entry,
-                &cfg.custom_models,
-                currency_hint,
+    let mut menu = MenuData::empty(lang);
+    let current = ring::icon_entry(cfg, settings);
+    menu.lines = if let Some(entry) = current {
+        let state = results.get(&entry.id);
+        let mut lines = match state {
+            Some(st) => entry_lines(
+                &entry.name,
+                st,
+                settings.low_balance_remaining_percent,
                 now,
                 lang,
-            )
-            .iter()
-            .enumerate()
+                entry.primary_metric,
+                &entry.kind,
+            ),
+            None => vec![format!("{} · {}", entry.name, t.no_data)],
+        };
+        #[cfg(windows)]
+        if let Some(st) = state
+            && let Some(data) = &st.data
+            && state_is_displayable(st, now)
+            && !data.is_empty()
+            && lines.len() == data.len()
+        {
+            if let Some(index) = ring::display_window_index(
+                data,
+                &st.tray_window_ids,
+                entry.primary_metric,
+                entry.tray_window.as_deref(),
+            ) {
+                lines[..=index].rotate_right(1);
+            } else if entry
+                .tray_window
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
             {
-                menu.append(&MenuItem::with_id(
-                    app,
-                    format!("info-pricing-{i}"),
-                    line,
-                    false,
-                    None::<&str>,
-                )?)?;
+                lines.insert(0, format!("{} · {}", entry.name, t.no_data));
             }
         }
-        None => {
-            menu.append(&MenuItem::with_id(
-                app,
-                "info-empty",
-                t.no_enabled_providers,
-                false,
-                None::<&str>,
-            )?)?;
-        }
+        lines.extend(pricing_lines_with(
+            catalog,
+            entry,
+            &cfg.custom_models,
+            pricing_currency_hint(entry, state),
+            now,
+            lang,
+        ));
+        lines
+    } else {
+        vec![t.no_enabled_providers.to_owned()]
+    };
+    menu.update = version.map(|v| lang.update_available(v));
+    // 已保存项失效时回到自动；当前实际供数的账户与选中的模式分别标记。
+    let effective = current.map(|e| e.id.as_str());
+    let pinned = settings
+        .tray_icon_entry_id
+        .as_deref()
+        .filter(|id| Some(*id) == effective);
+    menu.sources.push(Source {
+        id: ICON_SRC_AUTO_ID.into(),
+        label: t.icon_source_auto.into(),
+        selected: pinned.is_none(),
+        effective: false,
+    });
+    for entry in cfg.providers.iter().filter(|p| p.enabled) {
+        menu.sources.push(Source {
+            id: format!("{ICON_SRC_ENTRY_PREFIX}{}", entry.id),
+            label: entry.name.clone(),
+            selected: pinned == Some(entry.id.as_str()),
+            effective: effective == Some(entry.id.as_str()),
+        });
+    }
+    menu
+}
+
+// Linux / macOS 仍使用系统菜单。Windows 即使只挂一个空菜单也会激活隐藏窗口。
+#[cfg(not(windows))]
+fn native_menu(app: &AppHandle, data: &MenuData) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::new(app)?;
+    for (i, line) in data.lines.iter().enumerate() {
+        menu.append(&MenuItem::with_id(
+            app,
+            format!("info-{i}"),
+            line,
+            false,
+            None::<&str>,
+        )?)?;
     }
     menu.append(&PredefinedMenuItem::separator(app)?)?;
-    // 新版本信息行（disabled：操作入口在设置页「更新」分页）
-    if let Some(v) = update_version {
+    if let Some(version) = &data.update {
         menu.append(&MenuItem::with_id(
             app,
             "info-update",
-            lang.update_available(v),
+            version,
             false,
             None::<&str>,
         )?)?;
         menu.append(&PredefinedMenuItem::separator(app)?)?;
     }
-    menu.append(&MenuItem::with_id(
-        app,
-        "refresh",
-        t.refresh_now,
-        true,
-        None::<&str>,
-    )?)?;
-
-    // 「图标显示」子菜单：当前生效数据源打勾（stale id 回退项也如实反映）
-    let icon_submenu = build_icon_source_submenu(app, cfg, settings, lang)?;
-    menu.append(&icon_submenu)?;
-
-    menu.append(&MenuItem::with_id(
-        app,
-        "show",
-        t.open_main,
-        true,
-        None::<&str>,
-    )?)?;
-    menu.append(&MenuItem::with_id(app, "quit", t.quit, true, None::<&str>)?)?;
-    Ok(menu)
-}
-
-/// 构造「图标显示」子菜单：自动项 + 全部 enabled 条目。
-///
-/// 打勾依据是「当前实际生效的数据源」（`ring::icon_entry` 的回退结果），
-/// 与图标渲染同源——stale id（条目已删除）时自动项打勾，选择不落盘清除，
-/// 用户重新选择时自然覆盖。
-fn build_icon_source_submenu(
-    app: &AppHandle,
-    cfg: &AppConfig,
-    settings: &Settings,
-    lang: Lang,
-) -> tauri::Result<Submenu<Wry>> {
-    let t = lang.texts();
-    let submenu = Submenu::with_id(app, "icon-source", t.icon_source, true)?;
-    let effective = ring::icon_entry(cfg, settings).map(|e| e.id.clone());
-    // 自动项打勾：未指定，或指定 id 已失效（实际生效的是回退结果）
-    let auto_checked = match &settings.tray_icon_entry_id {
-        None => true,
-        Some(specified) => effective.as_deref() != Some(specified.as_str()),
-    };
-    submenu.append(&CheckMenuItem::with_id(
-        app,
-        ICON_SRC_AUTO_ID,
-        t.icon_source_auto,
-        true,
-        auto_checked,
-        None::<&str>,
-    )?)?;
-    let has_entries = cfg.providers.iter().any(|p| p.enabled);
-    if has_entries {
-        submenu.append(&PredefinedMenuItem::separator(app)?)?;
-        for entry in cfg.providers.iter().filter(|p| p.enabled) {
-            let checked = effective.as_deref() == Some(entry.id.as_str());
+    if !data.sources.is_empty() {
+        menu.append(&MenuItem::with_id(
+            app,
+            "refresh",
+            data.refresh,
+            true,
+            None::<&str>,
+        )?)?;
+        let submenu = Submenu::with_id(app, "icon-source", data.source, true)?;
+        for (i, src) in data.sources.iter().enumerate() {
+            if i == 1 {
+                submenu.append(&PredefinedMenuItem::separator(app)?)?;
+            }
             submenu.append(&CheckMenuItem::with_id(
                 app,
-                format!("{ICON_SRC_ENTRY_PREFIX}{}", entry.id),
-                entry.name.clone(),
+                src.id.clone(),
+                &src.label,
                 true,
-                checked,
+                src.selected || src.effective,
                 None::<&str>,
             )?)?;
         }
+        menu.append(&submenu)?;
     }
-    Ok(submenu)
+    menu.append(&MenuItem::with_id(
+        app,
+        "show",
+        data.show,
+        true,
+        None::<&str>,
+    )?)?;
+    menu.append(&MenuItem::with_id(
+        app,
+        "quit",
+        data.quit,
+        true,
+        None::<&str>,
+    )?)?;
+    Ok(menu)
 }
 
 /// 切换图标数据源：先落盘成功再写回内存并重建托盘（磁盘权威，
@@ -699,7 +729,7 @@ fn set_icon_entry(app: &AppHandle, id: Option<String>) {
     rebuild(app, &state);
 }
 
-fn handle_menu_event(app: &AppHandle, id: &str) {
+pub(crate) fn handle_menu_event(app: &AppHandle, id: &str) {
     match id {
         "refresh" => emit_refresh(app),
         "show" => show_main(app),
@@ -723,6 +753,14 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
 
 fn handle_tray_event(app: &AppHandle, event: &TrayIconEvent) {
     match event {
+        #[cfg(windows)]
+        TrayIconEvent::Click {
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            position,
+            rect,
+            ..
+        } => crate::tray_menu::toggle(app, position.cast(), *rect),
         // 左键单击：打开主窗口（Windows 惯例；菜单由右键出）
         TrayIconEvent::Click {
             button: MouseButton::Left,
@@ -752,6 +790,8 @@ fn emit_refresh(app: &AppHandle) {
 
 /// 显示并聚焦主窗口（托盘左键 / 单实例回调 / 菜单项共用）。
 pub fn show_main(app: &AppHandle) {
+    #[cfg(windows)]
+    crate::tray_menu::dismiss(app);
     crate::hover_panel::hide(app);
     if let Err(e) = crate::main_window::ensure_main_window(app) {
         log::warn!("打开主窗口失败：{e}");
@@ -861,6 +901,83 @@ mod tests {
     const PEAK_NOW: u64 = 1_787_103_000_000;
     /// 北京时间 2026-08-19（周三）04:30（夜间空闲）。
     const OFF_NOW: u64 = 1_787_085_000_000;
+
+    #[cfg(windows)]
+    #[test]
+    fn popup_summary_follows_the_selected_window() {
+        let mut entry = entry_with(None);
+        entry.tray_window = Some("weekly".into());
+        let mut state = ok_state(
+            vec![data(Some(17.0), Some("USD")), data(Some(83.0), Some("USD"))],
+            NOW,
+        );
+        state.tray_window_ids = vec!["hour".into(), "weekly".into()];
+        let results = HashMap::from([(entry.id.clone(), state)]);
+        let cfg = AppConfig {
+            providers: vec![entry],
+            ..Default::default()
+        };
+        let menu = menu_data(
+            quota_core::bundled_catalog(),
+            &cfg,
+            &results,
+            &Settings::default(),
+            Lang::Zh,
+            None,
+            NOW,
+        );
+        assert!(menu.lines[0].contains("83"));
+        assert!(menu.lines[1].contains("17"));
+    }
+
+    #[test]
+    fn popup_snapshot_uses_effective_source_but_checks_only_the_saved_mode() {
+        let first = entry_with(None);
+        let mut disabled = first.clone();
+        disabled.id = "disabled".into();
+        disabled.enabled = false;
+        let mut second = first.clone();
+        second.id = "auto".into();
+        second.name = "第二个".into();
+        let mut cfg = AppConfig::default();
+        cfg.providers.extend([first, disabled, second]);
+        let mut settings = Settings {
+            tray_icon_entry_id: Some("disabled".into()),
+            ..Default::default()
+        };
+        let build = |s: &Settings| {
+            menu_data(
+                quota_core::bundled_catalog(),
+                &cfg,
+                &HashMap::new(),
+                s,
+                Lang::Zh,
+                Some("9.0"),
+                NOW,
+            )
+        };
+        let menu = build(&settings);
+        assert_eq!(menu.sources.len(), 3);
+        #[cfg(windows)]
+        {
+            assert!(menu.allows("refresh"));
+            assert!(menu.allows(ICON_SRC_AUTO_ID));
+            assert!(!menu.allows("icon-src-e-disabled"));
+            assert!(!menu.allows("icon-src-e-unknown"));
+            let failed = MenuData::empty(Lang::Zh);
+            assert!(!failed.allows("refresh"));
+            assert!(failed.allows("show") && failed.allows("quit"));
+        }
+        assert!(menu.sources[0].selected && menu.sources[1].effective);
+        assert_eq!(menu.sources.iter().filter(|s| s.selected).count(), 1);
+        assert!(menu.lines[0].contains("DeepSeek"));
+        assert!(menu.update.unwrap().contains("9.0"));
+        settings.tray_icon_entry_id = Some("auto".into());
+        let pinned = build(&settings);
+        assert!(pinned.sources[2].selected && pinned.sources[2].effective);
+        assert_ne!(pinned.sources[2].id, ICON_SRC_AUTO_ID);
+        assert!(pinned.lines[0].contains("第二个"));
+    }
 
     fn entry_with(pricing: Option<quota_core::PricingConfig>) -> ProviderEntry {
         ProviderEntry {

@@ -37,20 +37,14 @@ test("SettingsDialog 与 App 共用 SettingsTab，不再各持独立字面量", 
   assert.doesNotMatch(app, /useState<"general" \| "update"/);
 });
 
-test("网络环境页签按钮在导航中，顺序为常规 → 更新 → 网络环境 → 数据管理", () => {
-  assert.match(dialog, /aria-selected=\{tab === "network"\}/);
-  assert.match(dialog, /t\("settings\.tabNetwork"\)/);
-  const navStart = dialog.indexOf('qt-settings-nav');
-  const navEnd = dialog.indexOf("</nav>", navStart);
-  const nav = dialog.slice(navStart, navEnd);
-  const positions = ["general", "update", "network", "data"].map((tab) =>
-    nav.indexOf(`tab === "${tab}"`),
-  );
-  for (const position of positions) assert.ok(position >= 0, `nav 缺少页签按钮：${position}`);
-  // 声明顺序即渲染顺序（index 前后）
-  for (let i = 1; i < positions.length; i += 1) {
-    assert.ok(positions[i] > positions[i - 1], "页签按钮顺序与约定不符");
-  }
+test("设置导航按统一顺序渲染，网络与数据分级可达", () => {
+  const definition = view.match(/SETTINGS_TAB_ORDER[^=]*=\s*\[([^\]]+)\]/);
+  assert.ok(definition, "需要共享页签顺序");
+  const ids = [...definition[1].matchAll(/["'](\w+)["']/g)].map(m => m[1]);
+  assert.deepEqual(ids, ["general","appearance","alerts","tray","network","data","update"]);
+  assert.match(dialog,/SETTINGS_TAB_ORDER[\s\S]*?\.map\(/);
+  assert.match(dialog,/aria-current=/);
+  assert.match(dialog,/settings\.tabNetwork/);
 });
 
 test("内容区有显式 network 分支，data 仍为兜底（#133）", () => {

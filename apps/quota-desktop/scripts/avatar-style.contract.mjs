@@ -60,6 +60,15 @@ test("底层变灰用半透明叠加而非 grayscale 滤镜（保留图片可辨
   assert.doesNotMatch(scrim, /grayscale/, "不得用 grayscale 把彩色图整张去色");
 });
 
+test("账户和挑图格按相同的 32px 渲染品牌图，125% / 150% 缩放下均为整数像素", () => {
+  for (const selector of [".qt-avatar-inner img {", ".qt-avatar-choice img {"]) {
+    const rule = block(selector);
+    assert.match(rule, /width:\s*32px;/);
+    assert.match(rule, /height:\s*32px;/);
+    assert.match(rule, /object-fit:\s*contain;/);
+  }
+});
+
 test("自定义图铺满、平台品牌图留边：两条 img 规则分道", () => {
   const platformImg = block(".qt-avatar-inner img {");
   assert.match(platformImg, /object-fit:\s*contain;/, "品牌图按规范留边");

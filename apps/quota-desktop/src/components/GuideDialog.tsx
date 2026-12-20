@@ -1,7 +1,8 @@
 import { Suspense } from "react";
 import { useLang, type UiLang } from "../i18n";
 import { lazyChunk } from "./ChunkErrorBoundary";
-import { Button, DialogShell } from "./ui";
+import { DialogShell } from "./ui";
+import "../preferences.css";
 
 const Body = lazyChunk(async () => (await import("./GuideViewer")).GuideViewer);
 
@@ -9,9 +10,9 @@ const Body = lazyChunk(async () => (await import("./GuideViewer")).GuideViewer);
 export function GuideDialog({ lang, docKey, onClose }: { lang: UiLang; docKey: string; onClose: () => void }) {
   const { t } = useLang();
   return <DialogShell title={t("edit.guideButton")} onClose={onClose} closeLabel={t("titlebar.close")}
-    size="lg" className="qt-dialog-guide" footer={<Button onClick={onClose}>{t("common.close")}</Button>}>
+    size="lg" className="qt-dialog-guide" footer={null}>
     <Suspense fallback={<p role="status" aria-busy="true">{t("app.loading")}</p>}>
-      <Body lang={lang} docKey={docKey} />
+      <Body lang={lang} docKey={docKey} onClose={onClose} />
     </Suspense>
   </DialogShell>;
 }

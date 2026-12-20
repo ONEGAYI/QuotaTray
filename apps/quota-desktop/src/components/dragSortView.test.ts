@@ -65,14 +65,30 @@ describe("computeShifts", () => {
     expect(computeShifts(unevenRects, 0, 1)).toEqual([0, -90, 0]);
   });
 
-  it("向下拖两格：跨过的卡片依各自槽位差上移", () => {
-    // [A,B,C] 拖 A(0)→2 得 [B,C,A]：B →槽0（-90）、C →槽1（90-220=-130）
-    expect(computeShifts(unevenRects, 0, 2)).toEqual([0, -90, -130]);
+  it("短卡跨过高卡时，整段让出短卡的高度和间距", () => {
+    expect(computeShifts(unevenRects, 0, 2)).toEqual([0, -90, -90]);
+    expect(computeShifts(unevenRects, 2, 0)).toEqual([90, 90, 0]);
   });
 
-  it("向上拖：让出槽位的卡片依各自槽位差下移", () => {
-    // [A,B,C] 拖 C(2)→0 得 [C,A,B]：C →槽0（0-220=-220）、A →槽1（+90）、B →槽2（+130）
-    expect(computeShifts(unevenRects, 2, 0)).toEqual([90, 130, 0]);
+  it("任意方向跨多张不同高度的卡片，预览与实际重排的每一条边都对齐", () => {
+    const rects = [
+      { top: 0, height: 126 },
+      { top: 140, height: 100 },
+      { top: 254, height: 151.5 },
+      { top: 419.5, height: 96 },
+    ];
+    for (const from of rects.keys()) {
+      for (const to of rects.keys()) {
+        const shifts = computeShifts(rects, from, to);
+        expect(shifts[from]).toBe(0);
+        shifts[from] = computeSettleOffset(rects, from, to);
+        let top = 0;
+        for (const i of reorderIds([...rects.keys()], from, to)) {
+          expect(rects[i].top + shifts[i]).toBe(top);
+          top += rects[i].height + 14;
+        }
+      }
+    }
   });
 
   it("目标槽位等于原位时全部归零", () => {
@@ -81,7 +97,9 @@ describe("computeShifts", () => {
 });
 
 describe("computeSettleOffset", () => {
-  it("落位偏移 = 目标槽位 top - 自身静态 top", () => {
+  it("向下落位对齐目标底边，向上落位对齐目标顶边", () => {
+    expect(computeSettleOffset(unevenRects, 0, 1)).toBe(130);
+    expect(computeSettleOffset(unevenRects, 1, 2)).toBe(90);
     expect(computeSettleOffset(unevenRects, 0, 2)).toBe(220);
     expect(computeSettleOffset(unevenRects, 2, 0)).toBe(-220);
     expect(computeSettleOffset(unevenRects, 1, 1)).toBe(0);

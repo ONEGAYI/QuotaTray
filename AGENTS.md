@@ -239,6 +239,7 @@ QuotaTray/
 │   │       ├── webdav-pair-en.webp              # 安卓配对界面（英文）
 │   │       └── webdav-pair-zh.webp              # 安卓配对界面（中文）
 │   ├── design/          # 设计文档
+│   │   ├── pine-ui.md          # 跨端界面与视觉验收说明
 │   │   └── tray-ring-demo.html # 托盘圆环交互演示
 │   ├── file-subtrees/   # 文件树子树视图文档目录
 │   │   └── apps/ # apps 子树视图

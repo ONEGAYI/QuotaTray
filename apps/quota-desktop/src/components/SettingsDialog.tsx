@@ -1,3 +1,4 @@
+import { PrismSelect } from "./PrismSelect";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -7,6 +8,12 @@ import {
 import {
   AlertCircle,
   AlertTriangle,
+  Bell,
+  BookOpen,
+  ChevronRight,
+  Monitor,
+  Palette,
+  RefreshCw,
   Check,
   Database,
   ExternalLink,
@@ -53,6 +60,8 @@ import {
   runtimeLabel,
   savedApkIsCurrent,
   shouldShowRateLimitLoginCta,
+  SETTINGS_TAB_ORDER,
+  type SettingsPage,
   type SettingsTab,
   thresholdCombinationValid,
 } from "./settingsView";
@@ -65,7 +74,13 @@ import { ClearConfigDialog } from "./ClearConfigDialog";
 import { GithubAuthSection } from "./GithubAuthSection";
 import { TransferExportDialog } from "./TransferExportDialog";
 import { TransferImportDialog } from "./TransferImportDialog";
-import { Button, DialogBody, SettingRow, Switch } from "./ui";
+import { Button, DialogBody, DialogFrame, SettingRow, Switch } from "./ui";
+import { AppearanceSettings } from "./SettingsDialogAppearance";
+import { GuideDialog } from "./GuideDialog";
+import { resolveGuideDoc } from "./guideIndex";
+import { resolveSetting } from "../theme";
+import { applyThemeTransition, originFromRect } from "../themeTransition";
+import "../preferences.css";
 
 interface Props {
   open: boolean;
@@ -74,6 +89,7 @@ interface Props {
   /** 打开时定位到的页签（消息卡片「查看更新」直达更新页）；默认 general，
    * 每次打开消费一次。 */
   initialTab?: SettingsTab;
+  initialAction?: "pair" | "import";
 }
 
 type TransferFeedback = {
@@ -286,7 +302,7 @@ export function UpdateErrorBanner({
   );
 }
 
-export function SettingsDialog({ open, onClose, mobile = false, initialTab = "general" }: Props) {
+export function SettingsDialog({ open, onClose, mobile = false, initialTab = "general", initialAction }: Props) {
   const qc = useQueryClient();
   const { t, lang } = useLang();
   const settings = useSettings();
@@ -294,18 +310,26 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   const githubAuth = useGithubAuthStatus();
   const catalog = useCatalogStatus();
   const githubAuthRef = useRef<HTMLDivElement>(null);
-  const [tab, setTab] = useState<SettingsTab>("general");
-  useEffect(() => {
-    setTab((current) => resolveTabOnOpen(open, initialTab, current));
-  }, [open, initialTab]);
+  const [tab, setTab] = useState<SettingsPage>(initialTab);
+  const [detail, setDetail] = useState(initialTab !== "general");
+  const [guide, setGuide] = useState(false);
+  const [pairOpen, setPairOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [draft, setDraft] = useState<Settings | null>(null);
+  const ready = draft != null;
+  useEffect(() => {
+    setTab(current => resolveTabOnOpen<SettingsPage>(open, initialTab, current));
+    setDetail(initialTab !== "general");
+    setPairOpen(open && initialTab === "network" && initialAction === "pair");
+  }, [open, initialTab, initialAction]);
+  // 先挂载设置详情层，再打开导入层，保证 Android 返回栈顺序。
+  useEffect(() => {
+    setImportOpen(open && ready && initialTab === "data" && initialAction === "import");
+  }, [open, ready, initialTab, initialAction]);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
   const [transferFeedback, setTransferFeedback] = useState<TransferFeedback | null>(null);
   /** 导出模态（T-16）：档位选择与口令校验在模态内完成，确认后才弹保存框。 */
   const [exportOpen, setExportOpen] = useState(false);
-  /** 导入模态（T-17）：文件选择/inspect/口令/策略与覆盖三重防线在模态内
-   *  完成，确认后执行；系统原生 confirm 流程已退役。 */
-  const [importOpen, setImportOpen] = useState(false);
   /** 目录入口打开失败的就地反馈（成功时资源管理器弹出即反馈，无需文案）。 */
   const [dirOpenError, setDirOpenError] = useState<string | null>(null);
   /** 在资源管理器打开数据/日志目录（桌面专属入口，Android 不渲染）。 */
@@ -338,12 +362,22 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
 
   const portableRun = updateState.data?.portable ?? false;
   const manualUpdateRun = updateState.data?.manual_update ?? portableRun;
+  const baseline = useRef<Settings | null>(null);
   useEffect(() => {
+    if (!open) baseline.current = null;
     if (open && settings.data) {
       // 便携形态钳制自启动为关：后端硬门禁拒绝开启，draft 与 UI/持久值
       // 保持一致（settings.json 手改为 true 的存量也在此归位）
       const next = { ...settings.data, autostart: portableRun ? false : settings.data.autostart };
-      setDraft(next);
+      // 明暗即时保存、窗口恢复等会刷新缓存；仅带回真正改过的草稿字段。
+      const previous = baseline.current;
+      baseline.current = next;
+      setDraft(current => {
+        if (!current || !previous) return next;
+        const edits = Object.entries(current).filter(([key, value]) =>
+          key !== "theme" && !(portableRun && key === "autostart") && value !== previous[key as keyof Settings]);
+        return { ...next, ...Object.fromEntries(edits) };
+      });
     }
   }, [open, settings.data, portableRun]);
 
@@ -364,13 +398,31 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
     };
   }, [mobile]);
 
+  function closePage() {
+    if (!mobile) return onClose();
+    setDetail(false);
+    setTab("general");
+  }
+
   const save = useMutation({
     networkMode: "always",
     mutationFn: (value: Settings) => api.saveSettings(value),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["settings"] });
       void qc.invalidateQueries({ queryKey: ["provider"] });
-      onClose();
+      closePage();
+    },
+  });
+
+  const mode = useMutation({
+    networkMode: "always",
+    mutationFn: (theme: string) => api.patchSettings({ theme }),
+    onSuccess: (_, theme) => {
+      qc.setQueryData<Settings>(["settings"], value => value && { ...value, theme });
+    },
+    onError: () => {
+      const saved = qc.getQueryData<Settings>(["settings"]);
+      if (saved) document.documentElement.classList.toggle("dark", resolveSetting(saved.theme) === "dark");
     },
   });
 
@@ -599,6 +651,12 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
   }, [tab, updateState.data?.last_check]);
 
   if (!open) return null;
+  if (!draft && settings.isError) return <DialogBody>
+    <div role="alert" className="qt-inline-error">
+      {lang === "zh" ? "无法读取设置" : "Could not load settings"}
+      <Button disabled={settings.isFetching} onClick={() => void settings.refetch()}>{t("card.retry")}</Button>
+    </div>
+  </DialogBody>;
   if (!draft) return <DialogBody><p role="status" aria-busy="true">{t("app.loading")}</p></DialogBody>;
   const update = updateState.data;
   const available = update?.available ?? null;
@@ -662,24 +720,64 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
     updateAction === "download";
   const percent = downloadProgress ? downloadPercent(downloadProgress) : null;
 
-  return (
+  const zh = lang === "zh";
+  const sections = {
+    general: [SlidersHorizontal, t("settings.tabGeneral"), zh ? "语言与自动刷新" : "Language and refresh"],
+    appearance: [Palette, zh ? "外观" : "Appearance", zh ? "色谱、明暗与动效" : "Colors, mode and motion"],
+    alerts: [Bell, zh ? "提醒" : "Alerts", zh ? "余额阈值与通知" : "Thresholds and notifications"],
+    tray: [Monitor, zh ? "托盘" : "Tray", ""],
+    network: [Globe, zh ? "网络与同步" : "Network & sync", zh ? "电脑配对与代理" : "Pairing and proxy"],
+    data: [Database, t("settings.tabData"), zh ? "导入、导出与清空" : "Import, export and clear"],
+    update: [PackageCheck, zh ? "更新与关于" : "Updates & about", "QuotaTray " + (update?.current_version ?? "")],
+  } as const;
+  const guideDoc = guide && resolveGuideDoc("webdav", lang);
+  const nav = <nav className="qt-settings-nav qt-pref-nav" aria-label={t("settings.title")}>
+    {mobile && <div className="qt-pref-hero">
+      <div><h3>QuotaTray</h3><p>Android Preview</p></div>
+      <span className="qt-pref-lens" aria-hidden="true" />
+    </div>}
+    {SETTINGS_TAB_ORDER.filter(id => !mobile || id !== "tray").map(id => {
+      const [Icon, label, hint] = sections[id];
+      return <button type="button" key={id} aria-label={label}
+        aria-current={!mobile && tab === id ? "page" : undefined}
+        onClick={() => { setTab(id); setDetail(true); }}>
+        <Icon size={18} aria-hidden="true" />
+        <span>{label}{mobile && <small>{hint}</small>}</span>
+        {mobile && <ChevronRight size={16} aria-hidden="true" />}
+      </button>;
+    })}
+    <button type="button" className="qt-pref-guides" onClick={() => setGuide(true)}>
+      <BookOpen size={18} aria-hidden="true" />{zh ? "配置教程" : "Setup guides"}
+    </button>
+    {guideDoc && <GuideDialog lang={guideDoc.lang} docKey={guideDoc.key} onClose={() => setGuide(false)} />}
+  </nav>;
+  if (mobile && !detail) return <DialogBody>
+    <div className="qt-pref-index">{nav}</div>
+  </DialogBody>;
+
+  const body = (
     <DialogBody
       footer={
         tab === "data" ? (
-          <Button onClick={onClose}>{t("titlebar.close")}</Button>
+          <Button onClick={closePage}>{t("titlebar.close")}</Button>
+        ) : tab === "appearance" ? (
+          <Button disabled={mode.isPending} onClick={closePage}>{t("common.close")}</Button>
         ) : (
           <>
-            <Button onClick={onClose}>{t("common.cancel")}</Button>
+            <Button disabled={save.isPending} onClick={() => {
+              if (mobile) setDraft(baseline.current);
+              closePage();
+            }}>{t("common.cancel")}</Button>
             <Button
               variant="primary"
               disabled={
-                save.isPending ||
+                save.isPending || mode.isPending ||
                 !thresholdCombinationValid(
                   draft.low_balance_remaining_percent,
                   draft.balance_recovery_threshold_percent,
                 )
               }
-              onClick={() => save.mutate(draft)}
+              onClick={() => save.mutate({ ...draft, theme: settings.data?.theme ?? draft.theme })}
             >
               {save.isPending ? t("common.saving") : t("settings.save")}
             </Button>
@@ -687,43 +785,15 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
         )
       }
     >
-      <div className="qt-settings-layout">
-        <nav className="qt-settings-nav" aria-label={t("settings.title")}>
-          <button
-            type="button"
-            aria-selected={tab === "general"}
-            onClick={() => setTab("general")}
-          >
-            <SlidersHorizontal size={16} aria-hidden="true" />
-            {t("settings.tabGeneral")}
-          </button>
-          <button
-            type="button"
-            aria-selected={tab === "update"}
-            onClick={() => setTab("update")}
-          >
-            <PackageCheck size={16} aria-hidden="true" />
-            {t("settings.tabUpdate")}
-          </button>
-          <button
-            type="button"
-            aria-selected={tab === "network"}
-            onClick={() => setTab("network")}
-          >
-            <Globe size={16} aria-hidden="true" />
-            {t("settings.tabNetwork")}
-          </button>
-          <button
-            type="button"
-            aria-selected={tab === "data"}
-            onClick={() => setTab("data")}
-          >
-            <Database size={16} aria-hidden="true" />
-            {t("settings.tabData")}
-          </button>
-        </nav>
-
-        <div className="qt-settings-content">
+      <div className={mobile ? "qt-pref-detail" : "qt-settings-layout qt-pref-layout"}>
+        {!mobile && nav}
+        <div key={tab} className="qt-settings-content qt-pref-content">
+          {!mobile && <h2>{sections[tab][1]}</h2>}
+          {tab !== "alerts" && !thresholdCombinationValid(
+            draft.low_balance_remaining_percent, draft.balance_recovery_threshold_percent,
+          ) && <button type="button" className="qt-inline-error" onClick={() => setTab("alerts")}>
+            {t("settings.recoveryThresholdConflict")} →
+          </button>}
           {tab === "general" ? (
             <>
               <SettingRow title={t("settings.intervalTitle")} description={t("settings.intervalHint")}>
@@ -734,6 +804,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                     min={1}
                     max={1440}
                     step={1}
+                    aria-label={t("settings.intervalTitle")}
                     value={draft.refresh_interval_minutes}
                     onChange={(event) =>
                       setDraft({ ...draft, refresh_interval_minutes: Number(event.target.value) })
@@ -742,6 +813,93 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                   <span>{t("settings.minuteUnit")}</span>
                 </div>
               </SettingRow>
+              <SettingRow title={t("titlebar.language")} description={mobile ? t("settings.mobileLanguageHint") : ""}>
+                <PrismSelect
+                  className="qt-select"
+                  aria-label={t("titlebar.language")}
+                  value={draft.language}
+                  onChange={(event) => setDraft({ ...draft, language: event.target.value })}
+                >
+                  <option value="zh">{t("settings.langZh")}</option>
+                  <option value="en">{t("settings.langEn")}</option>
+                  <option value="system">{t("settings.langSystem")}</option>
+                </PrismSelect>
+              </SettingRow>
+              {!mobile && <SettingRow
+                title={t("settings.autostart")}
+                description={portableRun ? t("settings.autostartPortableHint") : t("settings.autostartHint")}
+              >
+                <Switch
+                  label={t("settings.autostart")}
+                  checked={portableRun ? false : draft.autostart}
+                  disabled={portableRun}
+                  onChange={(autostart) => setDraft({ ...draft, autostart })}
+                />
+              </SettingRow>}
+              {mobile && (
+                <SettingRow
+                  title={t("settings.backgroundRefreshTitle")}
+                  description={t("settings.backgroundRefreshHint")}
+                >
+                  <div className="qt-number-control">
+                    <Switch
+                      label={t("settings.backgroundRefreshTitle")}
+                      checked={draft.background_refresh_enabled}
+                      onChange={(background_refresh_enabled) =>
+                        setDraft({ ...draft, background_refresh_enabled })
+                      }
+                    />
+                    {draft.background_refresh_enabled && (
+                      <PrismSelect
+                        className="qt-select"
+                        aria-label={t("settings.backgroundIntervalTitle")}
+                        value={draft.background_refresh_interval_minutes}
+                        onChange={(event) =>
+                          setDraft({
+                            ...draft,
+                            background_refresh_interval_minutes: Number(event.target.value),
+                          })
+                        }
+                      >
+                        {backgroundIntervalOptions().map((option) => (
+                          <option key={option.minutes} value={option.minutes}>
+                            {option.kind === "minutes"
+                              ? t("settings.minutes", { minutes: String(option.unit) })
+                              : t("settings.backgroundIntervalHours", {
+                                  hours: String(option.unit),
+                                })}
+                          </option>
+                        ))}
+                        {/* 手改 settings.json 落进区间内非档位值（sanitize 只
+                            clamp 不吸附档位）时补显当前值，受控 select 不空白 */}
+                        {!backgroundIntervalOptions().some(
+                          (option) => option.minutes === draft.background_refresh_interval_minutes,
+                        ) && (
+                          <option value={draft.background_refresh_interval_minutes}>
+                            {t("settings.minutes", {
+                              minutes: String(draft.background_refresh_interval_minutes),
+                            })}
+                          </option>
+                        )}
+                      </PrismSelect>
+                    )}
+                  </div>
+                </SettingRow>
+              )}
+            </>
+          ) : tab === "appearance" ? (
+            <>
+              <AppearanceSettings theme={settings.data?.theme ?? draft.theme} busy={mode.isPending}
+                onTheme={theme => {
+                  if (theme === settings.data?.theme || mode.isPending) return;
+                  const rect = document.querySelector(".qt-pref-control button:focus")?.getBoundingClientRect();
+                  const origin = originFromRect(rect ?? null, { width: innerWidth, height: innerHeight });
+                  applyThemeTransition(resolveSetting(theme), origin, () => mode.mutate(theme));
+                }} />
+              {mode.isError && <p className="qt-inline-error" role="alert">{String(mode.error)}</p>}
+            </>
+          ) : tab === "alerts" ? (
+            <>
               <SettingRow title={t("settings.thresholdTitle")} description={t("settings.thresholdHint")}>
                 <div className="qt-number-control">
                   <input
@@ -750,6 +908,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                     min={0}
                     max={100}
                     step={1}
+                    aria-label={t("settings.thresholdTitle")}
                     value={draft.low_balance_remaining_percent}
                     onChange={(event) =>
                       setDraft({ ...draft, low_balance_remaining_percent: Number(event.target.value) })
@@ -769,6 +928,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                     min={0}
                     max={100}
                     step={1}
+                    aria-label={t("settings.recoveryThresholdTitle")}
                     value={draft.balance_recovery_threshold_percent}
                     onChange={(event) =>
                       setDraft({
@@ -788,43 +948,6 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                   {t("settings.recoveryThresholdConflict")}
                 </p>
               )}
-              {mobile && (
-                <SettingRow title={t("titlebar.language")} description={t("settings.mobileLanguageHint")}>
-                  <select
-                    className="qt-select"
-                    value={draft.language}
-                    onChange={(event) => setDraft({ ...draft, language: event.target.value })}
-                  >
-                    <option value="zh">{t("settings.langZh")}</option>
-                    <option value="en">{t("settings.langEn")}</option>
-                    <option value="system">{t("settings.langSystem")}</option>
-                  </select>
-                </SettingRow>
-              )}
-              {mobile && (
-                <SettingRow title={t("titlebar.theme")} description={t("settings.mobileThemeHint")}>
-                  <select
-                    className="qt-select"
-                    value={draft.theme}
-                    onChange={(event) => setDraft({ ...draft, theme: event.target.value })}
-                  >
-                    <option value="light">{t("settings.themeLight")}</option>
-                    <option value="dark">{t("settings.themeDark")}</option>
-                    <option value="system">{t("settings.themeSystem")}</option>
-                  </select>
-                </SettingRow>
-              )}
-              {!mobile && <SettingRow
-                title={t("settings.autostart")}
-                description={portableRun ? t("settings.autostartPortableHint") : t("settings.autostartHint")}
-              >
-                <Switch
-                  label={t("settings.autostart")}
-                  checked={portableRun ? false : draft.autostart}
-                  disabled={portableRun}
-                  onChange={(autostart) => setDraft({ ...draft, autostart })}
-                />
-              </SettingRow>}
               <SettingRow
                 title={t("settings.notificationsTitle")}
                 description={t("settings.notificationsHint")}
@@ -880,62 +1003,16 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                   )}
                 </SettingRow>
               )}
-              {mobile && (
-                <SettingRow
-                  title={t("settings.backgroundRefreshTitle")}
-                  description={t("settings.backgroundRefreshHint")}
-                >
-                  <div className="qt-number-control">
-                    <Switch
-                      label={t("settings.backgroundRefreshTitle")}
-                      checked={draft.background_refresh_enabled}
-                      onChange={(background_refresh_enabled) =>
-                        setDraft({ ...draft, background_refresh_enabled })
-                      }
-                    />
-                    {draft.background_refresh_enabled && (
-                      <select
-                        className="qt-select"
-                        aria-label={t("settings.backgroundIntervalTitle")}
-                        value={draft.background_refresh_interval_minutes}
-                        onChange={(event) =>
-                          setDraft({
-                            ...draft,
-                            background_refresh_interval_minutes: Number(event.target.value),
-                          })
-                        }
-                      >
-                        {backgroundIntervalOptions().map((option) => (
-                          <option key={option.minutes} value={option.minutes}>
-                            {option.kind === "minutes"
-                              ? t("settings.minutes", { minutes: String(option.unit) })
-                              : t("settings.backgroundIntervalHours", {
-                                  hours: String(option.unit),
-                                })}
-                          </option>
-                        ))}
-                        {/* 手改 settings.json 落进区间内非档位值（sanitize 只
-                            clamp 不吸附档位）时补显当前值，受控 select 不空白 */}
-                        {!backgroundIntervalOptions().some(
-                          (option) => option.minutes === draft.background_refresh_interval_minutes,
-                        ) && (
-                          <option value={draft.background_refresh_interval_minutes}>
-                            {t("settings.minutes", {
-                              minutes: String(draft.background_refresh_interval_minutes),
-                            })}
-                          </option>
-                        )}
-                      </select>
-                    )}
-                  </div>
-                </SettingRow>
-              )}
+            </>
+          ) : tab === "tray" ? (
+            <>
               {!mobile && <SettingRow title={t("settings.ringUnits")} description={t("settings.ringUnitsHint")}>
                 <input
                   className="qt-input"
                   type="number"
                   min={1}
                   step="any"
+                  aria-label={t("settings.ringUnits")}
                   value={draft.ring_units_per_circle}
                   onChange={(event) =>
                     setDraft({ ...draft, ring_units_per_circle: Number(event.target.value) })
@@ -946,7 +1023,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                 title={t("settings.hoverPanelMode")}
                 description={t("settings.hoverPanelModeHint")}
               >
-                <select
+                <PrismSelect
                   className="qt-select"
                   // SettingRow 的标题不是 <label>：补可访问名称，读屏能报出设置项
                   aria-label={t("settings.hoverPanelMode")}
@@ -960,12 +1037,12 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                 >
                   <option value="multi">{t("settings.hoverPanelModeMulti")}</option>
                   <option value="single">{t("settings.hoverPanelModeSingle")}</option>
-                </select>
+                </PrismSelect>
               </SettingRow>}
             </>
           ) : tab === "update" ? (
             <>
-              <div className={`qt-update-status ${
+              <div aria-busy={checkNow.isPending} className={`qt-update-status ${
                 updateStatus === "error"
                   ? "has-error"
                   : updateStatus === "available"
@@ -973,7 +1050,9 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                     : "is-current"
               }`}>
                 <span className="qt-update-status-icon">
-                  {updateStatus === "error"
+                  {checkNow.isPending
+                    ? <RefreshCw size={18} className="qt-pref-spin" aria-hidden="true" />
+                    : updateStatus === "error"
                     ? <AlertTriangle size={17} aria-hidden="true" />
                     : <Check size={17} aria-hidden="true" />}
                 </span>
@@ -1219,6 +1298,8 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
             </>
           ) : tab === "network" ? (
             <>
+              <WebDavSettings mobile={mobile} initialPair={pairOpen} onPairOpened={() => setPairOpen(false)} />
+              <h3 className="qt-pref-label">{t("settings.tabNetwork")}</h3>
               {/* 代理设置统一入口（#133）：同时服务更新检测、安装包下载
                   及选择走代理的条目查询；桌面与 Android 同渲染 */}
               <SettingRow title={t("settings.updateProxyHostTitle")} description={t("settings.updateProxyHostHint")}>
@@ -1228,6 +1309,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                   placeholder="127.0.0.1"
                   autoCapitalize="none"
                   autoCorrect="off"
+                  aria-label={t("settings.updateProxyHostTitle")}
                   value={draft.update_proxy_host ?? ""}
                   onChange={(event) => {
                     // 编辑变换（空 → null 等）收敛为纯函数，往返一致性
@@ -1246,6 +1328,7 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                   min={1}
                   max={65535}
                   step={1}
+                  aria-label={t("settings.updateProxyPortTitle")}
                   value={draft.update_proxy_port ?? ""}
                   onChange={(event) => {
                     setDraft({ ...draft, update_proxy_port: proxyPortFromInput(event.target.value) });
@@ -1255,7 +1338,6 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
             </>
           ) : (
             <>
-              <WebDavSettings mobile={mobile} />
               <div className="qt-transfer-intro">
                 <span className="qt-transfer-intro-icon">
                   <AlertTriangle size={18} aria-hidden="true" />
@@ -1365,4 +1447,9 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
       />
     </DialogBody>
   );
+  return mobile ? <DialogFrame title={sections[tab][1]} className="qt-dialog-settings"
+    closeLabel={zh ? "返回设置" : "Back to settings"}
+    onClose={closePage}>
+    {body}
+  </DialogFrame> : body;
 }

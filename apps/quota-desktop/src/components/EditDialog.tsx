@@ -4,7 +4,7 @@
 // 明暗两档由 @uiw/react-codemirror 内置主题提供。
 import type { ReactCodeMirrorProps } from "@uiw/react-codemirror";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Suspense, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { api, newEntryId } from "../api";
 import { dataSummary } from "../display";
 import { useLang, type TextKey } from "../i18n";
@@ -20,7 +20,10 @@ import type {
   QueryOutcome,
   TemplateErrorDto,
 } from "../types";
-import { NativeProviderPicker } from "./NativeProviderPicker";
+import { Check, ChevronDown, Code2, FileJson, Layers, Play, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { EditDialogSource, type EditorProps } from "./EditDialogSource";
+import { PrismSelect } from "./PrismSelect";
+import { NativeProviderPicker, PlatformIcon } from "./NativeProviderPicker";
 import { AiAssistPanel } from "./AiAssistPanel";
 import { PRESET_TEMPLATES, matchedPresetId, presetJsonOf, type PresetTemplate } from "./presetTemplates";
 import { PricingSection } from "./PricingSection";
@@ -29,7 +32,7 @@ import { useMetricFallbackToast } from "./MetricFallbackToast";
 import { isValidConsoleUrlInput } from "./providerCardView";
 import { resolveSaveKeys } from "./editDialogView";
 import { resolveGuideDoc } from "./guideIndex";
-import { Button, DialogBody, SegmentedControl } from "./ui";
+import { Button, ConfirmDialog, DialogBody, SegmentedControl, Switch } from "./ui";
 
 import { GuideDialog } from "./GuideDialog";
 import { lazyChunk } from "./ChunkErrorBoundary";
@@ -37,9 +40,11 @@ import { lazyChunk } from "./ChunkErrorBoundary";
 // 普通账户和「运营商信息」页不需要编辑器；进入代码子页才并行加载编辑器与对应语法。
 function lazyEditor(loadSyntax: () => Promise<NonNullable<ReactCodeMirrorProps["extensions"]>>) {
   return lazyChunk(async () => {
-    const [{ default: CodeMirror }, extensions] = await Promise.all([import("@uiw/react-codemirror"), loadSyntax()]);
-    return (props: Pick<ReactCodeMirrorProps, "value" | "onChange" | "theme">) => (
-      <CodeMirror {...props} extensions={extensions} height="180px" basicSetup={{ foldGutter: false, autocompletion: false }} />
+    const [CodeMirrorModule, extensions] = await Promise.all([import("@uiw/react-codemirror"), loadSyntax()]);
+    const CodeMirror = CodeMirrorModule.default;
+    extensions.push(CodeMirrorModule.EditorView.lineWrapping);
+    return (props: EditorProps) => (
+      <CodeMirror {...props} extensions={extensions} height="clamp(210px, 31vh, 350px)" basicSetup={{ foldGutter: false, autocompletion: false }} />
     );
   });
 }
@@ -51,6 +56,7 @@ interface Props {
   initial: ProviderEntry | null; // null = 新增
   usageCurrency?: string;
   mobile?: boolean;
+  closeGuard?: MutableRefObject<(() => void | false) | null>;
   onClose: () => void;
 }
 
@@ -92,7 +98,7 @@ function toTemplateError(e: unknown): TemplateErrorDto | null {
 const inputCls = "qt-input";
 const labelCls = "qt-field-label";
 
-export function EditDialog({ open, initial, usageCurrency, mobile = false, onClose }: Props) {
+export function EditDialog({ open, initial, usageCurrency, mobile = false, closeGuard, onClose }: Props) {
   const qc = useQueryClient();
   const { t, lang } = useLang();
   const natives = useNativeMetas();
@@ -112,9 +118,27 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
         : "native",
   );
   // template 分支二级子页（切换一级页签不重置；默认先填运营商信息）
-  const [templateSub, setTemplateSub] = useState<TemplateSub>("provider");
+  const [templatePage, setTemplateSub] = useState<TemplateSub>("provider");
   // script 分支二级子页（语义同 template；默认先填运营商信息）
-  const [scriptSub, setScriptSub] = useState<ScriptSub>("provider");
+  const [scriptPage, setScriptSub] = useState<ScriptSub>("provider");
+  const [wide, setWide] = useState(false);
+  useEffect(() => {
+    if (mobile || !window.matchMedia) return;
+    const mq = window.matchMedia("(min-width: 850px)");
+    const measure = () => setWide(mq.matches);
+    measure();
+    mq.addEventListener("change", measure);
+    return () => mq.removeEventListener("change", measure);
+  }, [mobile]);
+  const templateSub = wide ? "template" : templatePage;
+  const scriptSub = wide ? "script" : scriptPage;
+  const zh = lang === "zh";
+  const [picking, setPicking] = useState(false);
+  const [discard, setDiscard] = useState(false);
+  const [enabled, setEnabled] = useState(initial?.enabled ?? true);
+  const [proxy, setProxy] = useState(initial?.use_proxy ?? false);
+  const [advanced, setAdvanced] = useState(false);
+  const [pricingDirty, setPricingDirty] = useState(false);
   const [name, setName] = useState(initial?.name ?? "");
   const [nativeProvider, setNativeProvider] = useState(
     initial?.kind.type === "native" ? initial.kind.provider : "",
@@ -149,8 +173,10 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
   const [error, setError] = useState<string | null>(null);
   // id 在打开期间保持稳定（新增时生成一次）
   const id = useMemo(() => initial?.id ?? newEntryId(), [initial]);
-  const configured = Boolean(initial?.api_key_enc);
-  const configured2 = Boolean(initial?.api_key2_enc);
+  const changedPlatform = !!initial && (initial.kind.type !== tab ||
+    (initial.kind.type === "native" && initial.kind.provider !== nativeProvider));
+  const configured = !changedPlatform && Boolean(initial?.api_key_enc);
+  const configured2 = !changedPlatform && Boolean(initial?.api_key2_enc);
 
   // 峰谷定价：ref 收集（PricingSection 内聚草稿态，mount/变更时上报）
   const pricingRef = useRef<PricingConfig | undefined>(undefined);
@@ -193,6 +219,19 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       : undefined
   ) ?? selectedNativeMeta?.pricing ?? null;
 
+  const choosing = tab === "native" && (!nativeProvider || picking);
+  const original = useRef({ scriptCode, templateJson });
+  const dirty = pricingDirty || !!apiKey || !!apiKey2 || name !== (initial?.name ?? "") ||
+    enabled !== (initial?.enabled ?? true) || proxy !== (initial?.use_proxy ?? false) ||
+    primaryMetric !== (initial?.primary_metric ?? "auto") ||
+    preferAntigravityCli !== (initial?.prefer_antigravity_cli ?? false) ||
+    planVariant !== (initial?.plan_variant ?? "auto") ||
+    nativeProvider !== (initial?.kind.type === "native" ? initial.kind.provider : "") ||
+    consoleUrl !== (initial?.console_url ?? "") || baseUrl !== (initial?.base_url ?? "") ||
+    scriptInsecure !== (initial?.kind.type === "script" && !!initial.kind.allowInsecure) ||
+    scriptCode !== original.current.scriptCode || templateJson !== original.current.templateJson ||
+    (!!initial && tab !== initialTab);
+
   const save = useMutation({
     networkMode: "always",
     mutationFn: async () => {
@@ -213,6 +252,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       // 控制台直达覆盖：scheme 校验与后端 open_console_url 白名单同口径；
       // 字段渲染在「运营商与模型」子页，停留编辑子页时校验失败带回现场
       if (!isValidConsoleUrlInput(consoleUrl)) {
+        setAdvanced(true);
         if (tab === "template") setTemplateSub("provider");
         if (tab === "script") setScriptSub("provider");
         throw new Error(t("edit.consoleUrlInvalid"));
@@ -220,6 +260,9 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       let kind: ProviderKind;
       if (tab === "native") {
         if (!nativeProvider) throw new Error(t("edit.nativeRequired"));
+        if (changedPlatform && !desktopNativeCred && (!apiKey.trim() || (nativeKey2Required && !apiKey2.trim()))) {
+          throw new Error(zh ? "更换平台后，请填写新平台所需的凭据。" : "Enter the credentials required by the new provider.");
+        }
         kind = { type: "native", provider: nativeProvider };
       } else if (tab === "script") {
         // 保存前干跑校验（假变量替换 + request() 产物形状），错误带字段定位
@@ -265,13 +308,13 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
           setTemplateSub("template");
           throw new Error(t("edit.templateJsonError"));
         }
-        kind = { type: "template", ...(parsed as object) } as ProviderKind;
+        kind = { ...(parsed as object), type: "template" } as ProviderKind;
       }
       const entry: ProviderEntry = {
         id,
         name: trimmedName,
         kind,
-        enabled: initial?.enabled ?? true,
+        enabled,
         api_key_enc: undefined, // 后端忽略；密文由 key 策略维护
         // template/script 采表单值；native 条目无表单，保留既有值（native 查询不消费它）
         base_url:
@@ -286,9 +329,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
         // 主度量展示偏好（摘要位优先度量；后端随条目整体落盘，auto 省略）
         primary_metric: primaryMetric,
         prefer_antigravity_cli: isAntigravity && preferAntigravityCli,
-        // 编辑无代理表单字段：保留卡片 Globe 开关的当前值
-        //（缺失会被后端 serde 读成 false，静默重置用户开关）
-        use_proxy: initial?.use_proxy,
+        use_proxy: isAntigravity ? initial?.use_proxy : proxy,
       };
       // 保存键策略收敛于 editDialogView（契约测试锁定）：空 = 保持不变；
       // CLI 凭据型与非双凭据 native 平台永不写 key（残留输入不落 vault）
@@ -306,8 +347,28 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       void qc.invalidateQueries({ queryKey: ["providers"] });
       onClose();
     },
-    onError: (e) => setError(e.message),
+    onError: (e) => setError(e instanceof Error ? e.message : String(e)),
   });
+
+  const requestClose = (): false | void => {
+    if (save.isPending) return false;
+    if (picking) setPicking(false);
+    else if (dirty) setDiscard(true);
+    else return onClose();
+    return false;
+  };
+  useEffect(() => {
+    if (!closeGuard) return;
+    closeGuard.current = requestClose;
+    return () => { closeGuard.current = null; };
+  });
+  useEffect(() => {
+    if (!error) return;
+    const form = document.getElementById("provider-edit-form");
+    const target = error === t("edit.nameRequired") ? ".qt-edit-basics input"
+      : error === t("edit.consoleUrlInvalid") ? ".qt-advanced input" : ".qt-inline-error";
+    form?.querySelector<HTMLElement>(target)?.focus();
+  }, [error, t]);
 
   if (!open) return null;
 
@@ -335,7 +396,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
     </label>
   );
   // 控制台直达覆盖（native 显示预置值作 placeholder；模板/脚本无预置）
-  const consoleUrlField = (
+  const consoleInput = (
     <label className="qt-field">
       <span className={labelCls}>{t("edit.consoleUrl")}</span>
       <small>{t("edit.consoleUrlHint")}</small>
@@ -348,6 +409,21 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
         className={inputCls}
       />
     </label>
+  );
+  const proxyLabel = zh ? "使用代理" : "Use proxy";
+  const enabledLabel = zh ? "启用账户" : "Enable account";
+  const consoleUrlField = (
+    <section className="qt-advanced">
+      <button type="button" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
+        <SlidersHorizontal size={16} aria-hidden />{zh ? "更多设置" : "More settings"}
+        <ChevronDown size={16} aria-hidden />
+      </button>
+      {advanced && <div>
+        {consoleInput}
+        {!isAntigravity && <div>{proxyLabel}<Switch label={proxyLabel} checked={proxy} onChange={setProxy} /></div>}
+        <div>{enabledLabel}<Switch label={enabledLabel} checked={enabled} onChange={setEnabled} /></div>
+      </div>}
+    </section>
   );
   // 主度量展示偏好（spec #137 T-23）：展示相关区，位于凭据与查询配置
   // （baseUrl/控制台直达）之后、峰谷定价之前——三段 SegmentedControl
@@ -371,7 +447,9 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
   const credentialField = (
     <label className="qt-field">
       <span>{t("edit.apiKey")}</span>
-      <small>{t("edit.apiKeyHint")}</small>
+      <small>{changedPlatform
+        ? (zh ? "更换平台或查询方式后，不会沿用旧凭据。" : "Changing provider or query type does not carry over credentials.")
+        : t("edit.apiKeyHint")}</small>
       <input
         type="password"
         value={apiKey}
@@ -450,14 +528,14 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
   const antigravitySourceField = isAntigravity && !mobile && (
     <label className="qt-field">
       <span>{t("edit.antigravityQuotaSource")}</span>
-      <select
+      <PrismSelect
         value={preferAntigravityCli ? "cli" : "desktop"}
         onChange={(event) => setPreferAntigravityCli(event.target.value === "cli")}
         className={`${inputCls} qt-select`}
       >
         <option value="desktop">{t("edit.antigravitySourceDesktop")}</option>
         <option value="cli">{t("edit.antigravitySourceCli")}</option>
-      </select>
+      </PrismSelect>
       {preferAntigravityCli && (
         <small className="qt-field-hint">{t("edit.antigravitySourceCliHint")}</small>
       )}
@@ -468,15 +546,19 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
       {catalogUpdatedMidEdit && (
         <p className="qt-hint">{t("edit.catalogUpdatedHint")}</p>
       )}
-      <PricingSection
-      key={`${tab}:${nativeProvider}`}
-      preset={selectedPreset}
-      customModels={selectedNativeMeta?.custom_models ?? []}
-      initial={tab === initialTab ? initial?.pricing : undefined}
-        onChange={(pricing) => {
-          pricingRef.current = pricing;
-        }}
-      />
+      <details className="qt-price-fold">
+        <summary>{t("pricing.section")}<ChevronDown size={16} aria-hidden /></summary>
+        <PricingSection
+          onEdit={() => setPricingDirty(true)}
+          key={`${tab}:${nativeProvider}`}
+          preset={selectedPreset}
+          customModels={selectedNativeMeta?.custom_models ?? []}
+          initial={tab === initialTab ? initial?.pricing : undefined}
+          onChange={(pricing) => {
+            pricingRef.current = pricing;
+          }}
+        />
+      </details>
     </>
   );
 
@@ -484,15 +566,18 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
     <DialogBody
       footer={
         <>
-          <Button onClick={onClose}>{t("common.cancel")}</Button>
-          <Button
+          {choosing && <span className="qt-catalog-note"><ShieldCheck size={16} aria-hidden />
+            {zh ? "凭据只写入，不回显" : "Credentials are write-only"}
+          </span>}
+          <Button onClick={requestClose} disabled={save.isPending}>{t("common.cancel")}</Button>
+          {!choosing && <Button icon={Check}
             variant="primary"
             type="submit"
             form="provider-edit-form"
             disabled={save.isPending || mobileCliUnsupported || mobileNativePolicyPending}
           >
             {save.isPending ? t("common.saving") : t("common.save")}
-          </Button>
+          </Button>}
         </>
       }
     >
@@ -502,8 +587,13 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
             type="button"
             key={tabId}
             aria-pressed={tab === tabId}
-            onClick={() => setTab(tabId)}
+            onClick={() => {
+              if (tab !== tabId) { setApiKey(""); setApiKey2(""); }
+              setError(null); setPicking(false); setTab(tabId);
+            }}
           >
+            {tabId === "native" ? <Layers size={16} aria-hidden /> : tabId === "template"
+              ? <FileJson size={16} aria-hidden /> : <Code2 size={16} aria-hidden />}
             {tabId === "native"
               ? t("edit.tabNative")
               : tabId === "template"
@@ -513,12 +603,34 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
         ))}
       </div>
 
-      <form
+      <ConfirmDialog open={discard}
+        title={zh ? "放弃未保存的更改？" : "Discard unsaved changes?"}
+        message={zh ? "本次填写的内容将丢失，已保存的账户不会改变。" : "This draft will be lost. Saved accounts won’t change."}
+        confirmLabel={zh ? "放弃更改" : "Discard changes"}
+        cancelLabel={zh ? "继续编辑" : "Keep editing"}
+        onConfirm={onClose} onClose={() => setDiscard(false)} />
+      {choosing && (availableNativeMetas.length ? <NativeProviderPicker
+        mobile={mobile} metas={availableNativeMetas}
+        onBack={nativeProvider ? () => setPicking(false) : undefined}
+        onChange={meta => {
+          setPicking(false);
+          if (meta.id !== nativeProvider) {
+            if (!name.trim() || name === selectedNativeMeta?.name) setName(meta.name);
+            setNativeProvider(meta.id);
+            setApiKey(""); setApiKey2("");
+            setPlanVariant("auto");
+          }
+        }}
+      /> : natives.isLoading ? <p role="status">{t("app.loading")}</p>
+        : <Button onClick={() => void natives.refetch()}>{t("card.retry")}</Button>)}
+      {(!choosing || nativeProvider) && <form
+        hidden={choosing}
+        data-split={wide && tab !== "native"}
         id="provider-edit-form"
         className="qt-edit-form"
         onSubmit={(event) => {
           event.preventDefault();
-          save.mutate();
+          if (!save.isPending) save.mutate();
         }}
       >
         {tab === "template" && (
@@ -556,7 +668,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
                 容器自带 grid gap（qt-edit-subpage），否则内部元素失去
                 form grid 的行距退化为零间距堆叠 */}
             <div
-              className={`qt-edit-subpage ${templateSub === "provider" ? "" : "qt-hidden"}`}
+              className={`qt-edit-subpage ${templateSub === "provider" || wide ? "" : "qt-hidden"}`}
             >
               <div className="qt-field-card">
                 <div className="qt-edit-basics">{nameField}</div>
@@ -589,7 +701,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
             {/* 子页「运营商与模型」：与 template 同构——CSS 隐藏切换（不卸载）
                 保住 PricingSection 草稿态；容器自带 grid gap（qt-edit-subpage） */}
             <div
-              className={`qt-edit-subpage ${scriptSub === "provider" ? "" : "qt-hidden"}`}
+              className={`qt-edit-subpage ${scriptSub === "provider" || wide ? "" : "qt-hidden"}`}
             >
               <div className="qt-field-card">
                 <div className="qt-edit-basics">{nameField}</div>
@@ -627,31 +739,13 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
 
                 <div className="qt-field">
                   <span>{t("edit.platform")}</span>
-                  <NativeProviderPicker
-                    metas={availableNativeMetas}
-                    value={nativeProvider}
-                    ariaLabel={t("edit.platform")}
-                    placeholder={t("edit.platformPlaceholder")}
-                    groupLabels={{
-                      deepseek: "DeepSeek",
-                      siliconflow: "SiliconFlow",
-                      openrouter: "OpenRouter",
-                      opencode: "OpenCode",
-                      kimi: "Kimi",
-                      zhipu: t("edit.platformGroupZhipu"),
-                      zai: "Z.ai",
-                      stepfun: "StepFun",
-                      novita: "Novita AI",
-                      minimax: "MiniMax",
-                      aliyun: t("edit.platformGroupAliyun"),
-                      claude: "Claude",
-                      codex: "Codex",
-                      gemini: "Gemini",
-                      antigravity: "Antigravity",
-                      grok: "Grok",
-                    }}
-                    onChange={setNativeProvider}
-                  />
+                  <button type="button" className="qt-native-picker-trigger" onClick={() => setPicking(true)}>
+                    <span className="qt-native-picker-value">
+                      <PlatformIcon id={nativeProvider} />
+                      <span>{selectedNativeMeta?.name ?? nativeProvider}</span>
+                    </span>
+                    <ChevronDown size={16} aria-hidden />
+                  </button>
                   {mobileCliUnsupported ? (
                     <p className="qt-inline-warning">
                       {isAntigravity
@@ -666,7 +760,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
                 {selectedNativeMeta?.supports_plan_variant && (
                   <label className="qt-field">
                     <span>{t("edit.planVariant")}</span>
-                    <select
+                    <PrismSelect
                       value={planVariant}
                       onChange={(event) => setPlanVariant(event.target.value as PlanVariant)}
                       className={`${inputCls} qt-select`}
@@ -674,7 +768,7 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
                       <option value="auto">{t("edit.planVariantAuto")}</option>
                       <option value="no_weekly">{t("edit.planVariantNoWeekly")}</option>
                       <option value="weekly">{t("edit.planVariantWeekly")}</option>
-                    </select>
+                    </PrismSelect>
                   </label>
                 )}
               </div>
@@ -691,13 +785,73 @@ export function EditDialog({ open, initial, usageCurrency, mobile = false, onClo
           </>
         )}
 
-        {error && <p className="qt-inline-error">{error}</p>}
-      </form>
+        {error && <p role="alert" tabIndex={-1} className="qt-inline-error">{error}</p>}
+      </form>}
       {guideOpen && guideDoc && (
         <GuideDialog lang={guideDoc.lang} docKey={guideDoc.key} onClose={() => setGuideOpen(false)} />
       )}
     </DialogBody>
   );
+}
+
+// 校验与试查各自绑定启动时的草稿。凭据不放入 query key、mutation 参数或提示。
+function useDraftProbe(kind: "template" | "script", source: string, {
+  apiKey, apiKey2, baseUrl, primaryMetric,
+}: { apiKey: string; apiKey2: string; baseUrl: string; primaryMetric: PrimaryMetric }) {
+  const { t } = useLang();
+  const [validation, setValidation] = useState<string | null>(null);
+  const [validating, setValidating] = useState(false);
+  const [testResult, setTestResult] = useState<QueryOutcome | null>(null);
+  const [testing, setTesting] = useState(false);
+  const fallbackToast = useMetricFallbackToast(primaryMetric, testResult?.data ?? []);
+  const revision = useRef(0);
+  useEffect(() => {
+    revision.current += 1;
+    setValidation(null);
+    setTestResult(null);
+    setTesting(false);
+    setValidating(false);
+  }, [source, apiKey, apiKey2, baseUrl]);
+
+  async function validate() {
+    const current = revision.current;
+    setValidating(true);
+    setValidation(null);
+    try {
+      await (kind === "template" ? api.validateTemplate : api.validateScript)(source);
+      if (current === revision.current) setValidation("");
+    } catch (e) {
+      if (current !== revision.current) return;
+      const dto = toTemplateError(e);
+      setValidation(!dto ? String(e) : dto.field === "(json)"
+        ? t("edit.jsonError", { msg: dto.reason })
+        : t("edit.fieldError", { field: dto.field, reason: dto.reason }));
+    } finally {
+      if (current === revision.current) setValidating(false);
+    }
+  }
+
+  async function test() {
+    const current = revision.current;
+    setTesting(true);
+    setTestResult(null);
+    fallbackToast.reopen();
+    try {
+      const result = await (kind === "template" ? api.testTemplate : api.testScript)(
+        source, apiKey.trim() || null, baseUrl.trim() || null, apiKey2.trim() || null,
+      );
+      if (current === revision.current) setTestResult(result);
+    } catch (e) {
+      if (current === revision.current) setTestResult({
+        ok: false, data: null, error: { kind: "deterministic", message: String(e) }, at: null,
+      });
+    } finally {
+      if (current === revision.current) setTesting(false);
+    }
+  }
+
+  return { validate, validating, validateOk: validation === "", validateMsg: validation || null,
+    test, testing, testResult, fallbackToast };
 }
 
 /** 模板形态：预设模板 + JSON 编辑器 + 校验/试查 + 编写说明。 */
@@ -719,13 +873,7 @@ function TemplateForm(props: {
 }) {
   const { t, lang } = useLang();
   const theme = useTheme();
-  const [validateMsg, setValidateMsg] = useState<string | null>(null);
-  const [validateOk, setValidateOk] = useState(false);
-  const [testResult, setTestResult] = useState<QueryOutcome | null>(null);
-  const [testing, setTesting] = useState(false);
   const [assistOpen, setAssistOpen] = useState(false);
-  // 回退提示（spec #137 T-23）：关闭态由共享 hook 门控，新试查重开
-  const fallbackToast = useMetricFallbackToast(props.primaryMetric, testResult?.data ?? []);
   const activePreset = matchedPresetId(props.templateJson);
   const presetLabels: Record<PresetTemplate["id"], TextKey> = {
     custom: "edit.preset.custom",
@@ -737,50 +885,8 @@ function TemplateForm(props: {
     micu: "edit.preset.micu",
   };
 
-  const validate = useMutation({
-    networkMode: "always",
-    mutationFn: () => api.validateTemplate(props.templateJson),
-    onSuccess: () => {
-      setValidateMsg(null);
-      setValidateOk(true);
-    },
-    onError: (e) => {
-      const dto = toTemplateError(e);
-      setValidateOk(false);
-      setValidateMsg(
-        dto
-          ? dto.field === "(json)"
-            ? t("edit.jsonError", { msg: dto.reason })
-            : t("edit.fieldError", { field: dto.field, reason: dto.reason })
-          : String(e),
-      );
-    },
-  });
-
-  const test = async () => {
-    setTesting(true);
-    setTestResult(null);
-    // 新一轮试查重新点亮回退提示（旧结论随旧数据一起作废）
-    fallbackToast.reopen();
-    try {
-      const r = await api.testTemplate(
-        props.templateJson,
-        props.apiKey.trim() || null,
-        props.baseUrl.trim() || null,
-        props.apiKey2.trim() || null,
-      );
-      setTestResult(r);
-    } catch (e) {
-      setTestResult({
-        ok: false,
-        data: null,
-        error: { kind: "deterministic", message: String(e) },
-        at: null,
-      });
-    } finally {
-      setTesting(false);
-    }
-  };
+  const { validate, validating, validateOk, validateMsg, test, testing, testResult, fallbackToast } =
+    useDraftProbe("template", props.templateJson, props);
 
   return (
     <div className="qt-template-form">
@@ -797,9 +903,6 @@ function TemplateForm(props: {
               aria-pressed={activePreset === preset.id}
               onClick={() => {
                 props.setTemplateJson(preset.json);
-                // 内容已换，旧校验结论作废
-                setValidateOk(false);
-                setValidateMsg(null);
               }}
             >
               {t(presetLabels[preset.id])}
@@ -809,31 +912,21 @@ function TemplateForm(props: {
         <small className="qt-field-hint">{t("edit.presetHint")}</small>
       </div>
 
-      <label className="qt-field">
-        <span className={labelCls}>{t("edit.templateJson")}</span>
-        <div className="qt-code-editor">
-          <Suspense fallback={null}>
-            <JsonEditor
-              value={props.templateJson}
-              onChange={(v) => {
-                props.setTemplateJson(v);
-                setValidateOk(false);
-                setValidateMsg(null);
-              }}
-              theme={theme}
-            />
-          </Suspense>
-        </div>
-      </label>
+      <EditDialogSource
+        Editor={JsonEditor}
+        kind="template"
+        value={props.templateJson}
+        onChange={props.setTemplateJson}
+        theme={theme}
+        validate={validate}
+        validating={validating}
+      />
 
       <div className="qt-template-actions">
-        <Button type="button" onClick={() => validate.mutate()} disabled={validate.isPending}>
-          {t("edit.validate")}
-        </Button>
-        <Button type="button" onClick={() => void test()} disabled={testing}>
+        <Button icon={Play} type="button" onClick={() => void test()} disabled={testing}>
           {testing ? t("edit.testing") : t("edit.test")}
         </Button>
-        {!props.mobile && <Button type="button" onClick={() => setAssistOpen((open) => !open)}>
+        {!props.mobile && <Button type="button" aria-expanded={assistOpen} onClick={() => setAssistOpen((open) => !open)}>
           <span className="qt-ai-placeholder-icon" aria-hidden="true">AI</span>
           {t("edit.ai.open")}
         </Button>}
@@ -842,10 +935,11 @@ function TemplateForm(props: {
         )}
       </div>
 
-      {validateMsg && <p className="qt-inline-error">{validateMsg}</p>}
+      <small className="qt-field-hint">{t("edit.helpTip")}</small>
+      {validateMsg && <p role="alert" className="qt-inline-error">{validateMsg}</p>}
 
       {testResult && (
-        <div className="qt-template-result">
+        <div className="qt-template-result" role="status">
           {testResult.ok ? (
             <div>
               <p className="qt-text-success">{t("edit.testOk")}</p>
@@ -906,95 +1000,36 @@ function ScriptForm(props: {
 }) {
   const { t, lang } = useLang();
   const theme = useTheme();
-  const [validateMsg, setValidateMsg] = useState<string | null>(null);
-  const [validateOk, setValidateOk] = useState(false);
-  const [testResult, setTestResult] = useState<QueryOutcome | null>(null);
-  const [testing, setTesting] = useState(false);
   const [assistOpen, setAssistOpen] = useState(false);
-  // 回退提示（spec #137 T-23）：关闭态由共享 hook 门控，新试查重开
-  const fallbackToast = useMetricFallbackToast(props.primaryMetric, testResult?.data ?? []);
-
   // 后端 IPC 形状：ScriptConfig JSON（code + allowInsecure）
   const configJson = JSON.stringify({
     code: props.code,
     allowInsecure: props.allowInsecure,
   });
 
-  const validate = useMutation({
-    networkMode: "always",
-    mutationFn: () => api.validateScript(configJson),
-    onSuccess: () => {
-      setValidateMsg(null);
-      setValidateOk(true);
-    },
-    onError: (e) => {
-      const dto = toTemplateError(e);
-      setValidateOk(false);
-      setValidateMsg(
-        dto
-          ? dto.field === "(json)"
-            ? t("edit.jsonError", { msg: dto.reason })
-            : t("edit.fieldError", { field: dto.field, reason: dto.reason })
-          : String(e),
-      );
-    },
-  });
-
-  const test = async () => {
-    setTesting(true);
-    setTestResult(null);
-    // 新一轮试查重新点亮回退提示（旧结论随旧数据一起作废）
-    fallbackToast.reopen();
-    try {
-      const r = await api.testScript(
-        configJson,
-        props.apiKey.trim() || null,
-        props.baseUrl.trim() || null,
-        props.apiKey2.trim() || null,
-      );
-      setTestResult(r);
-    } catch (e) {
-      setTestResult({
-        ok: false,
-        data: null,
-        error: { kind: "deterministic", message: String(e) },
-        at: null,
-      });
-    } finally {
-      setTesting(false);
-    }
-  };
+  const { validate, validating, validateOk, validateMsg, test, testing, testResult, fallbackToast } =
+    useDraftProbe("script", configJson, props);
 
   return (
     <div className="qt-template-form">
       {props.allowInsecure && (
         <p className="qt-inline-warning">{t("edit.insecureWarn")}</p>
       )}
-      <label className="qt-field">
-        <span className={labelCls}>{t("edit.scriptCode")}</span>
-        <div className="qt-code-editor">
-          <Suspense fallback={null}>
-            <ScriptEditor
-              value={props.code}
-              onChange={(v) => {
-                props.setCode(v);
-                setValidateOk(false);
-                setValidateMsg(null);
-              }}
-              theme={theme}
-            />
-          </Suspense>
-        </div>
-      </label>
+      <EditDialogSource
+        Editor={ScriptEditor}
+        kind="script"
+        value={props.code}
+        onChange={props.setCode}
+        theme={theme}
+        validate={validate}
+        validating={validating}
+      />
 
       <div className="qt-template-actions">
-        <Button type="button" onClick={() => validate.mutate()} disabled={validate.isPending}>
-          {t("edit.validate")}
-        </Button>
-        <Button type="button" onClick={() => void test()} disabled={testing}>
+        <Button icon={Play} type="button" onClick={() => void test()} disabled={testing}>
           {testing ? t("edit.testing") : t("edit.test")}
         </Button>
-        {!props.mobile && <Button type="button" onClick={() => setAssistOpen((open) => !open)}>
+        {!props.mobile && <Button type="button" aria-expanded={assistOpen} onClick={() => setAssistOpen((open) => !open)}>
           <span className="qt-ai-placeholder-icon" aria-hidden="true">AI</span>
           {t("edit.ai.open")}
         </Button>}
@@ -1011,10 +1046,11 @@ function ScriptForm(props: {
         )}
       </div>
 
-      {validateMsg && <p className="qt-inline-error">{validateMsg}</p>}
+      <small className="qt-field-hint">{t("edit.helpTip")}</small>
+      {validateMsg && <p role="alert" className="qt-inline-error">{validateMsg}</p>}
 
       {testResult && (
-        <div className="qt-template-result">
+        <div className="qt-template-result" role="status">
           {testResult.ok ? (
             <div>
               <p className="qt-text-success">{t("edit.testOk")}</p>

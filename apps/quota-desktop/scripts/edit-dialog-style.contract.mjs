@@ -97,7 +97,7 @@ test("三形态字段序：凭据（key）优先，控制台地址次之，主�
 });
 
 test("Antigravity 的额度来源是桌面专用可选字段，位于必填卡片下方", () => {
-  const sourceField = /const antigravitySourceField = isAntigravity && !mobile && \([\s\S]*?<select[\s\S]*?edit\.antigravitySourceDesktop[\s\S]*?edit\.antigravitySourceCli/;
+  const sourceField = /const antigravitySourceField = isAntigravity && !mobile && \([\s\S]*?<PrismSelect[\s\S]*?edit\.antigravitySourceDesktop[\s\S]*?edit\.antigravitySourceCli/;
   assert.ok(sourceField.test(editDialog), "仅桌面 Antigravity 提供额度来源下拉框");
   assert.ok(
     /\{nativeKey2Required && credential2Field\}\s*<\/div>\s*\{antigravitySourceField\}/.test(editDialog),

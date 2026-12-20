@@ -97,7 +97,9 @@ function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => 
       case "get_boot_state": return boot;
       case "take_pending_instance_notice": return takeNotice();
       case "get_settings": return { theme: "light", language: "zh", refresh_interval_minutes: 5, low_balance_remaining_percent: 20, balance_recovery_threshold_percent: 95, usage_comparison_series: [] };
-      case "list_providers": return ids.map((id) => ({ id, name: id, enabled: true, kind: { type: "native", provider: "deepseek" } }));
+      case "list_providers":
+        if (samples.failList) throw new Error("read failed");
+        return ids.map((id) => ({ id, name: id, enabled: true, kind: { type: "native", provider: "deepseek" } }));
       case "schedule_reorder_providers": {
         const { ids, baseIds, receipt } = args as {ids: string[]; baseIds: string[]; receipt: {onmessage: (saved: boolean) => void}};
         void Promise.resolve(reorder({ids, baseIds})).then(() => receipt.onmessage(true), () => receipt.onmessage(false));
@@ -106,7 +108,7 @@ function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => 
       case "reorder_providers": return immediate(args);
       case "plugin:window|close": return close();
       case "get_message_center_state": return { messages: [], seen: [] };
-      case "webdav_status": case "webdav_sync": return samples.webdav ?? { enabled:false, rows:[], error:null };
+      case "webdav_status": case "webdav_sync": if (samples.failDav) throw new Error("sync unavailable"); return samples.webdav ?? { enabled:false, rows:[], error:null };
       case "get_snapshots": case "get_provider_states": return samples[cmd] ?? {};
       case "get_querying_providers": case "list_native_metas": case "set_app_foreground": case "get_history": return [];
       case "plugin:window|is_maximized": return false;
@@ -114,6 +116,28 @@ function mockMain(boot: Promise<object>, ids: string[] = [], takeNotice = () => 
   }, { shouldMockEvents: true });
   return { reorder, immediate, close };
 }
+
+it("移动端同步状态读取失败不显示首次配对，重试后才判断空态", async () => {
+  history.replaceState(null,"","/index.html?platform=android");
+  const samples = { failDav:true };
+  mockMain(Promise.resolve({platform:"android"}),[],()=>false,samples);
+  await mountWindow();
+  const retry=await screen.findByRole("button",{name:zh["card.retry"]});
+  expect(screen.queryByText(zh["start.mobile"])).toBeNull();
+  samples.failDav=false;
+  fireEvent.click(retry);
+  expect(await screen.findByText(zh["start.mobile"])).toBeTruthy();
+});
+
+it("账户读取失败可直接重试加载",async()=>{
+  const samples={failList:true};
+  mockMain(Promise.resolve({platform:"desktop"}),["恢复账户"],()=>false,samples);
+  await mountWindow();
+  const retry=await screen.findByRole("button",{name:zh["card.retry"]});
+  samples.failList=false;
+  fireEvent.click(retry);
+  expect(await screen.findByText("恢复账户")).toBeTruthy();
+});
 
 it.each([{ids: []}, {ids: ["Local"]}])("电脑快照和本机条目各自计数，本机为空不显示零账户 $ids", async ({ids}) => {
   history.replaceState(null, "", "/index.html?platform=android");
@@ -279,6 +303,36 @@ it("指针有效松手立刻托管，落位动画结束不再提交", async () =
   fireEvent(a, Object.assign(new Event("transitionend", {bubbles:true}), {propertyName:"transform"}));
   await waitFor(() => expect(container.querySelector(".is-drag-active")).toBeNull());
   expect(reorder).toHaveBeenCalledTimes(1);
+});
+
+it("Android 放弃草稿同时卸载编辑和确认层，只回到打开编辑器前的位置", async () => {
+  const { DialogFrame } = await import("./components/ui");
+  document.body.classList.add("qt-mobile-runtime");
+  history.replaceState({base:"accounts"}, "");
+  const close = vi.fn();
+  const editor = <DialogFrame title="编辑" onClose={close}>原始内容</DialogFrame>;
+  const view = render(editor);
+  const editId = history.state.qtDialogId;
+  try {
+    view.rerender(<>{editor}<DialogFrame title="放弃" onClose={close}>确认</DialogFrame></>);
+    expect(history.state.qtDialogId).not.toEqual(editId);
+    view.unmount();
+    await waitFor(() => expect(history.state).toEqual({base:"accounts"}));
+    expect(close).not.toHaveBeenCalled();
+  } finally { document.body.classList.remove("qt-mobile-runtime"); }
+});
+
+it("Android 编辑器拦截返回后继续保留编辑页历史层", async () => {
+  const { DialogFrame } = await import("./components/ui");
+  document.body.classList.add("qt-mobile-runtime");
+  const cancel = vi.fn(() => false as const);
+  try {
+    render(<DialogFrame title="编辑" onClose={cancel}><p>草稿</p></DialogFrame>);
+    const layer = history.state.qtDialogId;
+    history.back();
+    await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+    expect(history.state?.qtDialogId).toBe(layer);
+  } finally { document.body.classList.remove("qt-mobile-runtime"); }
 });
 
 it("StrictMode 只压入一层，重试按钮失去焦点后 Esc 仍可关闭", async () => {
@@ -451,7 +505,7 @@ it("移动壳层接住账户与统计骨架，两页各自只在首次撤骨架�
   expect(skeleton(".qt-skeleton-card")).toBeTruthy();
   const select = (name: string) => { fireEvent.click(screen.getByRole("tab", {name})); fireEvent.animationEnd(panel); };
   await act(async () => rows.resolve([]));
-  const accounts = (await screen.findByText(zh["app.emptyTitle"])).closest(".qt-panel-page")!;
+  const accounts = (await screen.findByText(zh["start.mobile"])).closest(".qt-panel-page")!;
   expect(accounts.classList.contains("qt-skeleton-reveal")).toBe(true);
   fireEvent.animationEnd(accounts);
   expect(accounts.classList.contains("qt-skeleton-reveal")).toBe(false);
@@ -501,7 +555,7 @@ it.each(["返回", "加载失败"])("Android 指引正文未就绪时%s只影响
     else {
       await act(async () => chunk.resolve());
       expect(await within(guide).findByRole("alert")).toBeTruthy();
-      fireEvent.click(within(guide).getByText(zh["common.close"]));
+      fireEvent.click(within(guide).getByRole("button", { name: zh["titlebar.close"] }));
     }
     await waitFor(() => expect(screen.queryByRole("dialog", {name:zh["edit.guideButton"]})).toBeNull());
     expect(screen.getByDisplayValue("未保存草稿")).toBe(name);

@@ -54,8 +54,14 @@ QuotaTray/
         │   │   ├── dragSortView.ts                        # 拖拽排序几何纯逻辑
         │   │   ├── EditDialog.test.tsx                    # 编辑页控件渲染测试
         │   │   ├── EditDialog.tsx                         # 跨端添加编辑页
+        │   │   ├── EditDialogFlow.test.tsx                # 接入与草稿流程契约
+        │   │   ├── editDialogFormat.test.ts               # 源码格式化契约
+        │   │   ├── editDialogFormat.ts                    # 按需格式化与光标映射
+        │   │   ├── EditDialogSource.tsx                   # 脚本与模板源码工作区
         │   │   ├── editDialogView.test.ts                 # 保存键策略测试
         │   │   ├── editDialogView.ts                      # 编辑弹窗保存键策略纯函数
+        │   │   ├── FirstRun.test.tsx                      # 首启安全门与托盘分池契约
+        │   │   ├── FirstRun.tsx                           # 首次账户接入与迁移配对入口
         │   │   ├── GithubAuthSection.interaction.test.tsx # GitHub 认证区块交互测试
         │   │   ├── GithubAuthSection.tsx                  # GitHub 更新认证设置区块
         │   │   ├── GuideDialog.tsx                        # 配置指引轻量弹窗壳
@@ -65,6 +71,10 @@ QuotaTray/
         │   │   ├── guideMd.test.ts                        # 指引解析器契约测试
         │   │   ├── guideMd.ts                             # 指引 Markdown 子集解析器
         │   │   ├── GuideViewer.tsx                        # 配置指引正文渲染组件
+        │   │   ├── homeContext.ts                         # 总览交互上下文
+        │   │   ├── HomeDeck.tsx                           # 账户总览与聚焦容器
+        │   │   ├── HomeMeter.tsx                          # 光环进度条单轨变形
+        │   │   ├── HomeWindows.tsx                        # 首页窗口选择与读数
         │   │   ├── HoverPanel.interaction.test.tsx        # 悬停面板交互回归（jsdom）
         │   │   ├── HoverPanel.test.tsx                    # 悬停浮窗渲染契约测试
         │   │   ├── HoverPanel.tsx                         # 托盘悬停浮窗
@@ -93,6 +103,8 @@ QuotaTray/
         │   │   ├── pricingDraft.ts                        # 定价草稿纯逻辑
         │   │   ├── PricingProvenance.tsx                  # 官方模型资料披露
         │   │   ├── PricingSection.tsx                     # 峰谷编辑区块
+        │   │   ├── PrismSelect.test.tsx                   # 自定义选择器交互契约
+        │   │   ├── PrismSelect.tsx                        # 跨端棱镜选项浮层
         │   │   ├── ProviderAvatar.tsx                     # 供应商头像组件（含悬浮齿轮）
         │   │   ├── ProviderCard.interaction.test.tsx      # 卡片交互回归（jsdom）
         │   │   ├── ProviderCard.test.tsx                  # 卡片定价渲染测试
@@ -104,8 +116,10 @@ QuotaTray/
         │   │   ├── providerPricing.test.ts                # 定价镜像测试
         │   │   ├── providerPricing.ts                     # 前端定价解析镜像
         │   │   ├── SettingsDialog.download.test.tsx       # 更新下载进度交互测试
+        │   │   ├── SettingsDialog.navigation.test.tsx     # 设置分级与返回测试
         │   │   ├── SettingsDialog.test.tsx                # 目录设置区块渲染测试
         │   │   ├── SettingsDialog.tsx                     # 跨端设置页
+        │   │   ├── SettingsDialogAppearance.tsx           # 设置中心外观控件
         │   │   ├── settingsView.test.ts                   # 设置视图测试
         │   │   ├── settingsView.ts                        # 设置视图纯逻辑
         │   │   ├── Skeleton.test.tsx                      # 首帧提示与骨架渲染测试
@@ -118,6 +132,10 @@ QuotaTray/
         │   │   ├── TransferImportDialog.tsx               # 双模导入模态窗
         │   │   ├── transferImportView.test.ts             # 导入模态测试
         │   │   ├── transferImportView.ts                  # 导入模态纯逻辑
+        │   │   ├── TrayMenu.css                           # 托盘快捷菜单与分级动效
+        │   │   ├── TrayMenu.test.tsx                      # 托盘菜单操作与状态契约
+        │   │   ├── TrayMenu.tsx                           # 托盘右键菜单与来源选择
+        │   │   ├── TrayPools.tsx                          # 托盘分池切换与窗口身份映射
         │   │   ├── ui.tsx                                 # 跨端共享基础组件
         │   │   ├── usageChartView.test.ts                 # 统计图表逻辑测试
         │   │   ├── usageChartView.ts                      # 统计图表纯逻辑
@@ -133,6 +151,8 @@ QuotaTray/
         │   │   └── WebDavSettings.tsx                     # 额度同步配对与管理
         │   ├── display.test.ts           # display 文案测试
         │   ├── display.ts                # 时间与百分比文案
+        │   ├── forms.css                 # 账户表单和自定义下拉
+        │   ├── home.css                  # 账户总览与聚焦布局
         │   ├── i18n/                     # 轻量自写 i18n
         │   │   ├── en.ts     # 英文字典（编译锁键）
         │   │   ├── index.tsx # LangProvider 与 t()
@@ -142,14 +162,22 @@ QuotaTray/
         │   ├── mainPanelView.test.ts     # 面板切换测试
         │   ├── mainPanelView.ts          # 面板切换状态机
         │   ├── mainWindowBoot.test.tsx   # 主窗重建首帧与页签契约
+        │   ├── preferences.css           # 设置分级和教程布局
         │   ├── queries.test.ts           # queries hooks 测试
         │   ├── queries.ts                # React Query hooks
         │   ├── runtimeView.test.ts       # 跨端界面策略测试
         │   ├── runtimeView.ts            # 跨端界面能力策略
+        │   ├── shell.css                 # 棱镜外壳与跨端基础材质
+        │   ├── surfaceLight.test.ts      # 光波禁用与销毁契约
+        │   ├── surfaceLight.ts           # 按钮按压光波与生命周期
         │   ├── theme.tsx                 # ThemeProvider 三态
+        │   ├── themePreferences.css      # 色谱派生语义令牌
+        │   ├── themePreferences.test.ts  # 外观持久化与同步测试
+        │   ├── themePreferences.ts       # 跨窗口主题动效偏好
         │   ├── themeTransition.test.ts   # 扩散动效测试
         │   ├── themeTransition.ts        # 主题扩散动效
         │   ├── types.ts                  # 跨端IPC类型镜像
+        │   ├── usage.css                 # 图表工具栏和区间分析布局
         │   ├── useCardDragSort.ts        # 卡片拖拽排序状态机
         │   ├── useSessionMessages.ts     # 跨端消息订阅与会话读写
         │   ├── vite-env.d.ts             # Vite 资源类型声明
@@ -195,6 +223,7 @@ QuotaTray/
         │   │   ├── state.rs                # AppState
         │   │   ├── theme_watch.rs          # Windows 原生应用主题监听
         │   │   ├── tray.rs                 # 托盘菜单与图标
+        │   │   ├── tray_menu.rs            # Windows 非激活托盘菜单
         │   │   ├── tray_mobile.rs          # 移动托盘空实现
         │   │   ├── update_ctl.rs           # 更新检测控制
         │   │   ├── update_download.rs      # 合并安装包并发下载

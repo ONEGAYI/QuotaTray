@@ -38,6 +38,15 @@ const ThemeContext = createContext<ResolvedTheme>("light");
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const settings = useSettings();
   const setting = settings.data?.theme;
+  // 另一 WebView 提交明暗设置后只重取 Settings，原生窗口/托盘跟随自己的解析结果。
+  const { refetch } = settings;
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (event.key === "quotatray.theme") void refetch();
+    };
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, [refetch]);
   const [resolved, setResolved] = useState<ResolvedTheme>(
     () => initialSurfaceTheme(window.location.search),
   );

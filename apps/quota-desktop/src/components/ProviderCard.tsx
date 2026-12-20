@@ -1,3 +1,4 @@
+import { PrismSelect } from "./PrismSelect";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -15,18 +16,18 @@ import {
   Pencil,
   Play,
   RefreshCw,
+  Settings,
   TerminalSquare,
   Trash2,
   WifiOff,
 } from "lucide-react";
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import {
   exactTime,
   kindLabel,
   relativeTime,
   remainingPercent,
-  resetCountdown,
   windowShortLabel,
 } from "../display";
 import { useLang } from "../i18n";
@@ -41,14 +42,14 @@ import {
   deriveProviderCardState,
   errorCopyText,
   groupUsageByPool,
+  historyWindowKeys,
   hasPooledWindowMeta,
-  primaryValue,
   resolveConsoleUrl,
-  type UsagePoolItem,
 } from "./providerCardView";
 import { resolveGuideDoc } from "./guideIndex";
 import { ProviderAvatar } from "./ProviderAvatar";
-import { MobileQuotaWindow } from "./MobileQuotaWindow";
+import { HomeContext, type HomeCardStatus } from "./homeContext";
+import { HomeWindows } from "./HomeWindows";
 import {
   pricingModelChoices,
   resolveProviderPricingView,
@@ -131,6 +132,8 @@ export const ProviderCard = memo(function ProviderCard({
   isDragSource,
 }: Props) {
   const qc = useQueryClient();
+  const home = useContext(HomeContext);
+  const focused = home?.focus === entry.id;
   const { t, lang } = useLang();
   // 控制台直达 URL（自定义覆盖优先回退 native 预置）；策略关闭或无
   // URL 时为 null——卡片不渲染按钮（issue #59：不出无效链接）。
@@ -147,10 +150,22 @@ export const ProviderCard = memo(function ProviderCard({
   const peakTick = usePeakFlipTick();
   const [expanded, setExpanded] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const menu = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (menuOpen) menu.current?.querySelector(".qt-dropdown")?.scrollIntoView?.({ block: "nearest" });
+  }, [menuOpen]);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
-  const [selectedPoolId, setSelectedPoolId] = useState("");
+  const poolKey = "qt.home.pool.v1:" + entry.id;
+  const [selectedPoolId, setSelectedPoolId] = useState(() => {
+    try { return localStorage.getItem(poolKey) ?? ""; } catch { return ""; }
+  });
   const [feedback, setFeedback] = useState<string | null>(null);
+  const changePool = (pool: string) => {
+    setSelectedPoolId(pool);
+    try { localStorage.setItem(poolKey, pool); }
+    catch { setFeedback(lang === "zh" ? "模型池选择仅本次生效" : "Pool selection applies to this session only."); }
+  };
   const refresh = useMutation({
     mutationFn: () => api.queryProvider(entry.id),
     onError: (error) => setFeedback(String(error)),
@@ -161,9 +176,10 @@ export const ProviderCard = memo(function ProviderCard({
     const timer = window.setTimeout(() => setFeedback(null), 4_000);
     return () => window.clearTimeout(timer);
   }, [feedback]);
+  const sample = backendPolling ? outcome : query.data;
   const view = deriveProviderCardState({
     enabled: entry.enabled,
-    ...cardSamples(backendPolling ? outcome : query.data, snapshot),
+    ...cardSamples(sample, snapshot),
     isFetching: fetching,
   });
   const configured = Boolean(entry.api_key_enc);
@@ -193,9 +209,8 @@ export const ProviderCard = memo(function ProviderCard({
     poolGroups.find((group) => group.poolId === selectedPoolId) ?? poolGroups[0];
   const activeItems = activePool?.items ?? [];
   const mainData = activeItems[0]?.data ?? view.data[0];
-  const multiWindow = activeItems.length > 1;
   // 迁移的本机 AGY 条目保留原有池选择与单池布局；手机上的 AGY 查询走电脑快照。
-  const mobileWindows = mobile && !isAntigravity && activeItems.length > 0;
+  const mobileWindows = !!mobile && !isAntigravity && activeItems.length > 0;
   // 即使选中的池或单池返回只剩 1 个窗口，仍保留其周期（或池·周期）标签，不退化成笼统「剩余额度」
   const hasPoolMeta = isAntigravity && Boolean(mainData && hasPooledWindowMeta(mainData));
   const singleWindowLabel = hasPoolTabs
@@ -204,8 +219,8 @@ export const ProviderCard = memo(function ProviderCard({
     : hasPoolMeta && mainData
       ? windowShortLabel(mainData.plan_name, 0, lang)
       : undefined;
-  const primary = primaryValue(mainData, lang, singleWindowLabel, entry.primary_metric);
-  const mainReset = resetCountdown(mainData?.reset_at);
+  const [preview, setPreview] = useState<Pick<HomeCardStatus, "quick" | "trend">>({ quick: "—" });
+  const historyKeys = useMemo(() => historyWindowKeys(view.data), [view.data]);
   const pricingView = resolveProviderPricingView(entry, nativeMeta, peakTick, mainData?.unit);
   const modelChoices = pricingModelChoices(
     nativeMeta?.pricing ?? null,
@@ -241,42 +256,7 @@ export const ProviderCard = memo(function ProviderCard({
   const thresholdStates = view.data.map(
     (data) => (remainingPercent(data) ?? Infinity) <= thresholdPercent,
   );
-  const overThreshold = thresholdStates[activeItems[0]?.index ?? 0] ?? false;
   const anyOverThreshold = thresholdStates.some(Boolean);
-
-  const renderBalanceItems = (items: UsagePoolItem[]) =>
-    items.map(({ data: item, index, windowLabel }) => {
-      const itemValue = primaryValue(
-        item,
-        lang,
-        windowLabel ?? windowShortLabel(item.plan_name, index, lang),
-        entry.primary_metric,
-      );
-      const itemReset = resetCountdown(item.reset_at);
-      return (
-        <div className="qt-balance-item" key={item.plan_name ?? index}>
-          <span>{itemValue.label}</span>
-          <strong className={thresholdStates[index] ? "is-alert" : ""}>
-            {itemReset && (
-              <small
-                className="qt-balance-reset"
-                data-tooltip={t("card.resetIn", { time: itemReset })}
-              >
-                {itemReset}
-              </small>
-            )}
-            {itemValue.unit && <small>{itemValue.unit}</small>}
-            {itemValue.value}
-          </strong>
-        </div>
-      );
-    });
-
-  const invalidate = () => {
-    setFeedback(null);
-    if (backendPolling) refresh.mutate();
-    else void qc.invalidateQueries({ queryKey: ["provider", entry.id] });
-  };
 
   const toggleEnabled = useMutation({
     networkMode: "always",
@@ -300,6 +280,26 @@ export const ProviderCard = memo(function ProviderCard({
   });
 
   const refreshBusy = !entry.enabled || toggleEnabled.isPending || toggleProxy.isPending || fetching;
+  const attention = entry.enabled && (anyOverThreshold || view.errorMessage != null || view.kind === "invalid" || !!query.isError);
+  const report = home?.report;
+  useEffect(() => {
+    report?.(entry.id, { attention, busy: refreshBusy, ...preview });
+    return () => report?.(entry.id, null);
+  }, [report, entry.id, attention, refreshBusy, preview]);
+
+  const invalidate = async () => {
+    if (refreshBusy) return;
+    setFeedback(null);
+    if (backendPolling) await refresh.mutateAsync();
+    else await qc.invalidateQueries({ queryKey: ["provider", entry.id] }, { cancelRefetch: false });
+  };
+  // 注册最新一次提交渲染的单卡操作，不为批量刷新另开数据源。
+  useEffect(() => {
+    const registry = home?.refreshers;
+    registry?.set(entry.id, invalidate);
+    return () => { registry?.delete(entry.id); };
+  });
+
   const switchModel = useMutation({
     networkMode: "always",
     mutationFn: (choiceValue: string) => {
@@ -320,6 +320,7 @@ export const ProviderCard = memo(function ProviderCard({
   const remove = useMutation({
     networkMode: "always",
     mutationFn: () => api.removeProvider(entry.id),
+    onError: error => { setConfirmOpen(false); setFeedback(String(error)); },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["providers"] });
       setConfirmOpen(false);
@@ -355,7 +356,7 @@ export const ProviderCard = memo(function ProviderCard({
     : timestamp ?? t("card.neverSucceeded");
   const displayedError = view.kind === "invalid"
     ? `${t("card.invalidPrefix")}${view.errorMessage ?? t("card.noReason")}`
-    : view.errorMessage;
+    : view.errorMessage ?? (!backendPolling && query.isError ? t("card.network") : null);
   const copyable = canCopyError(view);
   const copyErrorInfo = () => {
     // clipboard 在异常环境（非安全上下文）可能为 undefined，显式给出失败反馈
@@ -373,6 +374,9 @@ export const ProviderCard = memo(function ProviderCard({
   return (
     <article
       data-card-id={entry.id}
+      hidden={home?.focus ? !focused : home?.onlyAttention && !attention}
+      data-focused={focused}
+      data-error={!!displayedError}
       className={`qt-provider-card ${expanded ? "is-expanded" : ""} ${
         !entry.enabled ? "is-disabled" : ""
       } ${view.kind === "stale" || view.kind === "transient" ? "is-warning" : ""} ${
@@ -380,7 +384,7 @@ export const ProviderCard = memo(function ProviderCard({
       } ${isDragSource ? "is-drag-source" : ""}`}
       style={dragShift !== undefined ? { transform: `translateY(${dragShift}px)` } : undefined}
     >
-      {dragHandleProps && (
+      {dragHandleProps && !home?.onlyAttention && !home?.focus && (
         <button
           type="button"
           className="qt-drag-handle"
@@ -404,8 +408,10 @@ export const ProviderCard = memo(function ProviderCard({
           />
           <div className="qt-provider-heading">
             <div className="qt-provider-name-row">
-              <h2>{entry.name}</h2>
-              {statusBadge}
+              <h2>{focused || !home ? entry.name :
+                <button type="button" onClick={() => home.open(entry.id)}>{entry.name}</button>}</h2>
+              {view.kind === "normal" && anyOverThreshold ? null : statusBadge}
+              {entry.enabled && anyOverThreshold && <Badge tone="warning">{lang === "zh" ? "额度偏低" : "Low quota"}</Badge>}
               {antigravitySource && (
                 <span
                   className="qt-provider-source is-multiline"
@@ -438,7 +444,7 @@ export const ProviderCard = memo(function ProviderCard({
               </span>
               {showModelSelect && (
                 <Tooltip text={selectedTitle ?? ""} multiline>
-                  <select
+                  <PrismSelect
                     aria-label={t("card.switchModel")}
                     value={modelSelectValue}
                     disabled={switchModel.isPending}
@@ -460,7 +466,7 @@ export const ProviderCard = memo(function ProviderCard({
                         {optionText(choice)}
                       </option>
                     ))}
-                  </select>
+                  </PrismSelect>
                 </Tooltip>
               )}
               {consoleUrl && mobile && (
@@ -478,15 +484,9 @@ export const ProviderCard = memo(function ProviderCard({
           </div>
         </div>
 
-        {mobileWindows ? (
-          <div className="qt-mobile-quota-windows">
-            {activeItems.map(({ data, index }) =>
-              <MobileQuotaWindow key={index} data={data} index={index} single={!multiWindow}
-                metric={entry.primary_metric ?? "auto"} alert={thresholdStates[index]} />)}
-          </div>
-        ) : hasPoolTabs ? (
-          <div className="qt-provider-balance-col">
-            {poolGroups.length <= 5 ? (
+        <div className="qt-provider-balance-col">
+          {hasPoolTabs && (
+            poolGroups.length <= 5 ? (
               <SegmentedControl
                 className="qt-provider-pool-tabs"
                 compact
@@ -496,61 +496,29 @@ export const ProviderCard = memo(function ProviderCard({
                   value: group.poolId,
                   label: group.poolName,
                 }))}
-                onChange={setSelectedPoolId}
+                onChange={changePool}
               />
             ) : (
-              <select
+              <PrismSelect
                 className="qt-select qt-provider-pool-select"
                 aria-label={t("card.poolTabs")}
                 value={activePool.poolId}
-                onChange={(event) => setSelectedPoolId(event.target.value)}
+                onChange={(event) => changePool(event.target.value)}
               >
                 {poolGroups.map((group) => (
                   <option key={group.poolId} value={group.poolId}>
                     {group.poolName}
                   </option>
                 ))}
-              </select>
-            )}
-            <div className={`qt-provider-balance ${multiWindow ? "is-multi" : ""}`}>
-              {multiWindow ? (
-                renderBalanceItems(activeItems)
-              ) : (
-                <>
-                  <span>{primary.label}</span>
-                  <strong className={overThreshold ? "is-alert" : ""}>
-                    {mainReset && (
-                      <small className="qt-balance-reset" data-tooltip={t("card.resetIn", { time: mainReset })}>
-                        {mainReset}
-                      </small>
-                    )}
-                    {primary.unit && <small>{primary.unit}</small>}
-                    {primary.value}
-                  </strong>
-                </>
-              )}
-            </div>
-          </div>
-        ) : (
-          <div className={`qt-provider-balance ${multiWindow ? "is-multi" : ""}`}>
-            {multiWindow ? (
-              renderBalanceItems(activeItems)
-            ) : (
-              <>
-                <span>{primary.label}</span>
-                <strong className={overThreshold ? "is-alert" : ""}>
-                  {mainReset && (
-                    <small className="qt-balance-reset" data-tooltip={t("card.resetIn", { time: mainReset })}>
-                      {mainReset}
-                    </small>
-                  )}
-                  {primary.unit && <small>{primary.unit}</small>}
-                  {primary.value}
-                </strong>
-              </>
-            )}
-          </div>
-        )}
+              </PrismSelect>
+            )
+          )}
+          <HomeWindows key={activePool.poolId} entry={entry} items={activeItems} pool={activePool.poolId}
+            ids={sample?.data != null ? sample.tray_window_ids : snapshot?.tray_window_ids}
+            historyKeys={historyKeys} onQuick={setPreview}
+            mobileWindows={mobileWindows} low={thresholdStates} singleLabel={singleWindowLabel}
+            focused={focused} onFocus={() => home?.open(entry.id)} onFeedback={setFeedback} />
+        </div>
 
         <div className="qt-provider-meta">
           <Tooltip text={view.at ? exactTime(view.at, lang) : timestampLabel}>
@@ -581,9 +549,63 @@ export const ProviderCard = memo(function ProviderCard({
             aria-expanded={expanded}
             onClick={() => setExpanded((value) => !value)}
           >
-            {expanded ? t("card.collapse") : t("card.details")}
+            {expanded ? t("card.collapse") : displayedError ? (lang === "zh" ? "处理异常" : "Resolve") : t("card.details")}
             {expanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
           </button>
+        </div>
+        <div className="qt-provider-actions">
+          <Button
+            variant="ghost"
+            icon={RefreshCw}
+            aria-disabled={refreshBusy}
+            aria-label={displayedError ? t("card.retry") : t("card.refresh")}
+            data-tooltip={displayedError ? t("card.retry") : t("card.refresh")}
+            data-retry={displayedError ? "" : undefined}
+            onClick={() => { void invalidate().catch(() => {}); }}
+          >
+            {displayedError ? t("card.retry") : t("card.refresh")}
+          </Button>
+          <div ref={menu} className="qt-provider-menu-anchor" onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setMenuOpen(false);
+          }} onKeyDown={event => {
+            if (event.key === "Escape" && menuOpen) {
+              event.preventDefault();
+              setMenuOpen(false);
+              event.currentTarget.querySelector("button")?.focus();
+            }
+          }}>
+            <IconButton
+              icon={Ellipsis}
+              label={t("card.more")}
+              aria-expanded={menuOpen}
+              onMouseDown={event => { if (menuOpen) event.stopPropagation(); }}
+              onClick={() => setMenuOpen((value) => !value)}
+            />
+            <DropdownMenu open={menuOpen} onClose={() => setMenuOpen(false)}>
+              <MenuItem icon={Pencil} onClick={() => { setMenuOpen(false); onEdit(entry, mainData?.unit); }}>
+                {t("card.edit")}
+              </MenuItem>
+              <MenuItem icon={entry.enabled ? Pause : Play} onClick={() => {
+                setMenuOpen(false);
+                if (!toggleProxy.isPending && !toggleEnabled.isPending) toggleEnabled.mutate();
+              }}>
+                {entry.enabled ? t("card.disable") : t("card.enable")}
+              </MenuItem>
+              {onEditAvatar && <MenuItem icon={Settings} onClick={() => { setMenuOpen(false); onEditAvatar(entry); }}>
+                {t("avatar.title")}
+              </MenuItem>}
+              <MenuItem
+                icon={Trash2}
+                onClick={() => {
+                  setFeedback(null);
+                  setMenuOpen(false);
+                  setConfirmOpen(true);
+                }}
+              >
+                {t("card.remove")}
+              </MenuItem>
+            </DropdownMenu>
+          </div>
         </div>
       </div>
 
@@ -693,14 +715,6 @@ export const ProviderCard = memo(function ProviderCard({
         <div className="qt-provider-actions">
           <Button
             variant="ghost"
-            icon={RefreshCw}
-            aria-disabled={refreshBusy}
-            onClick={() => { if (!refreshBusy) invalidate(); }}
-          >
-            {view.kind === "transient" ? t("card.retry") : t("card.refresh")}
-          </Button>
-          <Button
-            variant="ghost"
             icon={entry.enabled ? Pause : Play}
             disabled={toggleEnabled.isPending || toggleProxy.isPending}
             onClick={() => {
@@ -727,26 +741,6 @@ export const ProviderCard = memo(function ProviderCard({
           <Button variant="ghost" icon={Pencil} onClick={() => onEdit(entry, mainData?.unit)}>
             {t("card.edit")}
           </Button>
-          <div className="qt-provider-menu-anchor">
-            <IconButton
-              icon={Ellipsis}
-              label={t("card.more")}
-              aria-expanded={menuOpen}
-              onClick={() => setMenuOpen((value) => !value)}
-            />
-            <DropdownMenu open={menuOpen} onClose={() => setMenuOpen(false)}>
-              <MenuItem
-                icon={Trash2}
-                onClick={() => {
-                  setFeedback(null);
-                  setMenuOpen(false);
-                  setConfirmOpen(true);
-                }}
-              >
-                {t("card.remove")}
-              </MenuItem>
-            </DropdownMenu>
-          </div>
         </div>
       </div>
 

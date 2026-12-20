@@ -133,6 +133,7 @@ export function DesktopQuotas({ localCount = 0 }: { localCount?: number }) {
   const { data } = useWebDav();
   const enabled = data?.enabled;
   const labels = useSnapshotLabels(data?.rows ?? []);
+  const pull = useRef<{ x: number; y: number; id: number } | null>(null);
   const running = useRef(false);
   const [busy, setBusy] = useState(false);
   const refresh = useCallback(async () => {
@@ -169,11 +170,40 @@ export function DesktopQuotas({ localCount = 0 }: { localCount?: number }) {
   }, [enabled, refresh]);
   if (!enabled) return null;
   return <>
-    <section className="qt-dav-stack qt-dav-remote" aria-label={t("dav.remote")}>
+    <section className="qt-dav-stack qt-dav-remote" aria-label={t("dav.remote")}
+      onTouchStart={({ currentTarget, touches }) => {
+        const start = touches[0];
+        const top = currentTarget.closest(".qt-main-content")?.scrollTop ?? 0;
+        pull.current = !running.current && top <= 0 && touches.length === 1
+          ? {x: start.clientX, y: start.clientY, id: start.identifier} : null;
+      }}
+      onTouchMove={({ currentTarget, touches }) => {
+        const start = pull.current;
+        if (!start) return;
+        const dy = touches[0].clientY - start.y;
+        if (touches.length !== 1 || dy < -4 || Math.abs(touches[0].clientX-start.x) > Math.max(12, dy)) {
+          pull.current = null;
+          delete currentTarget.dataset.pull;
+          return;
+        }
+        currentTarget.dataset.pull = dy >= 64 ? "ready" : "drag";
+      }}
+      onTouchCancel={({currentTarget}) => {
+        pull.current = null;
+        delete currentTarget.dataset.pull;
+      }}
+      onTouchEnd={({currentTarget, changedTouches}) => {
+        const start = pull.current;
+        pull.current = null;
+        delete currentTarget.dataset.pull;
+        const end = changedTouches[0];
+        if (start && end?.identifier === start.id && end.clientY-start.y >= 64 &&
+            (currentTarget.closest(".qt-main-content")?.scrollTop ?? 0) <= 0) void refresh();
+      }}>
       <div className="qt-dav-line">
-        <h2 className="qt-dav-group">{t("dav.remote")} <Badge>{data.rows.length}</Badge></h2>
+        <h2 className="qt-dav-group">{t("dav.remote")} <Badge>{data.rows.length}</Badge> <small>{t("dav.readOnly")}</small></h2>
         <Button variant="ghost" className="qt-dav-refresh" icon={RefreshCw} disabled={busy}
-          aria-label={t("dav.pull")} onClick={refresh}>{t(busy ? "dav.working" : "dav.refresh")}</Button>
+          aria-busy={busy} aria-label={t("dav.pull")} onClick={refresh}>{t(busy ? "dav.working" : "dav.refresh")}</Button>
       </div>
       {data.error && <p role="status" className="qt-inline-warning">{davError(data.error, t)} {data.rows.length > 0 && t("dav.cached")}</p>}
       {data.rows.map(({ provider, slot, at, windows }, i) =>

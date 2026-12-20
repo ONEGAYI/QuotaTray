@@ -32,6 +32,13 @@ test("抽屉关闭态不可交互：pointer-events 关闭 + visibility 延迟到
   assert.match(open, /pointer-events:\s*auto;/);
 });
 
+test("托盘详情滑入后恢复普通文本绘制，不常驻变换层", () => {
+  const base = block(".qt-hover-drawer {");
+  const open = block(".qt-hover-drawer.is-open {");
+  assert.doesNotMatch(base + open, /will-change:[^;]*transform/);
+  assert.match(open, /transform:\s*none;/);
+});
+
 test("进出场使用不同的非线性缓动，且时长与组件内的退场定时器一致", () => {
   const closed = block(".qt-hover-drawer {");
   const open = block(".qt-hover-drawer.is-open {");

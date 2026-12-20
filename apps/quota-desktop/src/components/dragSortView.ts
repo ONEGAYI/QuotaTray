@@ -2,8 +2,7 @@
 // 全部函数无 DOM 依赖，坐标取「列表内容顶部为原点」的静态槽位几何。
 //
 // 核心模型：拖拽期间 DOM 顺序不变，被拖卡片与让位卡片全靠 transform
-// 模拟重排——其余卡片的让位偏移与新数组槽位一一对应（查表法），
-// 因此高度参差的卡片也能精确落位，无需显式推导 gap。
+// 模拟重排。跨过的卡片高度不变，移动量取决于被拖卡片的高度和行距。
 
 /** 卡片静态几何：top 为相对列表内容顶部的纵坐标。 */
 export interface DragItemRect {
@@ -27,34 +26,33 @@ export function computeTargetIndex(
   return target;
 }
 
-/** 重排后每张卡片的新槽位（被拖卡片除外，其位移由跟手/落位逻辑自理）。 */
-function remappedIndex(index: number, dragIndex: number, targetIndex: number): number {
-  if (index === dragIndex) return index;
-  if (targetIndex > dragIndex && index > dragIndex && index <= targetIndex) return index - 1;
-  if (targetIndex < dragIndex && index >= targetIndex && index < dragIndex) return index + 1;
-  return index;
-}
-
-/** 让位偏移（斥力表现）：shift(i) = 新槽位 top - 静态槽位 top。
- *  被拖卡片恒为 0（跟手 dy 与落位偏移单独计算）。 */
+/** 让位卡片跨过被拖卡片和一段行距；行距取自跨过的相邻槽位。
+ *  直接套用相邻卡的 top 会把它的高度也带进来，异高卡片就会重叠。 */
 export function computeShifts(
   rects: DragItemRect[],
   dragIndex: number,
   targetIndex: number,
 ): number[] {
-  return rects.map((rect, index) => {
-    const next = remappedIndex(index, dragIndex, targetIndex);
-    return rects[next].top - rect.top;
-  });
+  const shifts = Array<number>(rects.length).fill(0);
+  const direction = Math.sign(targetIndex - dragIndex);
+  for (let i = dragIndex; i !== targetIndex; i += direction) {
+    const upper = Math.min(i, i + direction);
+    const gap = rects[upper + 1].top - rects[upper].top - rects[upper].height;
+    shifts[i + direction] = -direction * (rects[dragIndex].height + gap);
+  }
+  return shifts;
 }
 
-/** 落位偏移：松手后被拖卡片从静态位滑向目标槽位的位移。 */
+/** 区间外的卡片不动：上拖对齐目标顶边，下拖对齐目标底边。 */
 export function computeSettleOffset(
   rects: DragItemRect[],
   dragIndex: number,
   targetIndex: number,
 ): number {
-  return rects[targetIndex].top - rects[dragIndex].top;
+  const source = rects[dragIndex];
+  const target = rects[targetIndex];
+  const topDelta = target.top - source.top;
+  return targetIndex > dragIndex ? topDelta + target.height - source.height : topDelta;
 }
 
 /** 数组重排：把 from 位元素移动到 to 位，返回新数组。非法索引抛错。 */
