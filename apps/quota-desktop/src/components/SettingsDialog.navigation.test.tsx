@@ -70,6 +70,19 @@ it("桌面七类设置：外观即时保存但不会顺带提交或清除刷新�
   await waitFor(() => expect(document.querySelector('.qt-update-status[aria-busy="true"] .qt-pref-spin')).toBeTruthy());
 });
 
+it.each([false, true])("额度快照同步只出现在网络与同步，保留数据迁移入口（mobile=%s）", async mobile => {
+  mount(mobile);
+  await click("数据管理");
+  expect(screen.getByRole("button", { name: "导入迁移包" })).toBeTruthy();
+  expect(screen.queryByText("额度快照同步")).toBeNull();
+  expect(screen.queryByRole("button", { name: "坚果云教程" })).toBeNull();
+  if (mobile) await click("返回设置");
+  await click("网络与同步");
+  expect(screen.getByText("额度快照同步")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "配置同步" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "坚果云教程" })).toBeTruthy();
+});
+
 it("移动设置分级返回；教程入口能跨文档、按章节阅读并保留全部坚果云插图", async () => {
   mount(true);
   await click("外观");

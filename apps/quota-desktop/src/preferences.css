@@ -18,26 +18,23 @@
   flex-direction: column;
   gap: 4px;
   padding: 14px 12px;
-  background: linear-gradient(146deg, color-mix(in srgb,var(--qt-gold) 10%,var(--qt-shell)),var(--qt-shell) 43%,var(--qt-surface-soft));
+  --pref-nav-base: linear-gradient(146deg, color-mix(in srgb,var(--qt-gold) 10%,var(--qt-shell)),var(--qt-shell) 43%,var(--qt-surface-soft));
+  background: var(--pref-nav-base);
 }
-.qt-pref-layout .qt-pref-nav::before {
-  content: "";
-  position: absolute;
-  z-index: -1;
-  inset: auto 0 0;
-  height: 40%;
-  pointer-events: none;
-  opacity: var(--qt-glow);
+/* 光晕随导航视口绘制，避免绝对定位层随内容滚动而露出底边。 */
+.qt-pref-layout .qt-pref-nav {
+  padding-inline: 8px;
   background:
-    radial-gradient(130% 60% at 15% 95%, color-mix(in srgb,var(--qt-mint) 21%,transparent), transparent 80%),
-    radial-gradient(120% 50% at 94% 98%, color-mix(in srgb,var(--qt-gold) 20%,transparent), transparent);
+    radial-gradient(130% 24% at 15% 98%, color-mix(in srgb,var(--qt-mint) calc(21% * var(--qt-glow)),transparent), transparent 80%),
+    radial-gradient(120% 20% at 94% 99%, color-mix(in srgb,var(--qt-gold) calc(20% * var(--qt-glow)),transparent), transparent),
+    var(--pref-nav-base);
 }
 .qt-pref-nav.qt-settings-nav button {
   position: relative;
   flex: none;
   min-height: 44px;
-  padding: 8px 12px;
-  gap: 10px;
+  padding: 8px;
+  gap: 8px;
   justify-content: flex-start;
   border-radius: var(--qt-radius-md);
   font-size: 14px;
@@ -211,7 +208,7 @@
   .qt-pref-layout .qt-pref-chip { height: clamp(28px, 4.5vh, 46px); }
 }
 @media (max-width: 660px) {
-  .qt-dialog-settings .qt-settings-layout.qt-pref-layout { grid-template-columns: 128px minmax(0,1fr); }
+  .qt-dialog-settings .qt-settings-layout.qt-pref-layout { grid-template-columns: 138px minmax(0,1fr); }
   .qt-pref-layout .qt-settings-nav.qt-pref-nav { padding-inline: 7px; }
   .qt-pref-layout .qt-pref-nav button { padding-inline: 7px; gap: 6px; font-size: 13px; }
   .qt-pref-content .qt-setting-row, .qt-pref-content .qt-github-auth-row { grid-template-columns: minmax(0,1fr); gap: 8px; }

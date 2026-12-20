@@ -44,7 +44,7 @@ If this section only offers **Download client**, install and sign in to Nutstore
 
 ## 2. Upload from your computer
 
-Go to **Settings → Data → Set up sync**. Nutstore uses `https://dav.jianguoyun.com/dav/`. Enter your Nutstore account and app password.
+Go to **Settings → Network & sync → Set up sync**. Nutstore uses `https://dav.jianguoyun.com/dav/`. Enter your Nutstore account and app password.
 
 Generate and save a separate random **sync passphrase** of at least 16 characters. Both devices need this same passphrase. It encrypts the snapshot and cannot be displayed again.
 

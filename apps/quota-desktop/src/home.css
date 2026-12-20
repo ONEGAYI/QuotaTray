@@ -95,15 +95,32 @@ body.qt-mobile-runtime .qt-panel-page:has(.qt-home.is-focused) :is(.qt-dav-remot
 .qt-home .qt-provider-meta .qt-tooltip-anchor > span { white-space: normal; }
 .qt-home .qt-details-toggle { display: inline-flex; min-height: 24px; }
 .qt-home .qt-provider-primary > .qt-provider-actions { grid-area: 1 / 3; justify-self: end; }
+/* 把手绝对定位在主信息行；后续的详情、刷新反馈不参与其垂直居中。 */
+.qt-home .qt-provider-card:has(> .qt-drag-handle) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.qt-home .qt-provider-card > .qt-drag-handle { grid-area: 1 / 1 / 2 / 2; }
+.qt-home .qt-drag-handle[data-tooltip]::after {
+  left: calc(100% + 7px); top: 50%; bottom: auto;
+  transform: translateY(calc(-50% + 3px));
+}
+.qt-home .qt-drag-handle[data-tooltip]:is(:hover,:focus-visible)::after { transform: translateY(-50%); }
+.qt-home .qt-drag-handle:active::after,
+.qt-home .qt-provider-list.is-drag-active [data-tooltip]::after { content: none; }
 .qt-home .qt-provider-menu-anchor > [data-tooltip]::after {
   left: auto; right: 0; transform: none;
 }
 .qt-home .qt-provider-menu-anchor .qt-dropdown { top: calc(100% + 4px); bottom: auto; }
 .qt-home .qt-menu-item:last-child { color: var(--qt-danger); }
-.qt-home .qt-provider-list:not(.is-drag-active) .qt-provider-card:not(.is-expanded) .qt-provider-secondary {
+.qt-home .qt-provider-list.is-drag-active .qt-provider-secondary,
+.qt-home .qt-provider-list .qt-provider-card:not(.is-expanded) .qt-provider-secondary {
   visibility: hidden; max-height: 0; padding-block: 0; opacity: 0; overflow: hidden; pointer-events: none; border: none;
 }
-.qt-home .qt-provider-secondary { grid-template-columns: minmax(0,1fr); gap: 8px; }
+.qt-home .qt-provider-secondary {
+  grid-template-columns: minmax(0,1fr); gap: 8px;
+  margin-inline: 24px; padding-inline: 0;
+}
 .qt-home .qt-provider-secondary .qt-provider-actions { flex-wrap: wrap; justify-content: start; }
 .qt-home .qt-provider-error { overflow-wrap: anywhere; }
 .qt-home .qt-provider-card[data-error=true] .qt-details-toggle { color: var(--qt-warning); font-weight: 650; }
@@ -121,6 +138,23 @@ body.qt-mobile-runtime .qt-panel-page:has(.qt-home.is-focused) :is(.qt-dav-remot
   display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 8px; min-height: 58px;
   align-content: center; cursor: pointer; text-align: left; border-radius: var(--qt-radius-md); padding: 6px;
   transition: background var(--qt-dur-2) ease;
+}
+/* 总览共享读数、轨道和可选说明行；聚焦页仍按窗口独立排版。 */
+.qt-home:not(.is-focused) .qt-provider-balance.is-multi { align-items: start; }
+@supports (grid-template-rows: subgrid) {
+  .qt-home:not(.is-focused) .qt-provider-balance.is-multi:has(.qt-home-meter) {
+    --window-rows: 2;
+    row-gap: 8px;
+  }
+  .qt-home:not(.is-focused) .qt-provider-balance.is-multi:has(.qt-balance-reset, .qt-quota-details) {
+    --window-rows: 3;
+  }
+  .qt-home:not(.is-focused) .is-multi:has(.qt-home-meter) :is(.qt-home-window, .qt-quota-window) {
+    grid-row: span var(--window-rows);
+    grid-template-rows: subgrid;
+    align-self: stretch;
+  }
+  .qt-home:not(.is-focused) .is-multi :is(.qt-home-value, .qt-quota-line) { align-self: end; }
 }
 .qt-home-window:hover { background: var(--qt-accent-soft); }
 .qt-home-window:focus-visible { outline: 2px solid var(--qt-accent); outline-offset: 1px; }
@@ -261,6 +295,7 @@ body.qt-mobile-runtime .qt-home-picker :is(.qt-icon-btn,.qt-home-option) { min-w
 body.qt-mobile-runtime .qt-home .qt-provider-primary { padding: 10px; }
 body.qt-mobile-runtime .qt-home .qt-provider-card:has(.qt-drag-handle) .qt-provider-identity { padding-left: 34px; }
 body.qt-mobile-runtime .qt-home .qt-drag-handle { top: 10px; left: 0; }
+body.qt-mobile-runtime .qt-home .qt-provider-secondary { margin-inline: 12px; }
 body.qt-mobile-runtime .qt-home .qt-provider-route { display: grid; grid-template-columns: minmax(0,1fr) auto; }
 body.qt-mobile-runtime .qt-home .qt-provider-route .qt-console-text-btn { grid-column: 2; }
 body.qt-mobile-runtime .qt-home .qt-provider-primary { grid-template-columns: minmax(0,1fr) auto; }

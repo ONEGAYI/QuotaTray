@@ -398,6 +398,16 @@ test("主页卡片配置指引入口移动端热区≥44px 且不与详情钮重
   );
 });
 
+test("首页把手以主信息行定位，详情分隔线内收且不重复叠加留白", async () => {
+  const home = await readFile(new URL("../src/home.css", import.meta.url), "utf8");
+  assert.match(home, /\.qt-provider-card:has\(> \.qt-drag-handle\)\s*\{[^}]*display:\s*grid;/);
+  assert.match(home, /\.qt-provider-card > \.qt-drag-handle\s*\{[^}]*grid-area:\s*1\s*\/\s*1\s*\/\s*2\s*\/\s*2;/);
+  const detail = home.match(/\.qt-home \.qt-provider-secondary\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(detail, /margin-inline:\s*24px;/);
+  assert.match(detail, /padding-inline:\s*0;/);
+  assert.match(home, /body\.qt-mobile-runtime \.qt-home \.qt-provider-secondary\s*\{[^}]*margin-inline:\s*12px;/);
+});
+
 test("窄屏与移动端满足元信息换行、折叠次要区禁 Tab 及触摸按下反馈", () => {
   assert.match(
     css,

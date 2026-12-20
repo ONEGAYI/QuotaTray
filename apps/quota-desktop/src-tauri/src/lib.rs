@@ -49,6 +49,8 @@ mod tray;
 #[cfg(any(target_os = "android", target_os = "ios"))]
 #[path = "tray_mobile.rs"]
 mod tray;
+#[cfg(windows)]
+mod tray_menu;
 mod update_ctl;
 mod update_download;
 mod webdav;
@@ -465,6 +467,10 @@ pub fn run() {
             hover_panel::set_hover_panel_busy,
             hover_panel::hide_hover_panel,
             hover_panel::open_main_window,
+            #[cfg(windows)]
+            tray_menu::tray_menu_snapshot,
+            #[cfg(windows)]
+            tray_menu::tray_menu_action,
         ])
         .build(context)
         .expect("QuotaTray 启动失败");

@@ -132,6 +132,9 @@ QuotaTray/
         │   │   ├── TransferImportDialog.tsx               # 双模导入模态窗
         │   │   ├── transferImportView.test.ts             # 导入模态测试
         │   │   ├── transferImportView.ts                  # 导入模态纯逻辑
+        │   │   ├── TrayMenu.css                           # 托盘快捷菜单与分级动效
+        │   │   ├── TrayMenu.test.tsx                      # 托盘菜单操作与状态契约
+        │   │   ├── TrayMenu.tsx                           # 托盘右键菜单与来源选择
         │   │   ├── TrayPools.tsx                          # 托盘分池切换与窗口身份映射
         │   │   ├── ui.tsx                                 # 跨端共享基础组件
         │   │   ├── usageChartView.test.ts                 # 统计图表逻辑测试
@@ -220,6 +223,7 @@ QuotaTray/
         │   │   ├── state.rs                # AppState
         │   │   ├── theme_watch.rs          # Windows 原生应用主题监听
         │   │   ├── tray.rs                 # 托盘菜单与图标
+        │   │   ├── tray_menu.rs            # Windows 非激活托盘菜单
         │   │   ├── tray_mobile.rs          # 移动托盘空实现
         │   │   ├── update_ctl.rs           # 更新检测控制
         │   │   ├── update_download.rs      # 合并安装包并发下载

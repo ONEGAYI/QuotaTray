@@ -1372,8 +1372,6 @@ export function SettingsDialog({ open, onClose, mobile = false, initialTab = "ge
                 </Button>
               </SettingRow>
               {transferFeedback && <TransferFeedbackView feedback={transferFeedback} />}
-              {/* 保留已打包指引中的「数据管理 → 配置同步」路径。 */}
-              <WebDavSettings mobile={mobile} />
               {!mobile && (
                 <>
                   <SettingRow

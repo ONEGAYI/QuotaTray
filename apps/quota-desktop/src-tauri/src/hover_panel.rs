@@ -659,6 +659,10 @@ impl PanelLayout {
 }
 
 pub fn tray_enter(app: &AppHandle, rect: Rect) {
+    #[cfg(windows)]
+    if crate::tray_menu::active(app) {
+        return;
+    }
     let window = app.get_webview_window(LABEL);
     let anchor = HoverAnchor {
         tray: physical_box(rect),
@@ -720,6 +724,12 @@ fn open_cold(app: &AppHandle, ticket: u64, anchor: HoverAnchor) {
 }
 
 fn show(app: &AppHandle, window: &WebviewWindow, layout: &PanelLayout, reuse: bool) {
+    // 冷建窗期间可能泵出了右键请求，最终显示前再检查一次。
+    #[cfg(windows)]
+    if crate::tray_menu::active(app) {
+        keep_alive(app);
+        return;
+    }
     if reuse {
         crate::webview_memory::on_hover_shown(window);
     }

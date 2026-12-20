@@ -883,11 +883,11 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
 .qt-hover-status.is-neutral { color: var(--qt-text-faint); }
 .qt-hover-usage-list { display: grid; gap: 9px; padding: 11px 0 2px; }
 .qt-hover-usage-list.is-selectable { gap: 6px; }
-.qt-hover-usage > div:first-child { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--qt-text-soft); font-size: 11px; }
+.qt-hover-usage > div:first-child { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--qt-text-soft); font-size: 12px; }
 .qt-hover-usage-name { display: inline-flex; min-width: 0; flex: 1 1 auto; align-items: center; gap: 6px; }
 .qt-hover-usage-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qt-hover-usage > div:first-child b { flex: none; color: var(--qt-text); font-weight: 600; }
-.qt-hover-usage-reset { flex: none; color: var(--qt-text-soft); font-size: 10px; font-variant-numeric: tabular-nums; }
+.qt-hover-usage-reset { flex: none; color: var(--qt-text-soft); font-size: 11px; font-variant-numeric: tabular-nums; }
 .qt-hover-progress { height: 5px; margin-top: 7px; overflow: hidden; border-radius: 99px; background: color-mix(in srgb, var(--qt-text-faint) 17%, transparent); }
 .qt-hover-progress span { display: block; height: 100%; border-radius: inherit; background: var(--qt-accent); transition: width var(--qt-dur-3) ease, opacity var(--qt-dur-2) ease, background-color var(--qt-dur-2) ease; }
 .qt-hover-mini-ring-track { fill: none; stroke: currentColor; stroke-width: 1.8; }
@@ -1108,11 +1108,11 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
   transition:
     transform .34s cubic-bezier(.35, 0, .75, .3),
     visibility 0s linear .34s;
-  will-change: transform;
 }
 .qt-hover-drawer.is-open {
   visibility: visible;
-  transform: translateX(0);
+  /* 只在滑动途中变换，停稳后让 WebView 按当前 DPI 直接绘制文字。 */
+  transform: none;
   pointer-events: auto;
   /* 入场：先慢后快再收（ease-in-out 偏减速）。两端控制点都不贴 0/1，
      位移均匀分配在整段时长里——避免 y1=1 那种"前 30% 走完 90% 位移、
@@ -1129,15 +1129,15 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
   padding: 8px 14px;
   border-bottom: 1px solid var(--qt-border);
 }
-.qt-hover-drawer-title { flex: 1; color: var(--qt-text-soft); font-size: 11px; }
+.qt-hover-drawer-title { flex: 1; color: var(--qt-text); font-weight: 600; font-size: 12px; }
 .qt-hover-drawer-body { min-height: 0; flex: 1; overflow-y: auto; }
 .qt-hover-drawer-body::-webkit-scrollbar { width: 6px; }
 .qt-hover-drawer-body::-webkit-scrollbar-thumb { border-radius: 6px; background: color-mix(in srgb, var(--qt-text-faint) 22%, transparent); }
 .qt-hover-detail { padding: 11px 16px 10px; }
 .qt-hover-detail-head { display: flex; align-items: center; gap: 10px; }
 .qt-hover-detail-id { display: flex; min-width: 0; flex: 1 1 auto; flex-direction: column; gap: 3px; }
-.qt-hover-detail-id strong { overflow: hidden; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.qt-hover-detail-id small { display: flex; min-width: 0; align-items: center; gap: 5px; color: var(--qt-text-faint); font-size: 11px; }
+.qt-hover-detail-id strong { overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.qt-hover-detail-id small { display: flex; min-width: 0; align-items: center; gap: 5px; color: var(--qt-text-soft); font-size: 12px; }
 .qt-hover-detail-sub-wrap { position: relative; min-width: 0; }
 .qt-hover-detail-sub {
   display: block;
@@ -1217,7 +1217,7 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
   100% { transform: scale(1.28); opacity: 0; }
 }
 .qt-hover-model-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
-.qt-hover-model-row > span { color: var(--qt-text-soft); font-size: 11px; }
+.qt-hover-model-row > span { color: var(--qt-text-soft); font-size: 12px; }
 .qt-hover-model-select {
   max-width: 168px;
   height: 27px;
@@ -1226,7 +1226,7 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
   padding: 0 24px 0 8px;
   background: var(--qt-surface-soft);
   color: var(--qt-text);
-  font-size: 11px;
+  font-size: 12px;
 }
 .qt-hover-detail .qt-hover-hero { margin-top: 7px; padding: 0 0 7px; border-top: 0; min-height: 0; }
 .qt-hover-detail .qt-hover-hero strong { font-size: 27px; }
@@ -1920,7 +1920,7 @@ body.qt-mobile-runtime .qt-provider-card.is-expanded .qt-provider-secondary { vi
    用 :not(.is-light-logo) 排除浅色变体，否则两条同特异性规则按文件顺序
    相互覆盖，选浅色品牌图（stepfun）会得到白底白图。 */
 .qt-avatar-inner.is-upload:not(.is-light-logo) { border-color: color-mix(in srgb, var(--qt-logo-chip-border) 30%, transparent); background: var(--qt-surface-soft); }
-.qt-avatar-inner img { display: block; width: 30px; height: 30px; object-fit: contain; }
+.qt-avatar-inner img { display: block; width: 32px; height: 32px; object-fit: contain; }
 .qt-avatar-inner.is-upload img { width: 100%; height: 100%; object-fit: cover; }
 
 /* 遮罩：hover/focus 时底层变灰（所有者 2026-11 定案的原话「底层变灰」）。
@@ -1971,7 +1971,7 @@ body.qt-mobile-runtime .qt-provider-card.is-expanded .qt-provider-secondary { vi
 .qt-avatar-preview-chip { display: grid; width: 56px; height: 56px; flex: none; place-items: center; overflow: hidden; border: 1px solid color-mix(in srgb, var(--qt-logo-chip-border) 22%, transparent); border-radius: var(--qt-radius-lg); background: var(--qt-logo-chip-bg); color: var(--qt-logo-chip-fg); font-size: 16px; font-weight: 650; box-shadow: 0 1px 2px color-mix(in srgb, var(--qt-shadow) 28%, transparent); }
 .qt-avatar-preview-chip.is-light-logo { background: var(--qt-logo-chip-bg-invert); color: var(--qt-logo-chip-fg-invert); }
 .qt-avatar-preview-chip.is-upload:not(.is-light-logo) { background: var(--qt-surface); }
-.qt-avatar-preview-chip img { display: block; width: 38px; height: 38px; object-fit: contain; }
+.qt-avatar-preview-chip img { display: block; width: 40px; height: 40px; object-fit: contain; }
 .qt-avatar-preview-chip.is-upload img { width: 100%; height: 100%; object-fit: cover; }
 .qt-avatar-preview-meta { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 3px; }
 .qt-avatar-preview-meta strong { font-size: 13px; font-weight: 600; }
@@ -1980,7 +1980,7 @@ body.qt-mobile-runtime .qt-provider-card.is-expanded .qt-provider-secondary { vi
 
 .qt-avatar-builtin h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .qt-avatar-hint { margin: 4px 0 0; color: var(--qt-text-soft); font-size: 12px; line-height: 1.5; }
-/* 网格：每格 44px 命中区，图标 30px；不固定列数以适配窄窗 */
+/* 网格：每格 44px 命中区，图标 32px；不固定列数以适配窄窗 */
 .qt-avatar-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(52px, 1fr)); gap: 8px; margin-top: 10px; }
 .qt-avatar-choice {
   display: grid;
@@ -1998,7 +1998,7 @@ body.qt-mobile-runtime .qt-provider-card.is-expanded .qt-provider-secondary { vi
 /* 挑图格同样是品牌图容器：浅色图形（stepfun 纯白）要换深底才看得见 */
 .qt-avatar-choice.is-light-logo { background: var(--qt-logo-chip-bg-invert); }
 .qt-avatar-choice:focus-visible { outline: 2px solid var(--qt-accent); outline-offset: 1px; }
-.qt-avatar-choice img { display: block; width: 30px; height: 30px; object-fit: contain; }
+.qt-avatar-choice img { display: block; width: 32px; height: 32px; object-fit: contain; }
 .qt-avatar-error { margin: 0; border-radius: var(--qt-radius-sm); padding: 9px 12px; background: color-mix(in srgb, var(--qt-danger) 12%, transparent); color: var(--qt-danger); font-size: 12px; line-height: 1.5; }
 
 body.qt-mobile-runtime .qt-avatar-choice { min-width: 52px; min-height: 52px; }
