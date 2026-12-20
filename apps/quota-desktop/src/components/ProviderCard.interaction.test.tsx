@@ -7,6 +7,7 @@ import { useProviderQuery } from "../queries";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { zh } from "../i18n/zh";
 import type { NativeMeta, ProviderEntry, QueryOutcome } from "../types";
+import { HomeDeck } from "./HomeDeck";
 import { ProviderCard } from "./ProviderCard";
 
 const mockState = vi.hoisted(() => ({
@@ -233,6 +234,21 @@ describe("ProviderCard 交互回归", () => {
     }
   });
 
+  it("更多操作可关闭，删除需要二次确认，取消不发请求", () => {
+    const remove = vi.spyOn(api, "removeProvider").mockResolvedValue(undefined);
+    renderCard();
+    const more = screen.getByRole("button", { name: zh["card.more"] });
+    fireEvent.click(more);
+    fireEvent.mouseDown(more);
+    fireEvent.click(more);
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(more);
+    fireEvent.click(screen.getByRole("button", { name: zh["card.remove"] }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByText(zh["common.cancel"]));
+    expect(remove).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
   it("点击配置指引按钮可打开指引弹窗并点击关闭", async () => {
     mockState.outcome = {
       ok: false,
@@ -254,5 +270,70 @@ describe("ProviderCard 交互回归", () => {
     } finally {
       client.clear();
     }
+  });
+});
+
+describe("账户总览与聚焦", () => {
+  const entry: ProviderEntry = { ...agEntry, id: "local", name: "自定义", kind: { type: "script", code: "" } };
+  const other = { ...entry, name: "副账户", id: "other" };
+  const paused = { ...entry, id: "off", name: "已暂停", enabled: false };
+  const three = ["5h", "weekly", "monthly"].map((plan_name, n) =>
+    ({ plan_name, used: [25, 56, 91][n], unit: "%" }));
+  function home(rows = [entry], data = three) {
+    const client = new QueryClient();
+    const result = render(<QueryClientProvider client={client}>
+      <HomeDeck entries={rows} onUsage={() => {}}>
+        <div className="qt-provider-list">
+          {rows.map(row => <ProviderCard key={row.id} entry={row} intervalMinutes={5} thresholdPercent={20}
+            outcome={{ ok: true, data: row === entry ? data : three.slice(0, 2), error: null, at: 123 }}
+            onEdit={() => {}} />)}
+        </div>
+      </HomeDeck>
+    </QueryClientProvider>);
+    return result;
+  }
+
+  afterEach(() => localStorage.clear());
+
+  it("自选左右窗口、取消与跨采样持久化；不同账户互不影响", () => {
+    const { unmount } = home();
+    expect(screen.queryByText("9%")).toBeNull();
+    const open = () => fireEvent.click(screen.getByRole("button", { name: "首页显示窗口" }));
+    open();
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("9%"));
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.queryByText("9%")).toBeNull();
+    open();
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("9%"));
+    fireEvent.click(screen.getByRole("button", { name: "交换左右顺序" }));
+    fireEvent.click(screen.getByRole("button", { name: "应用到首页" }));
+    unmount();
+    const { container } = home([entry, other], [...three].reverse());
+    const cards = [...container.querySelectorAll("article")];
+    expect(cards.map(card => [...card.querySelectorAll('[role="meter"]')].map(el => el.getAttribute("aria-valuenow"))))
+      .toEqual([["44", "9"], ["75", "44"]]);
+  });
+
+  it("同一条 SVG 在总览与聚焦间往返；聚焦可选未置顶窗口", () => {
+    const { container } = home();
+    const path = container.querySelector("[data-home-ink]");
+    expect(path?.getAttribute("d")).toBe("M0 50 H75");
+    expect(path?.hasAttribute("stroke-dasharray")).toBe(false);
+    fireEvent.click(screen.getByText("75%"));
+    expect(container.querySelector('[data-shape="ring"] [data-home-ink]')).toBe(path);
+    expect(path?.getAttribute("d")).toMatch(/^M50 9.5 A40.5 40.5 0 1 1/);
+    expect(screen.getByText("9%")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "返回总览" }));
+    expect(container.querySelector('[data-shape="bar"] [data-home-ink]')).toBe(path);
+    expect(screen.queryByText("9%")).toBeNull();
+  });
+
+  it("未展示的低额窗口也触发需关注；过滤不影响批量刷新范围，停用条目不查", async () => {
+    const request = vi.spyOn(api, "queryProvider").mockImplementation(() => new Promise(() => {}));
+    home([entry, other, paused]);
+    fireEvent.click(screen.getByRole("button", { name: /需关注.*1/ }));
+    expect(screen.queryByRole("heading", { name: other.name })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "刷新全部账户" }));
+    await waitFor(() => expect(request.mock.calls).toEqual([[entry.id], [other.id]]));
   });
 });

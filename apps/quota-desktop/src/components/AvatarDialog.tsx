@@ -1,3 +1,4 @@
+import "../forms.css";
 /** 头像设置模态窗：内置品牌图挑选 + 上传本地 SVG/PNG + 恢复默认。
  *
  * 数据流（两段式，为的是「先看到预览再决定」）：
@@ -148,7 +149,7 @@ export function AvatarDialog({
             )}
           </span>
           <div className="qt-avatar-preview-meta">
-            <strong>{t("avatar.preview")}</strong>
+            <strong>{entryName || t("avatar.preview")}</strong>
             <small>
               {isCustomUpload
                 ? t("avatar.sourceUpload")

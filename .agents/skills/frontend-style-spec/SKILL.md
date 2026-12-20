@@ -52,6 +52,7 @@ description: QuotaTray 桌面与移动前端样式/交互规范的唯一事实�
 | T-018 | GitHub 设备授权区块与 403 限流引导 | [settings/github-auth.md](references/settings/github-auth.md) | 设置页「更新」 | 草案 | 2026-12-05 |
 | T-019 | 闪光骨架屏（Shimmer Skeleton） | [common-ui/skeleton.md](references/common-ui/skeleton.md) | 主窗与托盘悬停窗首帧 | 草案 | 2026-12-06 |
 | T-020 | 单向额度同步与只读窗口 | [settings/webdav.md](references/settings/webdav.md) | 数据管理与手机账户页 | 草案 | 2026-12-17 |
+| T-021 | 松金外观、首启与涟漪 | [common-ui/prism.md](references/common-ui/prism.md) | 全部视图 | 生效 | 2026-12-20 |
 
 ### 令牌条目（DT-）
 

@@ -1,5 +1,6 @@
+import { PrismSelect } from "./PrismSelect";
 import { useQueryClient } from "@tanstack/react-query";
-import { BookOpen, CircleCheck, CloudAlert, CloudDownload, CloudUpload, LockKeyhole, Power, RefreshCw } from "lucide-react";
+import { ArrowRight, Cloud, Monitor, Smartphone, BookOpen, CircleCheck, CloudAlert, CloudDownload, CloudUpload, LockKeyhole, Power, RefreshCw } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api, type WebDavView } from "../api";
 import { useLang, type TextKey } from "../i18n";
@@ -30,7 +31,11 @@ function SnapshotSummary({ rows, stale }: { rows: WebDavView["rows"]; stale: boo
   </div>;
 }
 
-export function WebDavSettings({ mobile }: { mobile: boolean }) {
+export function WebDavSettings({ mobile, initialPair, onPairOpened }: {
+  mobile: boolean;
+  initialPair?: boolean;
+  onPairOpened?: () => void;
+}) {
   const { lang, t } = useLang();
   const { data, isPending, isError } = useWebDav();
   const qc = useQueryClient();
@@ -61,6 +66,12 @@ export function WebDavSettings({ mobile }: { mobile: boolean }) {
     setEdit(!enabled);
     setOpen(true);
   }
+  useEffect(() => {
+    if (!initialPair || isPending) return;
+    setEdit(!enabled);
+    setOpen(true);
+    onPairOpened?.();
+  }, [initialPair, isPending, enabled, onPairOpened]);
   async function run(action: "test" | "enable" | "sync" | "disable") {
     if (busy) return;
     reset();
@@ -108,9 +119,19 @@ export function WebDavSettings({ mobile }: { mobile: boolean }) {
   const guideButton = doc && <Button variant="ghost" className="qt-dav-guide" icon={BookOpen}
     onClick={() => setGuide(true)}>{t("dav.guide")}</Button>;
   return <>
-    <SettingRow title={t("dav.title")} description={enabled ? t("dav.ready") + " · " + hint : hint} className="qt-dav-entry">
-      <Button disabled={isPending} onClick={start}>{t(enabled ? "dav.manage" : "dav.configure")}</Button>
-    </SettingRow>
+    <section className="qt-pref-sync">
+      <div className="qt-pref-flow" aria-hidden="true">
+        <Monitor size={23} /><ArrowRight size={15} /><Cloud size={22} />
+        <ArrowRight size={15} /><Smartphone size={21} />
+        <span><LockKeyhole size={14} />{t("dav.encrypted")}</span>
+      </div>
+      <SettingRow title={t("dav.title")} description={enabled ? t("dav.ready") + " · " + hint : hint} className="qt-dav-entry">
+        <Button disabled={isPending} onClick={start}>{t(enabled ? "dav.manage" : "dav.configure")}</Button>
+      </SettingRow>
+      {doc && <Button variant="ghost" icon={BookOpen} onClick={() => setGuide(true)}>
+        {lang === "zh" ? "坚果云教程" : "Nutstore guide"}
+      </Button>}
+    </section>
     {open && <DialogShell className={`qt-dialog-dav${edit ? "" : " qt-dav-manager"}`}
       title={t("dav.title")} description={edit ? hint : undefined} closeLabel={t("titlebar.close")} onClose={close}
       footer={<>
@@ -127,13 +148,13 @@ export function WebDavSettings({ mobile }: { mobile: boolean }) {
         {edit && guideButton}
         {edit ? <form ref={form} className="qt-dav-stack" autoComplete="off" onSubmit={e => e.preventDefault()} onChange={reset}>
           <label className="qt-field"><span>{t("dav.service")}</span>
-            <select className="qt-select" disabled={busy} value={custom ? "other" : "nut"} onChange={e => {
+            <PrismSelect className="qt-select" disabled={busy} value={custom ? "other" : "nut"} onChange={e => {
               const next = e.target.value === "other";
               form.current?.reset();
               setCustom(next);
             }}>
               <option value="nut">{t("dav.nut")}</option><option value="other">{t("dav.other")}</option>
-            </select>
+            </PrismSelect>
           </label>
           {custom && <label className="qt-field"><span>{t("dav.url")}</span>
             <input className="qt-input" type="url" name="base" required disabled={busy} placeholder="https://nas.example/dav/" />

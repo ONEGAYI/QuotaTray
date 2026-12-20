@@ -4,9 +4,15 @@ import { applyInitialThemeClass, HoverPanelSkeleton, MainWindowSkeleton, parseBo
 import { lazyChunk } from "./components/ChunkErrorBoundary";
 import { initialLanguage } from "./runtimeView";
 import "./index.css";
+import "./shell.css";
+import { installSurfaceLight } from "./surfaceLight";
+import { initAppearance } from "./themePreferences";
 
 document.documentElement.lang = initialLanguage() === "zh" ? "zh-CN" : "en";
+initAppearance();
 applyInitialThemeClass(window.location.search);
+const stopSurfaceLight = installSurfaceLight();
+if (import.meta.hot) import.meta.hot.dispose(stopSurfaceLight);
 const bootHints = parseBootSurfaceHints(window.location.search);
 document.body.classList.toggle("qt-mobile-runtime", bootHints.platform === "android");
 const App = lazyChunk(async () => (await import("./App")).default);

@@ -281,6 +281,19 @@ it("指针有效松手立刻托管，落位动画结束不再提交", async () =
   expect(reorder).toHaveBeenCalledTimes(1);
 });
 
+it("Android 编辑器拦截返回后继续保留编辑页历史层", async () => {
+  const { DialogFrame } = await import("./components/ui");
+  document.body.classList.add("qt-mobile-runtime");
+  const cancel = vi.fn(() => false as const);
+  try {
+    render(<DialogFrame title="编辑" onClose={cancel}><p>草稿</p></DialogFrame>);
+    const layer = history.state.qtDialogId;
+    history.back();
+    await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+    expect(history.state?.qtDialogId).toBe(layer);
+  } finally { document.body.classList.remove("qt-mobile-runtime"); }
+});
+
 it("StrictMode 只压入一层，重试按钮失去焦点后 Esc 仍可关闭", async () => {
   const {DialogFrame} = await import("./components/ui");
   document.body.classList.add("qt-mobile-runtime");
@@ -451,7 +464,7 @@ it("移动壳层接住账户与统计骨架，两页各自只在首次撤骨架�
   expect(skeleton(".qt-skeleton-card")).toBeTruthy();
   const select = (name: string) => { fireEvent.click(screen.getByRole("tab", {name})); fireEvent.animationEnd(panel); };
   await act(async () => rows.resolve([]));
-  const accounts = (await screen.findByText(zh["app.emptyTitle"])).closest(".qt-panel-page")!;
+  const accounts = (await screen.findByText(zh["start.mobile"])).closest(".qt-panel-page")!;
   expect(accounts.classList.contains("qt-skeleton-reveal")).toBe(true);
   fireEvent.animationEnd(accounts);
   expect(accounts.classList.contains("qt-skeleton-reveal")).toBe(false);
@@ -501,7 +514,7 @@ it.each(["返回", "加载失败"])("Android 指引正文未就绪时%s只影响
     else {
       await act(async () => chunk.resolve());
       expect(await within(guide).findByRole("alert")).toBeTruthy();
-      fireEvent.click(within(guide).getByText(zh["common.close"]));
+      fireEvent.click(within(guide).getByRole("button", { name: zh["titlebar.close"] }));
     }
     await waitFor(() => expect(screen.queryByRole("dialog", {name:zh["edit.guideButton"]})).toBeNull());
     expect(screen.getByDisplayValue("未保存草稿")).toBe(name);

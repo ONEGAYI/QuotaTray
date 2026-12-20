@@ -57,7 +57,7 @@ describe("主题切换圆形扩散", () => {
       return {};
     });
     vi.stubGlobal("document", {
-      documentElement: { classList: { toggle }, style: { setProperty } },
+      documentElement: { dataset: {}, classList: { toggle }, style: { setProperty } },
       startViewTransition,
     });
     vi.stubGlobal("window", {
@@ -84,7 +84,7 @@ describe("主题切换圆形扩散", () => {
       const toggle = vi.fn();
       const startViewTransition = mode === "unsupported" ? undefined : vi.fn();
       vi.stubGlobal("document", {
-        documentElement: { classList: { toggle }, style: { setProperty: vi.fn() } },
+        documentElement: { dataset: {}, classList: { toggle }, style: { setProperty: vi.fn() } },
         startViewTransition,
       });
       vi.stubGlobal("window", {

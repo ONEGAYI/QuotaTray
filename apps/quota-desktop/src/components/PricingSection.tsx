@@ -1,3 +1,4 @@
+import { PrismSelect } from "./PrismSelect";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { HelpCircle } from "lucide-react";
 import { useLang } from "../i18n";
@@ -31,6 +32,7 @@ interface Props {
   preset: PresetPricing | null;
   customModels: CustomModelDef[];
   initial: PricingConfig | undefined;
+  onEdit?: () => void;
   onChange: (pricing: PricingConfig | undefined) => void;
 }
 
@@ -45,6 +47,7 @@ export function PricingSection(props: Props) {
   }, [draft, props.preset, props.customModels]);
 
   const patch = (partial: Partial<PricingDraft>) => {
+    props.onEdit?.();
     setDraft((current) => ({ ...current, ...partial }));
   };
 
@@ -172,7 +175,7 @@ export function PricingSection(props: Props) {
           <label htmlFor="pricing-model">
             {t("pricing.presetModel")}
           </label>
-          <select
+          <PrismSelect
             id="pricing-model"
             value={selectedModelValue}
             onChange={(event) => {
@@ -210,7 +213,7 @@ export function PricingSection(props: Props) {
                 {choice.status === "retired" ? ` · ${t("pricing.retiredTag")}` : ""}
               </option>
             ))}
-          </select>
+          </PrismSelect>
           {selectedRetired && (
             <span className={`${subduedTextCls} sm:text-right`}>{t("pricing.retiredNote")}</span>
           )}

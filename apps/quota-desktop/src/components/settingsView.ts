@@ -188,8 +188,11 @@ export function resolveTabOnOpen<T extends string>(open: boolean, initialTab: T,
  *  加页签时常漏同步，收敛为单一事实源。导航顺序见 SETTINGS_TAB_ORDER。 */
 export type SettingsTab = "general" | "update" | "network" | "data";
 
-/** 页签导航顺序（nav 按钮渲染序）：常规 → 更新 → 网络环境 → 数据管理。 */
-export const SETTINGS_TAB_ORDER: readonly SettingsTab[] = ["general", "update", "network", "data"];
+/** 外部直达页之外，设置内另有外观、提醒与桌面托盘。 */
+export type SettingsPage = SettingsTab | "appearance" | "alerts" | "tray";
+export const SETTINGS_TAB_ORDER: readonly SettingsPage[] = [
+  "general", "appearance", "alerts", "tray", "network", "data", "update",
+];
 
 /** 后台刷新周期的可选档位（分钟）：与后端 sanitize 收口区间（15..=360）
  * 一致；小于 60 分钟的档位以分钟文案呈现，更长档位以小时呈现（调用方

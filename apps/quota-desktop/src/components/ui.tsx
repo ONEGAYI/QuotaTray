@@ -221,7 +221,8 @@ function topDialog() {
 type DialogFrameProps = {
   title: string;
   description?: string;
-  onClose: () => void;
+  /** 返回 false 表示草稿正在确认或仍在提交，原窗口继续留在返回栈。 */
+  onClose: () => void | false;
   children: ReactNode;
   size?: "sm" | "md" | "lg";
   closeLabel?: string;
@@ -264,7 +265,11 @@ export function DialogFrame({
     const onPopState = (event: PopStateEvent) => {
       const nextDialogId =
         typeof event.state?.qtDialogId === "string" ? event.state.qtDialogId : null;
-      if (topDialog() === dialog && shouldCloseDialogOnPop(dialogId, nextDialogId)) onCloseRef.current();
+      if (topDialog() !== dialog || !shouldCloseDialogOnPop(dialogId, nextDialogId)) return;
+      if (onCloseRef.current() === false && dialog?.isConnected) {
+        // 在下一层确认框挂载前，补回被系统返回弹出的编辑层。
+        window.history.pushState({ ...previous, qtDialogId: dialogId }, "");
+      }
     };
     window.addEventListener("popstate", onPopState);
     return () => {

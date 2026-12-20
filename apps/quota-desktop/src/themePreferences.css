@@ -1,0 +1,52 @@
+/* 主题令牌在主窗与托盘首帧共同加载；保留峰谷、状态及多序列的独立语义。 */
+html:root[data-qt-palette] {
+  --qt-shell: var(--qt-paper);
+  --qt-shell-highlight: color-mix(in srgb, var(--qt-paper) 42%, white);
+  --qt-surface: color-mix(in srgb, var(--qt-paper) 19%, white);
+  --qt-surface-soft: color-mix(in srgb, var(--qt-paper) 60%, white);
+  --qt-surface-hover: color-mix(in srgb, var(--qt-jade) 9%, var(--qt-surface));
+  --qt-text: color-mix(in srgb, var(--qt-night) 92%, var(--qt-pine));
+  --qt-text-soft: color-mix(in srgb, var(--qt-night) 71%, var(--qt-paper));
+  --qt-text-faint: color-mix(in srgb, var(--qt-night) 64%, var(--qt-paper));
+  --qt-accent: var(--qt-ink);
+  --qt-accent-rgb: var(--qt-ink-rgb);
+  --qt-accent-strong: color-mix(in srgb, var(--qt-ink) 90%, var(--qt-night));
+  --qt-on-accent: white;
+  --qt-shadow: color-mix(in srgb, var(--qt-pine) 18%, transparent);
+  --qt-success: #096542;
+  --qt-warning: #93470a;
+  --qt-danger: #b22841;
+}
+
+:root.dark[data-qt-palette] {
+  --qt-shell: var(--qt-night);
+  --qt-shell-highlight: color-mix(in srgb, var(--qt-night) 86%, var(--qt-pine));
+  --qt-surface: color-mix(in srgb, var(--qt-night) 74%, var(--qt-pine));
+  --qt-surface-soft: color-mix(in srgb, var(--qt-night) 62%, var(--qt-pine));
+  --qt-surface-hover: color-mix(in srgb, var(--qt-mint) 11%, var(--qt-surface));
+  --qt-text: color-mix(in srgb, var(--qt-paper) 30%, white);
+  --qt-text-soft: color-mix(in srgb, var(--qt-paper) 82%, var(--qt-night));
+  --qt-text-faint: color-mix(in srgb, var(--qt-paper) 72%, var(--qt-night));
+  --qt-accent: color-mix(in srgb, var(--qt-mint) 70%, white);
+  --qt-accent-rgb: var(--qt-mint-rgb);
+  --qt-accent-strong: color-mix(in srgb, var(--qt-mint) 50%, white);
+  --qt-on-accent: var(--qt-night);
+  --qt-shadow: color-mix(in srgb, black 45%, transparent);
+  --qt-success: #80e2b4;
+  --qt-warning: #ffc578;
+  --qt-danger: #ff9eac;
+}
+
+html:root[data-qt-palette] {
+  --qt-border: color-mix(in srgb, var(--qt-text) 14%, transparent);
+  --qt-border-strong: color-mix(in srgb, var(--qt-text) 27%, transparent);
+  --qt-accent-soft: color-mix(in srgb, var(--qt-accent) 10%, var(--qt-surface));
+  --qt-success-soft: color-mix(in srgb, var(--qt-success) 9%, var(--qt-surface));
+  --qt-warning-soft: color-mix(in srgb, var(--qt-warning) 9%, var(--qt-surface));
+  --qt-danger-soft: color-mix(in srgb, var(--qt-danger) 9%, var(--qt-surface));
+  --qt-scrollbar-thumb: color-mix(in srgb, var(--qt-text) 20%, transparent);
+  --qt-scrollbar-thumb-hover: color-mix(in srgb, var(--qt-text) 30%, transparent);
+  --qt-chart-axis: color-mix(in srgb, var(--qt-text) 45%, var(--qt-surface));
+  --qt-chart-grid: color-mix(in srgb, var(--qt-text) 19%, var(--qt-surface));
+  --qt-chart-gap-stripe: color-mix(in srgb, var(--qt-text) 25%, var(--qt-surface));
+}

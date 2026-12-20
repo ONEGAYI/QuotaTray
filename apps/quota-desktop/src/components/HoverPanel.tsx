@@ -1,3 +1,4 @@
+import { PrismSelect } from "./PrismSelect";
 import { QueryClient, QueryClientProvider, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, ExternalLink, RefreshCw, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -46,6 +47,7 @@ import {
   type HoverRow,
   type ValidWindowItem,
 } from "./hoverPanelView";
+import { TrayPools } from "./TrayPools";
 import { BrandMark } from "./BrandMark";
 import { HoverPanelSkeleton, parseBootSurfaceHints } from "./Skeleton";
 import {
@@ -273,7 +275,7 @@ function TrayWindowHint({ anchor, text }: { anchor: WindowHintAnchor; text: stri
  *  与同行「剩余 N%」、圆环三口径一致。多窗口（≥2）时直接升级为单选组，
  *  有额度的窗口均可按 ID 点选。原选中项不可用时，唯一剩余项也能主动选中。 */
 function UsageWindows({
-  windows,
+  antigravity, windows,
   selectedWindow,
   hasPreference,
   isTarget,
@@ -284,6 +286,7 @@ function UsageWindows({
   unitsPerCircle,
   nowMs,
 }: {
+  antigravity: boolean;
   windows: ValidWindowItem[];
   selectedWindow: ValidWindowItem | null;
   hasPreference: boolean;
@@ -300,8 +303,10 @@ function UsageWindows({
   const [focused, setFocused] = useState<WindowHintAnchor | null>(null);
   const selectable = windows.length > 1 || (windows.length === 1 && hasPreference && !selectedWindow);
   const anchor = showHints ? hovered ?? focused : null;
-  const options = windows.map((window) => {
-    const usable = selectable && window.windowId != null && hoverRingView(window.item, unitsPerCircle, metric) != null;
+  const available = (window: ValidWindowItem) => hoverRingView(window.item, unitsPerCircle, metric) != null;
+  const renderWindows = (visible: ValidWindowItem[], labels?: Map<string,string>) => {
+  const options = visible.map((window) => {
+    const usable = selectable && window.windowId != null && available(window);
     const selected = selectable && selectedWindow === window;
     const saved = hasPreference && selected;
     const hint = usable ? t(hoverWindowHintKey(saved, isTarget))
@@ -335,7 +340,7 @@ function UsageWindows({
                 </span>
               )}
               <span className="qt-hover-usage-title">
-                {name || t("card.windowN", { n: index + 1 })}
+                {labels?.get(key) || name || t("card.windowN", { n: index + 1 })}
               </span>
             </span>
             <b>{dataSummary(item, lang, metric)}</b>
@@ -410,6 +415,10 @@ function UsageWindows({
       {selectable && anchor && hintText && <TrayWindowHint key={anchor.key} anchor={anchor} text={hintText} />}
     </section>
   );
+  };
+  return antigravity
+    ? <TrayPools {...{windows,selectedWindow,available,busy,onSelectWindow}}>{renderWindows}</TrayPools>
+    : renderWindows(windows);
 }
 
 /** 账户身份图标：预置平台用官方品牌图，模板/脚本按名称匹配或首字母；
@@ -499,7 +508,7 @@ function TargetRing({
         />
       </svg>
       {pulseKey > 0 && <span key={pulseKey} className="qt-hover-target-pulse" aria-hidden="true" />}
-      <span>{row.isTarget ? "on" : "off"}</span>
+      <span>{t(row.isTarget ? "hover.activeLabel" : "hover.pinLabel")}</span>
     </button>
   );
 }
@@ -1289,7 +1298,7 @@ function HoverPanelInner() {
 
                     <label className="qt-hover-model-row">
                       <span>{t("hover.model")}</span>
-                      <select
+                      <PrismSelect
                         className="qt-hover-model-select"
                         value={drawer.modelValue}
                         disabled={switchModel.isPending || drawer.choices.length === 0}
@@ -1313,7 +1322,7 @@ function HoverPanelInner() {
                             {choice.source === "custom" ? ` · ${t("pricing.libraryModel")}` : ""}
                           </option>
                         ))}
-                      </select>
+                      </PrismSelect>
                     </label>
 
                     <section className="qt-hover-hero">
@@ -1349,6 +1358,7 @@ function HoverPanelInner() {
 
                     <UsageWindows
                       key={displayedDrawerRow.id}
+                      antigravity={displayedDrawerRow.entry.kind.type === "native" && displayedDrawerRow.entry.kind.provider === "antigravity"}
                       windows={displayedDrawerRow.windows}
                       selectedWindow={displayedDrawerRow.selectedWindow}
                       hasPreference={Boolean(displayedDrawerRow.entry.tray_window)}
@@ -1381,17 +1391,17 @@ function HoverPanelInner() {
           <div className="qt-hover-selectors">
             <label>
               <span>{t("hover.account")}</span>
-              <select
+              <PrismSelect
                 value={entry.id}
                 disabled={switchTarget.isPending}
                 onChange={(event) => switchTarget.mutate(event.target.value)}
               >
                 {enabledProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
-              </select>
+              </PrismSelect>
             </label>
             <label>
               <span>{t("hover.model")}</span>
-              <select
+              <PrismSelect
                 value={modelValue}
                 disabled={switchModel.isPending || modelChoices.length === 0}
                 onChange={(event) =>
@@ -1411,7 +1421,7 @@ function HoverPanelInner() {
                     {choice.label}{choice.source === "custom" ? ` · ${t("pricing.libraryModel")}` : ""}
                   </option>
                 ))}
-              </select>
+              </PrismSelect>
             </label>
           </div>
 
@@ -1451,6 +1461,7 @@ function HoverPanelInner() {
               || (singleValidWindows.length === 1 && entry.tray_window && !singleSelected)
               || (!compact && singleValidWindows.some(({ item }) => remainingPercent(item) != null))) && (
               <UsageWindows
+                antigravity={nativeProviderId === "antigravity"}
                 windows={singleValidWindows}
                 selectedWindow={singleSelected}
                 hasPreference={Boolean(entry.tray_window)}

@@ -10,6 +10,8 @@ import {
   deriveProviderCardState,
   errorCopyText,
   groupUsageByPool,
+  homeWindows,
+  chosenHomeWindows,
   hasPooledWindowMeta,
   isValidConsoleUrlInput,
   primaryValue,
@@ -464,5 +466,24 @@ describe("Provider 卡片状态契约", () => {
         nowMs: NOW,
       }),
     ).toMatchObject({ kind: "invalid", errorMessage: "额度窗口已停用", data: [] });
+  });
+});
+
+describe("总览双窗身份", () => {
+  const items = ["weekly", "weekly", "monthly"].map((plan_name, index) =>
+    ({ index, data: { plan_name, unit: "%" } }));
+
+  it("同名窗口以适配器稳定 ID 区分；刷新重排和改名保持所选左右顺序", () => {
+    const first = homeWindows(items, ["one", "two", "three"]);
+    const changed = homeWindows(items, ["three", "one", "two"]);
+    expect(chosenHomeWindows(changed, [first[1].key, first[0].key]).map(w => w.index)).toEqual([2, 1]);
+  });
+
+  it("丢弃临时 ID，窗口缩减时优先保留仍可匹配的右侧，不重复或覆盖原选择", () => {
+    const first = homeWindows(items, items.map(w => "tray:snapshot:old:" + w.index));
+    const changed = homeWindows(items.slice(0, 2), ["tray:snapshot:new:0", "tray:snapshot:new:1"]);
+    const pins = [first[2].key, first[0].key];
+    expect(chosenHomeWindows(changed, pins).map(w => w.index)).toEqual([1, 0]);
+    expect(chosenHomeWindows(first, pins).map(w => w.index)).toEqual([2, 0]);
   });
 });

@@ -10,6 +10,8 @@ import { PortableInitGate } from "./components/PortableInitGate";
 import { AccountCardsSkeleton, MainWindowSkeleton, parseBootSurfaceHints, PanelPage, type PanelReveals, UsageChartSkeleton } from "./components/Skeleton";
 import { MainPanelTabs } from "./components/MainPanelTabs";
 import { MobileBottomNavigation, MobileTopBar } from "./components/MobileChrome";
+import { FirstRun } from "./components/FirstRun";
+import { HomeDeck } from "./components/HomeDeck";
 import { ProviderCard } from "./components/ProviderCard";
 import { DesktopQuotas, useWebDav } from "./components/DesktopQuotas";
 import type { SettingsTab } from "./components/settingsView";
@@ -118,6 +120,8 @@ function AppInner({ platform, initialTab, reveals }: {
   // 每次打开都递增：新增与编辑共用，取消后重开不残留上次中间态
   // （含 key 输入框——残留会导致"只想改名"的保存把放弃的 key 一并写入）
   const [dialogSeq, setDialogSeq] = useState(0);
+  const editGuard = useRef<(() => void | false) | null>(null);
+  const [startAction, setStartAction] = useState<"pair" | "import">();
   const [settingsOpen, setSettingsOpen] = useState(false);
   // 设置页初始页签：消息卡片「查看更新」等入口需要直达特定页，
   // 每次打开消费一次（关闭后重置回默认 general）
@@ -131,8 +135,10 @@ function AppInner({ platform, initialTab, reveals }: {
     runtime.mobile ? "accounts" : initialTab,
     initialMainPanelState,
   );
-  const selectPanel = (panel: MainPanel) => {
+  const [trend, setTrend] = useState<string>();
+  const selectPanel = (panel: MainPanel, id?: string) => {
     if (panel === mainPanel.target) return;
+    if (panel === "usage") setTrend(id);
     dispatchMainPanel({ type: "select", panel });
     if (!runtime.mobile) void api.setMainWindowTab(panel).catch((e) => console.warn("记录主窗口页签失败：", e));
   };
@@ -216,7 +222,7 @@ function AppInner({ platform, initialTab, reveals }: {
   const dialogError = (feedback: ReactNode) => <DialogBody>{feedback}</DialogBody>;
   const closeEdit = () => setEditOpen(false);
   const closeAvatar = () => setAvatarTarget(null);
-  const closeSettings = () => { setSettingsOpen(false); setSettingsTab("general"); };
+  const closeSettings = () => { setStartAction(undefined); setSettingsOpen(false); setSettingsTab("general"); };
 
   return (
     <div className={`qt-app-shell ${runtime.mobile ? "is-mobile" : "is-desktop"}`}>
@@ -245,23 +251,15 @@ function AppInner({ platform, initialTab, reveals }: {
       )}
 
       <main className="qt-main-content">
-        {!(runtime.mobile && mainPanel.visible === "accounts" && (desktopQuotas.data?.enabled || desktopQuotas.isPending)) && <header className="qt-page-heading">
-          <div>
-            {!runtime.bottomNavigation && (
-              <MainPanelTabs
-                selected={mainPanel.target}
-                accountsLabel={t("app.accounts")}
-                usageLabel={t("app.usageStats")}
-                ariaLabel={t("app.viewTabs")}
-                onSelect={selectPanel}
-              />
-            )}
-            <p>
-              <span className="qt-page-status-dot" />
-              {t("app.accountCount", { count: providers.data?.length ?? 0 })}
-            </p>
-          </div>
-          {!runtime.mobile && <div className="qt-page-actions">
+        {!runtime.mobile && <header className="qt-page-heading">
+          <MainPanelTabs
+            selected={mainPanel.target}
+            accountsLabel={t("app.accounts")}
+            usageLabel={t("app.usageStats")}
+            ariaLabel={t("app.viewTabs")}
+            onSelect={selectPanel}
+          />
+          <div className="qt-page-actions">
             <Button icon={SettingsIcon} onClick={() => setSettingsOpen(true)}>
               {t("app.settings")}
             </Button>
@@ -272,7 +270,7 @@ function AppInner({ platform, initialTab, reveals }: {
             >
               {t("app.addAccount")}
             </Button>
-          </div>}
+          </div>
         </header>}
 
         <div
@@ -289,7 +287,10 @@ function AppInner({ platform, initialTab, reveals }: {
           {/* 切页保留卡片展开状态；Android 卡片同时持有前台轮询。 */}
           <PanelPage panel="accounts" reveals={reveals} loading={loadingAccounts} visible={mainPanel.visible === "accounts"}>
             {loadingAccounts && (
-              <div role="status" aria-label={t("app.loading")} aria-busy="true"><AccountCardsSkeleton /></div>
+              <div role="status" aria-label={t("app.loading")} aria-busy="true">
+                {waitingForSamples && <p>{t("app.accountCount", { count: providers.data?.length ?? 0 })}</p>}
+                <AccountCardsSkeleton />
+              </div>
             )}
             {reorderFailed && <p className="qt-inline-error" role="alert">{t("app.reorderFailed")}</p>}
             {providers.isError && (
@@ -298,49 +299,51 @@ function AppInner({ platform, initialTab, reveals }: {
               </p>
             )}
             {runtime.mobile && <DesktopQuotas localCount={providers.data?.length ?? 0} />}
-            {!(runtime.mobile && desktopQuotas.data?.enabled) && providers.data != null && providers.data.length === 0 && (
-              <div className="qt-empty-state">
-                <p>{t("app.emptyTitle")}</p>
-                <span>{t("app.emptyHint")}</span>
-              </div>
+            {!loadingAccounts && !providers.isError && !(runtime.mobile && (desktopQuotas.data?.enabled || desktopQuotas.isPending)) && providers.data?.length === 0 && (
+              <FirstRun mobile={runtime.mobile} onAdd={openAdd} onSettings={() => {
+                setStartAction(runtime.mobile ? "pair" : "import");
+                openSettingsAt(runtime.mobile ? "network" : "data");
+              }} />
             )}
-            <div
-              ref={listRef}
-              className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
-            >
-              {!waitingForSamples && (inOrder(displayed, dragSort.settlingOrder) ?? []).map((entry) => {
-                const nativeProviderId =
-                  entry.kind.type === "native" ? entry.kind.provider : undefined;
-                return (
-                  <ProviderCard
-                    key={entry.id}
-                    entry={entry}
-                    intervalMinutes={intervalMinutes}
-                    backendPolling={runtime.backendPolling}
-                    outcome={states.data?.[entry.id]}
-                    backendFetching={querying.has(entry.id)}
-                    thresholdPercent={threshold}
-                    snapshot={!runtime.backendPolling || states.data == null ? snapshots.data?.[entry.id] : undefined}
-                    nativeMeta={
-                      nativeProviderId
-                        ? nativeMetas.data?.find((meta) => meta.id === nativeProviderId)
-                        : undefined
-                    }
-                    consoleLink={runtime.consoleLink}
-                    mobile={runtime.mobile}
-                    onEdit={handleEdit}
-                    onEditAvatar={handleEditAvatar}
-                    dragHandleProps={dragSort.handleProps(entry.id)}
-                    dragShift={
-                      dragSort.active && entry.id !== dragSort.dragId
-                        ? dragSort.shifts[entry.id] ?? 0
-                        : undefined
-                    }
-                    isDragSource={entry.id === dragSort.dragId}
-                  />
-                );
-              })}
-            </div>
+            <HomeDeck entries={waitingForSamples ? [] : displayed ?? []} onUsage={id => selectPanel("usage", id)}>
+              <div
+                ref={listRef}
+                className={`qt-provider-list${dragSort.active ? " is-drag-active" : ""}`}
+              >
+                {!waitingForSamples && (inOrder(displayed, dragSort.settlingOrder) ?? []).map((entry) => {
+                  const nativeProviderId =
+                    entry.kind.type === "native" ? entry.kind.provider : undefined;
+                  return (
+                    <ProviderCard
+                      key={entry.id}
+                      entry={entry}
+                      intervalMinutes={intervalMinutes}
+                      backendPolling={runtime.backendPolling}
+                      outcome={states.data?.[entry.id]}
+                      backendFetching={querying.has(entry.id)}
+                      thresholdPercent={threshold}
+                      snapshot={!runtime.backendPolling || states.data == null ? snapshots.data?.[entry.id] : undefined}
+                      nativeMeta={
+                        nativeProviderId
+                          ? nativeMetas.data?.find((meta) => meta.id === nativeProviderId)
+                          : undefined
+                      }
+                      consoleLink={runtime.consoleLink}
+                      mobile={runtime.mobile}
+                      onEdit={handleEdit}
+                      onEditAvatar={handleEditAvatar}
+                      dragHandleProps={dragSort.handleProps(entry.id)}
+                      dragShift={
+                        dragSort.active && entry.id !== dragSort.dragId
+                          ? dragSort.shifts[entry.id] ?? 0
+                          : undefined
+                      }
+                      isDragSource={entry.id === dragSort.dragId}
+                    />
+                  );
+                })}
+              </div>
+            </HomeDeck>
           </PanelPage>
           {mainPanel.visible === "usage" && (runtime.mobile || isPageVisible) && (
             <Suspense fallback={<PanelPage panel="usage" reveals={reveals} loading>
@@ -348,6 +351,8 @@ function AppInner({ platform, initialTab, reveals }: {
             </PanelPage>}>
               <PanelPage panel="usage" reveals={reveals}>
                 <UsageStatsPage
+                  initialProviderId={trend}
+                  onAddProvider={openAdd}
                   providers={providers.data ?? []}
                   providersLoading={providers.isLoading}
                   providersError={providers.error}
@@ -371,11 +376,11 @@ function AppInner({ platform, initialTab, reveals }: {
 
       {editOpen && (
         <DialogFrame key={`${editing?.id ?? "new"}-${dialogSeq}`} title={editing ? t("edit.titleEdit") : t("edit.titleAdd")}
-          description={editing?.name ?? t("edit.descriptionAdd")} onClose={closeEdit} closeLabel={t("titlebar.close")}
+          description={editing?.name ?? t("edit.descriptionAdd")} onClose={() => editGuard.current ? editGuard.current() : closeEdit()} closeLabel={t("titlebar.close")}
           size="lg" className="qt-dialog-edit">
           <Suspense fallback={loadingDialog}>
             <EditDialog chunkErrorFrame={dialogError} open initial={editing} usageCurrency={editingCurrency}
-              mobile={runtime.mobile} onClose={closeEdit} />
+              mobile={runtime.mobile} closeGuard={editGuard} onClose={closeEdit} />
           </Suspense>
         </DialogFrame>
       )}
@@ -393,7 +398,7 @@ function AppInner({ platform, initialTab, reveals }: {
         <DialogFrame title={t("settings.title")} description={t("settings.description")} onClose={closeSettings}
           closeLabel={t("titlebar.close")} className="qt-dialog-settings">
           <Suspense fallback={loadingDialog}>
-            <SettingsDialog chunkErrorFrame={dialogError} open mobile={runtime.mobile} onClose={closeSettings} initialTab={settingsTab} />
+            <SettingsDialog chunkErrorFrame={dialogError} open mobile={runtime.mobile} onClose={closeSettings} initialTab={settingsTab} initialAction={startAction} />
           </Suspense>
         </DialogFrame>
       )}

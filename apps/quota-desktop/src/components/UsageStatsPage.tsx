@@ -1,14 +1,16 @@
-import { Focus, LocateFixed, Maximize2, MousePointer2, Plus, RotateCcw, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChartSpline, Check, ChevronRight, Clock, Info, Layers, LocateFixed, Minus, Plus, RotateCcw, Ruler, Trash2, X, ZoomIn } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type WheelEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import "../usage.css";
+import { ProviderAvatar } from "./ProviderAvatar";
 import { api } from "../api";
 import { markerNetText, markerRateText, markerSpanText, markerUnobservedText } from "../display";
 import { useLang } from "../i18n";
 import { useHistories, useProviderStates, useSettings } from "../queries";
 import type { ProviderEntry, QueryOutcome, Settings, UsageComparisonSeries } from "../types";
 import { UsageComparisonDialog, type UsageComparisonCandidate } from "./UsageComparisonDialog";
-import { detailComparisonIds, initialUsageComparisons, partitionCompatibleUsageScopes, removeUsageComparison, resolveUsageComparisonMetrics, shouldShowFocusedGap, usageComparisonId, usageTooltipDock } from "./usageComparisonView";
-import { Button, DialogShell, SegmentedControl, Tooltip } from "./ui";
+import { initialUsageComparisons, partitionCompatibleUsageScopes, removeUsageComparison, resolveUsageComparisonMetrics, shouldShowFocusedGap, usageComparisonId, usageTooltipDock } from "./usageComparisonView";
+import { Button, DialogShell, IconButton, SegmentedControl, Tooltip } from "./ui";
 import { addUsageMarker, advanceUsageViewDomain, buildHistorySeries, buildLineGeometry, isolatedUsageSamples, moveUsageMarker, nearestUsageSample, niceAbsoluteScale, pressUsageMarkerToggle, shouldZoomUsageChart, snapUsageMarkerTimestamp, splitUsageSeries, usageMarkerBurnRate, usageMarkerNet, usageMarkerNetBreakdown, usageMarkerPeakBurn, USAGE_MARKER_LIMIT, USAGE_RANGES, usageSmoothingRadius, type HistorySeries, type UsageDomain, type UsageNetBreakdown, type UsageRange, type UsageSample } from "./usageChartView";
 import { createLegendHoverController, focusPlatformInfo, legendTriggerVisible, buildLegendItems, pressLegendRemove, toggleSeriesFocus, type LegendHoverController, type LegendItem } from "./usageLegendView";
 
@@ -23,7 +25,7 @@ interface UsageScope extends HistorySeries {
 
 interface CursorState { timestamp: number; x: number; dock: "top" | "bottom"; }
 interface MarkerDragState { pointerId: number; timestamp: number; list: number[]; dirty: boolean; }
-interface Props { providers: ProviderEntry[]; providersLoading: boolean; providersError?: unknown; mobile?: boolean; }
+interface Props { providers: ProviderEntry[]; providersLoading: boolean; providersError?: unknown; mobile?: boolean; onAddProvider?: () => void; initialProviderId?: string; }
 
 const HISTORY_FETCH_SPAN_MS = Math.max(...Object.values(USAGE_RANGES).map((item) => item.spanMs));
 const SERIES_COLORS = ["var(--qt-series-1)", "var(--qt-series-2)", "var(--qt-series-3)", "var(--qt-series-4)"];
@@ -153,10 +155,6 @@ function disambiguateAntigravityWindows(candidates: UsageComparisonCandidate[]):
   }));
 }
 
-function formatNumber(value: number, metric: HistorySeries["metric"]): string {
-  return metric === "percent" ? `${Math.round(value)}%` : value.toLocaleString(undefined, { maximumFractionDigits: 1 });
-}
-
 function formatAxisNumber(value: number): string {
   if (Math.abs(value) >= 1_000) return `${Math.round(value / 1_000)}k`;
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
@@ -173,8 +171,11 @@ function clampDomain(min: number, max: number, totalMin: number, totalMax: numbe
   return [min, max];
 }
 
-export function UsageStatsPage({ providers, providersLoading, providersError, mobile = false }: Props) {
+export function UsageStatsPage({ providers, providersLoading, providersError, mobile = false, onAddProvider, initialProviderId }: Props) {
   const { lang, t } = useLang();
+  const zh = lang === "zh";
+  const managerTitle = zh ? "组合管理" : "Manage series";
+  const allTitle = zh ? "全部对比" : "Compare all";
   const qc = useQueryClient();
   const settings = useSettings();
   const providerStates = useProviderStates();
@@ -184,16 +185,24 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   );
   const providerIds = useMemo(() => providers.map((provider) => provider.id), [providers]);
   const histories = useHistories(providerIds, HISTORY_FETCH_SPAN_MS);
+  // useQueries 的外层数组每次渲染都变化。只在实际点集变化时重新分桶；
+  // 移动鼠标/拖线不能对所有账户的七天历史逐帧排序。
+  const [historyData, setHistoryData] = useState(() => histories.map((query) => query.data));
+  if (historyData.length !== histories.length || histories.some((query, index) => historyData[index] !== query.data)) {
+    setHistoryData(histories.map((query) => query.data));
+  }
   const [rangeNow, setRangeNow] = useState(() => Date.now());
   const [range, setRange] = useState<UsageRange>("7d");
   const [viewDomain, setViewDomain] = useState<UsageDomain>(() => [rangeNow - USAGE_RANGES["7d"].spanMs, rangeNow]);
   const [cursor, setCursor] = useState<CursorState | null>(null);
-  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const [entryId, setEntryId] = useState(initialProviderId);
+  useEffect(() => setEntryId(initialProviderId), [initialProviderId]);
+  const [selectedFocus, setSelectedFocus] = useState<string | null>(null);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
   const [armedRemoveId, setArmedRemoveId] = useState<string | null>(null);
   const [legendError, setLegendError] = useState<string | null>(null);
-  const [removePending, setRemovePending] = useState(false);
+  const [selectionPending, setSelectionPending] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   // 触屏双指窗口期：拖动以起始快照为基线落盘，期间必须封住其余定位线写入口
   // （垃圾桶清空/按钮清空/第二指放置），否则松手落盘会把刚清空的线整字段写回
@@ -202,6 +211,10 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   const [markersOverride, setMarkersOverride] = useState<number[] | null>(null);
   // 净消耗分解展开态：桌面悬停/键盘聚焦（宽限收起）、Android 点击 disclosure 共用
   const [netDetailOpen, setNetDetailOpen] = useState(false);
+  const [markerError, setMarkerError] = useState(false);
+  const [chartSize, setChartSize] = useState({ width: mobile ? 320 : 720, height: 260 });
+  const [plot, setPlot] = useState<HTMLDivElement | null>(null);
+  const legendRef = useRef<HTMLDivElement>(null);
   const netDetailId = useId();
   const svgRef = useRef<SVGSVGElement>(null);
   const previousTotalRef = useRef<UsageDomain>(viewDomain);
@@ -210,15 +223,22 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   const markerDragRef = useRef<MarkerDragState | null>(null);
   const rangeConfig = USAGE_RANGES[range];
   const totalDomain = useMemo<UsageDomain>(() => [rangeNow - rangeConfig.spanMs, rangeNow], [rangeNow, rangeConfig.spanMs]);
-  const chart = mobile ? { width: 360, height: 300, left: 42, right: 326, top: 28, bottom: 258 } : { width: 840, height: 410, left: 74, right: 766, top: 42, bottom: 338 };
-  const plotWidth = chart.right - chart.left;
-  const plotHeight = chart.bottom - chart.top;
+  useEffect(() => {
+    if (!plot || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([{ contentRect }]) => {
+      if (contentRect.width && contentRect.height) {
+        setChartSize({ width: contentRect.width, height: contentRect.height });
+      }
+    });
+    observer.observe(plot);
+    return () => observer.disconnect();
+  }, [plot]);
 
   useEffect(() => { const timer = window.setInterval(() => setRangeNow(Date.now()), 60_000); return () => window.clearInterval(timer); }, []);
   useEffect(() => {
-    const newest = histories.flatMap((query) => query.data ?? []).reduce((max, point) => Math.max(max, point.sampled_at), 0);
+    const newest = historyData.flatMap((points) => points ?? []).reduce((max, point) => Math.max(max, point.sampled_at), 0);
     if (newest > rangeNow) setRangeNow(newest);
-  }, [histories, rangeNow]);
+  }, [historyData, rangeNow]);
   useEffect(() => {
     const previous = previousTotalRef.current;
     if (previous[0] !== totalDomain[0] || previous[1] !== totalDomain[1]) {
@@ -228,15 +248,16 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   }, [totalDomain]);
 
   const candidates = useMemo<UsageComparisonCandidate[]>(() => providers.flatMap((provider, providerIndex) => {
-    const points = histories[providerIndex]?.data ?? [];
+    const points = historyData[providerIndex] ?? [];
     const providerCandidates = buildHistorySeries(points, USAGE_RANGES["7d"].bucketMs).map((series, index) => ({
       id: usageComparisonId(provider.id, series.windowKey, series.metric), providerId: provider.id, providerName: provider.name,
+      provider, latest: series.samples[series.samples.length - 1]?.value, quantity: series.quantity,
       windowKey: series.windowKey, windowName: resolveHistoryWindowName(provider.id, series.windowKey, index, lang, snapshotWindowLabels), metric: series.metric, unit: series.unit,
     }));
     return provider.kind.type === "native" && provider.kind.provider === "antigravity"
       ? disambiguateAntigravityWindows(providerCandidates)
       : providerCandidates;
-  }), [histories, lang, providers, snapshotWindowLabels]);
+  }), [historyData, lang, providers, snapshotWindowLabels]);
 
   const storedSelection = settings.data?.usage_comparison_series;
   const effectiveSelection = useMemo<UsageComparisonSeries[]>(() => {
@@ -249,61 +270,83 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     );
   }, [candidates, storedSelection]);
   const saveSelection = useCallback(async (next: UsageComparisonSeries[]) => {
-    await api.patchSettings({ usage_comparison_series: next });
-    qc.setQueryData<Settings | undefined>(["settings"], (current) => current ? { ...current, usage_comparison_series: next } : current);
-  }, [qc]);
-  const markers = markersOverride ?? settings.data?.usage_marker_lines ?? [];
-  const saveMarkers = useCallback(async (next: number[]) => {
-    setMarkersOverride(next);
+    setSelectionPending(true);
     try {
-      await api.patchSettings({ usage_marker_lines: next });
-      qc.setQueryData<Settings | undefined>(["settings"], (current) => current ? { ...current, usage_marker_lines: next } : current);
-    } catch {
-      // 写盘失败回退到已存值（磁盘未变、settings 缓存未动）；仅当期间没有
-      // 新的本地修改才回退，避免晚到的失败抹掉后续已生效的放置
-      setMarkersOverride((current) => current === next ? null : current);
+      await api.patchSettings({ usage_comparison_series: next });
+      qc.setQueryData<Settings | undefined>(["settings"], (current) => current ? { ...current, usage_comparison_series: next } : current);
+    } finally {
+      setSelectionPending(false);
     }
   }, [qc]);
-  // 收起聚焦浮层并复位 armed 删除态与陈旧错误：桌面经悬停宽限到期/失焦/Esc 触发（触发钮
-  // 的键盘 Enter/Space 也走 toggle 收起），移动端经再次点击药丸或模态遮罩/返回键
-  const legendHoverRef = useRef<LegendHoverController | null>(null);
-  const closeLegend = useCallback(() => { legendHoverRef.current?.cancelClose(); setLegendOpen(false); setArmedRemoveId(null); setLegendError(null); }, []);
-  // 打开浮层统一入口：显式打开意图应作废挂起的宽限收起——否则鼠标移出后的
-  // 240ms 内经键盘 Tab/Enter 展开的浮层会被旧倒计时误关
-  const openLegend = useCallback(() => { legendHoverRef.current?.cancelClose(); setLegendOpen(true); }, []);
-  // 悬停收起宽限：移出触发区不立即收起，给鼠标穿越触发钮与浮层之间空隙留时间；
-  // 宽限内回到区域（含浮层本体）即取消。控制器随 effect 创建/销毁成对——
-  // StrictMode 开发模式会演练"挂载→卸载→重挂"，渲染期建一次的实例会被演练
-  // 卸载的 cleanup 永久 dispose 且不再重建，宽限收起从此失效（浮层关不上）
+  const markers = markersOverride ?? settings.data?.usage_marker_lines ?? [];
+  // 按操作顺序写盘，不让慢到的旧结果覆盖后续拖动；失败时回退最后一次成功值。
+  const writes = useRef(Promise.resolve());
+  const saveMarkers = useCallback((next: number[]) => {
+    setMarkersOverride(next);
+    setMarkerError(false);
+    writes.current = writes.current.then(async () => {
+      try {
+        await api.patchSettings({ usage_marker_lines: next });
+        qc.setQueryData<Settings | undefined>(["settings"], (current) => current ? { ...current, usage_marker_lines: next } : current);
+        setMarkerError(false);
+      } catch {
+        setMarkerError(true);
+        setMarkerMode(false);
+      }
+      setMarkersOverride((current) => current === next ? null : current);
+    });
+  }, [qc]);
+  const closeLegend = useCallback(() => {
+    setLegendOpen(false);
+    setArmedRemoveId(null);
+    setLegendError(null);
+  }, []);
   useEffect(() => {
-    const controller = createLegendHoverController(closeLegend);
-    legendHoverRef.current = controller;
-    return () => { controller.dispose(); legendHoverRef.current = null; };
-  }, [closeLegend]);
+    if (mobile || !legendOpen) return;
+    const onDocMouseDown = (event: MouseEvent) => {
+      if (!legendRef.current?.contains(event.target as Node)) closeLegend();
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [closeLegend, legendOpen, mobile]);
   // 净消耗分解浮层（桌面）：悬停宽限收起复用聚焦浮层同款控制器——鼠标穿越
   // 净消耗文本与上方分解卡片之间的空隙时先挂起 240ms，回到任一侧即取消；
   // Android 不绑定悬停（分解走点击 disclosure），控制器实例无害空转
   const netDetailHoverRef = useRef<LegendHoverController | null>(null);
-  const closeNetDetail = useCallback(() => { netDetailHoverRef.current?.cancelClose(); setNetDetailOpen(false); }, []);
+  const netPinned = useRef(false);
+  const closeNetDetail = useCallback(() => {
+    netDetailHoverRef.current?.cancelClose();
+    netPinned.current = false;
+    setNetDetailOpen(false);
+  }, []);
   const openNetDetail = useCallback(() => { netDetailHoverRef.current?.cancelClose(); setNetDetailOpen(true); }, []);
   useEffect(() => {
-    const controller = createLegendHoverController(closeNetDetail);
+    const controller = createLegendHoverController(() => {
+      if (!netPinned.current) closeNetDetail();
+    });
     netDetailHoverRef.current = controller;
     return () => { controller.dispose(); netDetailHoverRef.current = null; };
   }, [closeNetDetail]);
+  const toggleNetDetail = () => {
+    if (netPinned.current) closeNetDetail();
+    else {
+      netPinned.current = true;
+      openNetDetail();
+    }
+  };
   // 单一 Esc 监听按层级收起：先收净消耗分解，再收读数 popover，最后退定位线模式，
   // 避免一次按键双退出
   useEffect(() => {
     if (!markerMode && !legendOpen && !netDetailOpen) return;
     const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.defaultPrevented || event.key !== "Escape" || addDialogOpen) return;
       if (netDetailOpen) closeNetDetail();
-      else if (legendOpen) closeLegend();
+      else if (legendOpen) { closeLegend(); legendRef.current?.querySelector("button")?.focus(); }
       else setMarkerMode(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [closeLegend, closeNetDetail, legendOpen, markerMode, netDetailOpen]);
+  }, [addDialogOpen, closeLegend, closeNetDetail, legendOpen, markerMode, netDetailOpen]);
   useEffect(() => {
     if (settings.data?.usage_comparison_series !== null) {
       autoInitRef.current = false;
@@ -311,15 +354,17 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     }
     if (candidates.length === 0 || autoInitRef.current) return;
     autoInitRef.current = true;
-    void saveSelection([{ provider_id: candidates[0].providerId, window_key: candidates[0].windowKey, metric: candidates[0].metric, color_slot: 0 }]).catch(() => { autoInitRef.current = false; });
-  }, [candidates, saveSelection, settings.data?.usage_comparison_series]);
+    // 配置仍为 null 时仅保留内存默认值，避免失败后循环写入。
+    void saveSelection([{ provider_id: candidates[0].providerId, window_key: candidates[0].windowKey, metric: candidates[0].metric, color_slot: 0 }])
+      .catch((err) => setLegendError(t("usage.saveFailed", { msg: String(err) })));
+  }, [candidates, saveSelection, settings.data?.usage_comparison_series, t]);
 
   const scopePartition = useMemo(() => {
-    const builtScopes = effectiveSelection.flatMap((selection) => {
+    const buildScope = (selection: UsageComparisonSeries): UsageScope[] => {
       const providerIndex = providers.findIndex((provider) => provider.id === selection.provider_id);
       if (providerIndex < 0) return [];
       const provider = providers[providerIndex];
-      const points = (histories[providerIndex]?.data ?? []).filter((point) => point.sampled_at >= totalDomain[0] && point.sampled_at <= totalDomain[1]);
+      const points = (historyData[providerIndex] ?? []).filter((point) => point.sampled_at >= totalDomain[0] && point.sampled_at <= totalDomain[1]);
       const built = buildHistorySeries(points, rangeConfig.bucketMs);
       // 度量维度参与匹配（issue #143 双产）：同窗口的金额与百分比是两条
       // 独立曲线，selection 各自锚定自己度量的那条
@@ -328,11 +373,31 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
       const series = built[seriesIndex];
       const stableName = candidates.find((candidate) => candidate.id === usageComparisonId(provider.id, series.windowKey, series.metric))?.windowName;
       return [{ ...series, id: usageComparisonId(provider.id, series.windowKey, series.metric), providerId: provider.id, providerName: provider.name, name: stableName ?? resolveHistoryWindowName(provider.id, series.windowKey, seriesIndex, lang, snapshotWindowLabels), colorSlot: selection.color_slot, bucketMs: rangeConfig.bucketMs }];
-    });
-    return partitionCompatibleUsageScopes(builtScopes);
-  }, [candidates, effectiveSelection, histories, lang, providers, rangeConfig.bucketMs, snapshotWindowLabels, totalDomain]);
-  const scopes: UsageScope[] = scopePartition.visible;
-  useEffect(() => { if (focusedId && !scopes.some((scope) => scope.id === focusedId)) setFocusedId(null); }, [focusedId, scopes]);
+    };
+    const partition = partitionCompatibleUsageScopes(effectiveSelection.flatMap(buildScope));
+    // 账户页直达优先使用已有组合；临时曲线不占用四个已存色槽，也不参与组合编辑。
+    const entry = candidates.find((item) => item.providerId === entryId);
+    const direct = partition.visible.find((scope) => scope.providerId === entryId)
+      ?? (entry ? buildScope({ provider_id: entry.providerId, window_key: entry.windowKey, metric: entry.metric, color_slot: 0 })[0] : null);
+    return { ...partition, direct };
+  }, [candidates, effectiveSelection, entryId, historyData, lang, providers, rangeConfig.bucketMs, snapshotWindowLabels, totalDomain]);
+  const scopes = scopePartition.visible;
+  const focusedScope = entryId ? scopePartition.direct : scopes.find((scope) => scope.id === selectedFocus);
+  const focusedId = focusedScope?.id ?? null;
+  const detailScopes = useMemo(() => focusedScope ? [focusedScope] : entryId ? [] : scopes, [entryId, focusedScope, scopes]);
+  useEffect(() => {
+    if (selectedFocus && !focusedId) setSelectedFocus(null);
+    closeNetDetail();
+  }, [selectedFocus, focusedId, closeNetDetail]);
+  const focus = (id: string | null) => {
+    if (legendOpen && !mobile) legendRef.current?.querySelector("button")?.focus();
+    setEntryId(undefined);
+    setSelectedFocus(id);
+    setCursor(null);
+    setMarkerMode(false);
+    closeNetDetail();
+    closeLegend();
+  };
   const legendItems = useMemo(() => buildLegendItems(
     effectiveSelection,
     new Set(scopes.map((scope) => scope.id)),
@@ -342,53 +407,60 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   useEffect(() => {
     if (legendOpen && legendItems.length === 0) closeLegend();
   }, [closeLegend, legendItems.length, legendOpen]);
-  // 卡头药丸内嵌平台的显示取数：聚焦名 + 最新值，未聚焦展示「无聚焦组合」
-  const focusPlatform = useMemo(() => focusPlatformInfo(focusedId, legendItems, scopes), [focusedId, legendItems, scopes]);
-  // 行尾删除两段确认：首击进入 armed（图标变垃圾桶），再击才落盘；保存在途时禁用删除钮，
-  // 防止连删用陈旧闭包数据把刚删的组合写回
+  const focusPlatform = focusPlatformInfo(focusedId, legendItems, scopes);
+  const updateSelection = (next: UsageComparisonSeries[]) => {
+    setLegendError(null);
+    setArmedRemoveId(null);
+    void saveSelection(next).catch((err) => setLegendError(t("usage.saveFailed", { msg: String(err) })));
+  };
+  const moveScope = (index: number, offset: number) => {
+    const next = [...effectiveSelection];
+    const target = index + offset;
+    if (!next[target] || selectionPending) return;
+    [next[index], next[target]] = [next[target], next[index]];
+    updateSelection(next);
+  };
   const removeScope = (item: LegendItem) => {
     const outcome = pressLegendRemove(armedRemoveId, item.id);
     if (outcome.kind === "armed") { setArmedRemoveId(outcome.id); return; }
-    setArmedRemoveId(null);
-    setLegendError(null);
-    setRemovePending(true);
-    void saveSelection(removeUsageComparison(effectiveSelection, item.providerId, item.windowKey, item.metric)).catch((err) => { setLegendError(t("usage.saveFailed", { msg: String(err) })); }).finally(() => setRemovePending(false));
+    if (entryId && focusedId === item.id) setEntryId(undefined);
+    updateSelection(removeUsageComparison(effectiveSelection, item.providerId, item.windowKey, item.metric));
   };
 
-  const absoluteScale = niceAbsoluteScale(scopes.filter((scope) => scope.metric === "absolute").flatMap((scope) => scope.samples.map((sample) => sample.value)));
-  const percentPresent = scopes.some((scope) => scope.metric === "percent");
-  const absolutePresent = scopes.some((scope) => scope.metric === "absolute");
+  const absoluteScale = niceAbsoluteScale(detailScopes.filter((scope) => scope.metric === "absolute").flatMap((scope) => scope.samples.map((sample) => sample.value)));
+  const percentPresent = detailScopes.some((scope) => scope.metric === "percent");
+  const absolutePresent = detailScopes.some((scope) => scope.metric === "absolute");
+  const chart = { ...chartSize, left: absolutePresent ? 50 : 24, right: chartSize.width - (percentPresent ? 46 : 24), top: 39, bottom: chartSize.height - 31 };
+  const plotWidth = Math.max(1, chart.right - chart.left);
+  const plotHeight = chart.bottom - chart.top;
   const xOf = (timestamp: number) => chart.left + ((timestamp - viewDomain[0]) / (viewDomain[1] - viewDomain[0])) * plotWidth;
   const yOf = (scope: UsageScope, value: number) => chart.bottom - (value / (scope.metric === "percent" ? 100 : absoluteScale.max)) * plotHeight;
-  const xTickCount = mobile ? 3 : 7;
+  const xTickCount = Math.max(2, Math.min(7, Math.floor(plotWidth / 112)));
   const xTicks = Array.from({ length: xTickCount }, (_, index) => viewDomain[0] + ((viewDomain[1] - viewDomain[0]) * index) / (xTickCount - 1));
   const yTicks = [0, 25, 50, 75, 100];
-  const detailIds = detailComparisonIds(scopes.map((scope) => scope.id), focusedId);
-  const detailScopes = scopes.filter((scope) => detailIds.includes(scope.id));
   const smoothingRadius = usageSmoothingRadius(rangeConfig.bucketMs);
-  const splitScopes = useMemo(() => scopes.map((scope) => ({
+  const splitScopes = useMemo(() => detailScopes.map((scope) => ({
     scope,
     split: splitUsageSeries(scope.samples, scope.bucketMs),
-  })), [scopes]);
+  })), [detailScopes]);
   const focusedHasLongGap = splitScopes.some(({ scope, split }) => (
     shouldShowFocusedGap(focusedId, scope.id) && split.gaps.length > 0
   ));
-  const dateFormatter = new Intl.DateTimeFormat(lang === "zh" ? "zh-CN" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  const axisFormatter = new Intl.DateTimeFormat(lang === "zh" ? "zh-CN" : "en-US", { month: "numeric", day: "numeric", hour: "2-digit" });
+  const dateFormatter = useMemo(() => new Intl.DateTimeFormat(zh ? "zh-CN" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }), [zh]);
+  const axisFormatter = useMemo(() => new Intl.DateTimeFormat(zh ? "zh-CN" : "en-US", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }), [zh]);
 
   const svgPoint = (clientX: number, clientY: number) => { const bounds = svgRef.current?.getBoundingClientRect(); return bounds ? { x: ((clientX - bounds.left) / bounds.width) * chart.width, y: ((clientY - bounds.top) / bounds.height) * chart.height } : { x: 0, y: 0 }; };
   const timestampAt = (x: number) => viewDomain[0] + ((x - chart.left) / plotWidth) * (viewDomain[1] - viewDomain[0]);
-  const markerSamples = useMemo(() => scopes.flatMap((scope) => scope.samples), [scopes]);
-  // 吸附候选限定当前视图内：吸附到视图外样本的定位线会被渲染层过滤而不显示
-  const inViewMarkerSamples = () => markerSamples.filter((sample) => sample.timestamp >= viewDomain[0] && sample.timestamp <= viewDomain[1]);
+  // 吸附候选限定当前视图内：吸附到视图外样本的定位线会被渲染过滤而不显示。
+  const inViewMarkerSamples = useMemo(() => detailScopes.flatMap((scope) => scope.samples)
+    .filter((sample) => sample.timestamp >= viewDomain[0] && sample.timestamp <= viewDomain[1]), [detailScopes, viewDomain]);
   const placeMarker = (point: { x: number; y: number }) => {
-    if (markerDragRef.current) return;
-    const snapped = snapUsageMarkerTimestamp(timestampAt(point.x), inViewMarkerSamples(), rangeConfig.bucketMs);
+    if (markerDragRef.current || markers.length >= USAGE_MARKER_LIMIT) return;
+    const snapped = snapUsageMarkerTimestamp(timestampAt(point.x), inViewMarkerSamples, rangeConfig.bucketMs);
     const next = addUsageMarker(markers, snapped);
     if (next === markers) return;
-    setCursor(null);
-    void saveMarkers(next);
-    if (next.length >= USAGE_MARKER_LIMIT) setMarkerMode(false);
+    saveMarkers(next);
+    if (next.length >= USAGE_MARKER_LIMIT) { setMarkerMode(false); setCursor(null); }
   };
   // 卡头按钮三态语义（裁决在 pressUsageMarkerToggle 纯函数）：清空需落盘，进入/退出放置只动本地状态
   const pressMarkerToggle = () => {
@@ -400,13 +472,14 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     const drag = markerDragRef.current;
     if (!drag) return;
     const clampedX = Math.min(chart.right, Math.max(chart.left, point.x));
-    const snapped = snapUsageMarkerTimestamp(timestampAt(clampedX), inViewMarkerSamples(), rangeConfig.bucketMs);
+    const snapped = snapUsageMarkerTimestamp(timestampAt(clampedX), inViewMarkerSamples, rangeConfig.bucketMs);
     const next = moveUsageMarker(drag.list, drag.timestamp, snapped);
     markerDragRef.current = next === drag.list ? drag : { pointerId: drag.pointerId, timestamp: snapped, list: next, dirty: true };
     if (next !== drag.list) { setMarkersOverride(next); setCursor(null); }
   };
   const startMarkerDrag = (event: ReactPointerEvent<SVGGElement>, timestamp: number) => {
     event.stopPropagation();
+    if (markerDragRef.current || event.isPrimary === false || event.button !== 0) return;
     markerDragRef.current = { pointerId: event.pointerId, timestamp, list: markers, dirty: false };
     setMarkerDragActive(true);
     svgRef.current?.setPointerCapture(event.pointerId);
@@ -416,6 +489,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     setCursor({ timestamp: timestampAt(point.x), x: point.x, dock: usageTooltipDock(point.y, chart.height) });
   };
   const onPointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (event.isPrimary === false || event.button !== 0 || markerDragRef.current) return;
     const point = svgPoint(event.clientX, event.clientY);
     const inside = point.x >= chart.left && point.x <= chart.right && point.y >= chart.top && point.y <= chart.bottom;
     if (markerMode) {
@@ -428,6 +502,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const onPointerMove = (event: ReactPointerEvent<SVGSVGElement>) => {
+    if (event.isPrimary === false) return;
     const point = svgPoint(event.clientX, event.clientY); const drag = dragRef.current;
     if (markerDragRef.current?.pointerId === event.pointerId) { dragMarker(point); return; }
     if (!mobile && drag?.pointerId === event.pointerId) { const span = drag.domain[1] - drag.domain[0]; const shift = -((point.x - drag.startX) / plotWidth) * span; setViewDomain(clampDomain(drag.domain[0] + shift, drag.domain[1] + shift, totalDomain[0], totalDomain[1])); setCursor(null); }
@@ -439,85 +514,223 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     if (markerDrag?.pointerId === event.pointerId) {
       markerDragRef.current = null;
       setMarkerDragActive(false);
-      if (markerDrag.dirty) void saveMarkers(markerDrag.list);
+      if (event.type !== "pointerup") setMarkersOverride(null);
+      else if (markerDrag.dirty) saveMarkers(markerDrag.list);
     }
-    dragRef.current = null;
-    setIsDragging(false);
+    if (dragRef.current?.pointerId === event.pointerId) {
+      dragRef.current = null;
+      setIsDragging(false);
+    }
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
   };
-  const onWheel = (event: WheelEvent<HTMLDivElement>) => {
-    if (mobile || scopes.length === 0) return; const point = svgPoint(event.clientX, event.clientY); const inside = point.x >= chart.left && point.x <= chart.right && point.y >= chart.top && point.y <= chart.bottom;
-    if (!shouldZoomUsageChart(event, inside)) return; event.preventDefault(); const totalSpan = totalDomain[1] - totalDomain[0]; const currentSpan = viewDomain[1] - viewDomain[0]; const minSpan = Math.max(rangeConfig.bucketMs * 4, totalSpan * .08); const nextSpan = Math.min(totalSpan, Math.max(minSpan, currentSpan * (event.deltaY > 0 ? 1.18 : .84))); const ratio = (point.x - chart.left) / plotWidth; const anchor = viewDomain[0] + currentSpan * ratio; const nextMin = anchor - nextSpan * ratio; setViewDomain(clampDomain(nextMin, nextMin + nextSpan, totalDomain[0], totalDomain[1])); setCursor(null);
-  };
+  const totalSpan = totalDomain[1] - totalDomain[0];
+  const currentSpan = viewDomain[1] - viewDomain[0];
+  const minSpan = Math.max(rangeConfig.bucketMs * 4, totalSpan * .08);
+  const zoom = useCallback((factor: number, ratio = .5) => {
+    const nextSpan = Math.min(totalSpan, Math.max(minSpan, currentSpan * factor));
+    const nextMin = viewDomain[0] + (currentSpan - nextSpan) * ratio;
+    setViewDomain(clampDomain(nextMin, nextMin + nextSpan, totalDomain[0], totalDomain[1]));
+    setCursor(null);
+  }, [currentSpan, minSpan, totalDomain, totalSpan, viewDomain]);
+  // React 的 wheel 委托默认为 passive，Ctrl 滚轮需要本地非被动监听避免 WebView 同时缩放。
+  useEffect(() => {
+    if (mobile || !plot) return;
+    const onWheel = (event: WheelEvent) => {
+      const box = plot.getBoundingClientRect();
+      const x = event.clientX - box.left;
+      const y = event.clientY - box.top;
+      if (!shouldZoomUsageChart(event, x >= chart.left && x <= chart.right && y >= chart.top && y <= chart.bottom)) return;
+      event.preventDefault();
+      zoom(event.deltaY > 0 ? 1.18 : .84, (x - chart.left) / plotWidth);
+    };
+    plot.addEventListener("wheel", onWheel, { passive: false });
+    return () => plot.removeEventListener("wheel", onWheel);
+  }, [mobile, plot, chart.left, chart.right, chart.top, chart.bottom, plotWidth, zoom]);
   const resetView = () => { setViewDomain(totalDomain); setCursor(null); };
   const selectRange = (next: UsageRange) => { setRange(next); setViewDomain([rangeNow - USAGE_RANGES[next].spanMs, rangeNow]); setCursor(null); };
-  const pageState = providersLoading || settings.isLoading ? { kind: "loading", message: t("usage.loadingProviders") } : providersError ? { kind: "error", message: t("usage.providersError", { msg: String(providersError) }) } : settings.isError ? { kind: "error", message: t("usage.settingsError", { msg: String(settings.error) }) } : providers.length === 0 ? { kind: "empty", message: t("usage.noProviders") } : effectiveSelection.length === 0 ? { kind: "empty", message: t("usage.emptySelection") } : scopes.length === 0 && histories.some((query) => query.isLoading) ? { kind: "loading", message: t("usage.loadingHistory") } : scopes.length === 0 ? { kind: "empty", message: t("usage.emptyHistory") } : null;
+  const times = useMemo(() => [...new Set(inViewMarkerSamples.map((sample) => sample.timestamp))].sort((a, b) => a - b), [inViewMarkerSamples]);
+  const onChartKey = (event: ReactKeyboardEvent, marker?: number) => {
+    if (markerDragActive || !times.length) return;
+    const now = marker ?? cursor?.timestamp ?? times[times.length - 1];
+    const available = marker == null ? times : times.filter((time) => !markers.includes(time) || time === marker);
+    let next: number | undefined;
+    switch (event.key) {
+      case "Home": next = available[0]; break;
+      case "End": next = available[available.length - 1]; break;
+      case "ArrowLeft": case "ArrowDown": next = available.reverse().find((time) => time < now); break;
+      case "ArrowRight": case "ArrowUp": next = available.find((time) => time > now); break;
+      case "Enter": case " ":
+        if (marker == null && markers.length < USAGE_MARKER_LIMIT) {
+          setMarkerMode(true);
+          placeMarker({ x: xOf(now), y: chart.top });
+        }
+        break;
+      default: return;
+    }
+    event.preventDefault();
+    if (next == null) return;
+    if (marker == null) setCursor({ timestamp: next, x: xOf(next), dock: "top" });
+    else if (next !== marker) saveMarkers(moveUsageMarker(markers, marker, next));
+  };
+  const pageState = providersLoading || settings.isLoading ? { kind: "loading", message: t("usage.loadingProviders") }
+    : providersError ? { kind: "error", message: t("usage.providersError", { msg: String(providersError) }) }
+    : settings.isError ? { kind: "error", message: t("usage.settingsError", { msg: String(settings.error) }) }
+    : !providers.length ? { kind: "empty", message: t("usage.noProviders") }
+    : !detailScopes.length && histories.some((query) => query.isLoading) ? { kind: "loading", message: t("usage.loadingHistory") }
+    : !detailScopes.length && (entryId || effectiveSelection.length) ? { kind: "empty", message: t("usage.emptyHistory") }
+    : !detailScopes.length ? { kind: "empty", message: t("usage.emptySelection") } : null;
   const partialErrors = histories.filter((query) => query.isError).length;
-  const cursorRows = cursor ? detailScopes.map((scope) => ({ scope, sample: nearestSample(scope, cursor.timestamp) })) : [];
+  const cursorRows = detailScopes.map((scope) => ({ scope, sample: cursor ? nearestSample(scope, cursor.timestamp) : scope.samples[scope.samples.length - 1] }));
+  const seriesStyle = (slot: number) => ({ "--qt-series-color": SERIES_COLORS[slot] } as CSSProperties);
+  const seriesLabel = (scope: UsageScope) => `${scope.providerName} · ${scope.name} · ${scope.unit}`;
+  const valueText = (scope: UsageScope, sample?: UsageSample | null) => sample ? markerNetText(sample.value, scope.metric, scope.unit) : "—";
+  const count = effectiveSelection.length;
+  const unavailable = histories.some((query) => query.isLoading) ? 0 : count - scopes.length;
+  const manage = () => {
+    setAddDialogOpen(false);
+    setLegendOpen(true);
+    if (!mobile) legendRef.current?.querySelector("button")?.focus();
+  };
+  const sorted = [...markers].sort((a, b) => a - b);
+  const paired = sorted.length === 2;
+  const net = focusedScope && usageMarkerNet(focusedScope, sorted);
+  const breakdown = focusedScope && usageMarkerNetBreakdown(focusedScope, sorted);
+  const rate = focusedScope && usageMarkerBurnRate(focusedScope, sorted);
+  const peak = focusedScope && usageMarkerPeakBurn(focusedScope, sorted);
+  const markerLabel = (ts: number) => markers[0] === ts ? "A" : "B";
+  const trendTitle = focusedScope ? `${focusedScope.providerName} · ${focusedScope.name}` :
+    mobile ? (zh ? "本机用量走势" : "Local usage") : (zh ? "用量走势" : "Usage trends");
+
   // 净消耗分解行（桌面悬停浮层与 Android 点击展开块共用同一内容）
   const renderNetDetailRows = (rows: UsageNetBreakdown, metric: HistorySeries["metric"], unit: string) => <>
+    <b>{zh ? "净消耗分解" : "Net breakdown"}</b>
     <span>{t("usage.markerNetObservedBurn", { value: markerNetText(rows.observedBurn, metric, unit) })}</span>
     <span>{t("usage.markerNetObservedRecovery", { value: markerNetText(rows.observedRecovery, metric, unit) })}</span>
     <span>{t("usage.markerNetUnobserved", { value: markerUnobservedText(rows.unobservedNet, metric, unit) })}</span>
-    <span className="qt-usage-marker-net-hint">{t("usage.markerNetHint")}</span>
+    {net != null && <b>{t("usage.markerNet", { value: markerNetText(net, metric, unit) })}</b>}
+    <span className="qt-usage-marker-net-hint">{t("usage.markerNetHint")}{zh ? "。负值表示净恢复。" : ". Negative values mean net recovery."}</span>
   </>;
-  // 聚焦组合行列表为桌面浮层与移动端模态窗共用：同一组件、同一样式、同一删除流程
-  const legendRows = legendItems.map((item) => { const armed = armedRemoveId === item.id; const scope = item.available ? scopes.find((entry) => entry.id === item.id) ?? null : null; const current = scope ? scope.samples[scope.samples.length - 1] : null; return <div key={item.id} className="qt-usage-legend-row" style={{ "--qt-series-color": SERIES_COLORS[item.colorSlot] } as CSSProperties}>{scope ? <button type="button" className="qt-usage-legend-focus" aria-pressed={focusedId === item.id} onClick={() => setFocusedId((value) => toggleSeriesFocus(value, item.id))}><i /><span>{item.name}</span><strong>{current ? formatNumber(current.value, scope.metric) : "—"}</strong></button> : <span className="qt-usage-legend-offline" data-tooltip={t("usage.unavailable")}><i /><span>{item.name}</span><strong>—</strong></span>}<button type="button" className={`qt-usage-legend-remove ${armed ? "is-armed" : ""}`} aria-label={armed ? t("usage.legendRemoveArmed") : t("usage.remove")} data-tooltip={armed ? t("usage.legendRemoveArmed") : ""} disabled={removePending} onClick={() => removeScope(item)}>{armed ? <Trash2 size={13} aria-hidden="true" /> : <X size={13} aria-hidden="true" />}</button></div>; });
+
+  const legendRows = <>
+    <Button variant="ghost" icon={Layers} className="qt-usage-all" aria-pressed={!focusedId} onClick={() => focus(null)}>
+      {allTitle} <span>{count} / 4</span>{!focusedId && <Check size={15} />}
+    </Button>
+    {legendItems.map((item, index) => {
+      const armed = armedRemoveId === item.id;
+      const scope = scopes.find((entry) => entry.id === item.id);
+      const conflict = scopePartition.hidden.some((entry) => entry.id === item.id);
+      return <div key={item.id} className="qt-usage-legend-row" style={seriesStyle(item.colorSlot)}>
+        <button type="button" className="qt-usage-legend-focus" aria-pressed={focusedId === item.id}
+          disabled={!item.available || armed}
+          onClick={() => focus(toggleSeriesFocus(focusedId, item.id))}>
+          <i data-slot={item.colorSlot} />
+          <span><b>{item.name}</b><small>{scope ? valueText(scope, scope.samples[scope.samples.length - 1])
+            : conflict ? (zh ? "单位冲突 · 未显示" : "Unit conflict") : t("usage.unavailable")}</small></span>
+          {focusedId === item.id && <Check size={16} />}
+        </button>
+        <div className="qt-usage-row-actions">
+          {armed ? <>
+            <Button autoFocus variant="ghost" onClick={() => setArmedRemoveId(null)}>{t("common.cancel")}</Button>
+            <Button variant="danger" onClick={() => removeScope(item)} disabled={selectionPending}>{zh ? "确认移除" : "Remove"}</Button>
+          </> : <>
+            <IconButton icon={ArrowUp} label={zh ? "上移" : "Move up"} disabled={!index || selectionPending} onClick={() => moveScope(index, -1)} />
+            <IconButton icon={ArrowDown} label={zh ? "下移" : "Move down"} disabled={index === count - 1 || selectionPending} onClick={() => moveScope(index, 1)} />
+            <IconButton icon={Trash2} danger label={zh ? "移除组合" : "Remove series"} disabled={selectionPending} onClick={() => removeScope(item)} />
+          </>}
+        </div>
+      </div>;
+    })}
+    {legendError && <span className="qt-inline-error" role="alert">{legendError}</span>}
+  </>;
+  const disabled = providersLoading || !settings.data || !!providersError || selectionPending || markerDragActive;
+  const openAdd = () => providers.length || !onAddProvider ? setAddDialogOpen(true) : onAddProvider();
+  const markerAction = markerMode ? (zh ? "结束定位" : "Done") : t("usage.markerMode");
+  const plotTime = cursor?.timestamp ?? times[times.length - 1] ?? viewDomain[1];
+  const axes = [absolutePresent && (focusedScope?.quantity === "used" ? (zh ? "已用" : "Used") : (zh ? "额度值" : "Value")) + " " + detailScopes.find((scope) => scope.metric === "absolute")?.unit,
+    percentPresent && t("usage.remainingPercent")].filter(Boolean).join(" · ");
 
   return <section className="qt-usage-page" aria-label={t("usage.title")}>
-    <div className="qt-usage-toolbar"><div className="qt-usage-comparison-actions"><Button icon={Plus} disabled={removePending} onClick={() => setAddDialogOpen(true)}>{t("usage.addCombination")} <span>{t("usage.combinationCount", { count: effectiveSelection.length })}</span></Button>{legendTriggerVisible(legendItems.length) && <div className="qt-usage-legend" onMouseEnter={mobile ? undefined : () => legendHoverRef.current?.cancelClose()} onMouseLeave={mobile ? undefined : (event) => { const active = document.activeElement; if (event.currentTarget.contains(active) && active instanceof Element && active.matches(":focus-visible")) return; legendHoverRef.current?.scheduleClose(); }} onBlur={mobile ? undefined : (event) => { if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) closeLegend(); }}><Button icon={Focus} variant="secondary" className="qt-usage-legend-trigger" aria-haspopup="dialog" aria-expanded={legendOpen} onMouseEnter={mobile ? undefined : openLegend} onFocus={mobile ? undefined : openLegend} onClick={(event) => { if (mobile) { if (legendOpen) closeLegend(); else openLegend(); return; } if (event.detail === 0) { if (legendOpen) setLegendOpen(false); else openLegend(); } }}>{t("usage.legendTrigger")}<span className={`qt-usage-focus-platform ${focusPlatform ? "" : "is-empty"}`} aria-hidden="true" style={focusPlatform ? { "--qt-series-color": SERIES_COLORS[focusPlatform.colorSlot] } as CSSProperties : undefined}><span className="qt-usage-focus-kicker">{t("usage.focusKicker")}</span><span className="qt-usage-focus-main">{focusPlatform ? <><span className="qt-usage-focus-name">{focusPlatform.name}</span><strong className="qt-usage-focus-value">{focusPlatform.value != null ? formatNumber(focusPlatform.value, focusPlatform.metric) : "—"}</strong></> : t("usage.focusEmpty")}</span></span></Button>{legendOpen && !mobile && <div className="qt-usage-legend-popover" role="dialog" aria-label={t("usage.legendTrigger")}>{legendRows}{legendError && <span className="qt-usage-legend-error" role="alert">{legendError}</span>}<span className="qt-usage-legend-hint">{t("usage.legendHint")}</span></div>}</div>}</div><div className="qt-usage-range-switch"><SegmentedControl value={range} onChange={selectRange} compact options={[{ value: "24h", label: t("usage.range24h") }, { value: "7d", label: t("usage.range7d") }]} /></div></div>
-    {partialErrors > 0 && <div className="qt-inline-warning qt-usage-partial-warning">{t("usage.historyError", { msg: String(partialErrors) })}</div>}
-    {scopePartition.hidden.length > 0 && <div className="qt-inline-warning qt-usage-partial-warning">{t("usage.unitConflictHidden", { count: scopePartition.hidden.length, unit: scopePartition.absoluteUnit ?? "—" })}</div>}
-    {/* 聚焦组合模态窗（移动端）：DialogShell 自带返回键分层关闭、Esc、遮罩点击与焦点圈 */}
-    {mobile && legendOpen && <DialogShell title={t("usage.legendTrigger")} onClose={closeLegend} closeLabel={t("common.close")} size="sm" className="qt-dialog-usage-legend" backdropClassName="qt-usage-dialog-backdrop" closeOnBackdrop footer={<span className="qt-usage-legend-hint">{t("usage.legendHint")}</span>}>{legendError && <span className="qt-usage-legend-error" role="alert">{legendError}</span>}{legendRows}</DialogShell>}
-    {pageState ? <div className={`qt-usage-state is-${pageState.kind}`}><strong>{pageState.kind === "empty" ? t("usage.emptyTitle") : t("usage.statusTitle")}</strong><span>{pageState.message}</span></div> : <article className="qt-usage-chart-card">
-      <header className="qt-usage-chart-head"><div><p className="qt-usage-eyebrow">{t("usage.title")}</p><p className="qt-usage-updated">{t("usage.comparisonChartLabel", { count: scopes.length })}</p></div><div className="qt-usage-head-actions"><Tooltip text={t("usage.markerPlaceHint")} multiline><Button icon={LocateFixed} variant="ghost" className="qt-usage-marker-toggle" aria-pressed={markerMode} disabled={markerDragActive} onClick={pressMarkerToggle}>{t("usage.markerMode")}</Button></Tooltip><Tooltip text={t("usage.markerClearAll")}><Button icon={Trash2} variant="ghost" aria-label={t("usage.markerClearAll")} disabled={markers.length === 0 || markerDragActive} onClick={() => void saveMarkers([])} /></Tooltip><Button icon={RotateCcw} className="qt-usage-reset" onClick={() => { if (focusedId) setFocusedId(null); else resetView(); }}>{focusedId ? t("usage.resetFocus") : t("usage.resetView")}</Button></div></header>
-      <div className="qt-usage-marker-readout">{(() => {
-        if (markers.length === 0) return <span className="qt-usage-marker-empty">{t("usage.markerEmpty")}</span>;
-        const sorted = [...markers].sort((a, b) => a - b);
-        const focusedScope = scopes.find((scope) => scope.id === focusedId) ?? null;
-        return <>
-          <span className="qt-usage-marker-label"><LocateFixed size={13} aria-hidden="true" />{t("usage.markerMode")}</span>
-          {sorted.map((ts) => { const sample = focusedScope ? nearestSample(focusedScope, ts) : null; const offscreen = ts < viewDomain[0] || ts > viewDomain[1]; return <span key={ts} className={`qt-usage-marker-item ${offscreen ? "is-offscreen" : ""}`} title={offscreen ? t("usage.markerOffscreen") : undefined} style={focusedScope ? { "--qt-series-color": SERIES_COLORS[focusedScope.colorSlot] } as CSSProperties : undefined}><time dateTime={new Date(ts).toISOString()}>{dateFormatter.format(ts)}</time>{focusedScope && <strong className="qt-usage-marker-value">{sample ? formatNumber(sample.value, focusedScope.metric) : "—"}</strong>}<button type="button" className="qt-usage-marker-remove qt-touch-inline" aria-label={t("usage.markerRemoveOne")} onClick={() => { if (markerDragRef.current) return; void saveMarkers(markers.filter((marker) => marker !== ts)); }}><X size={13} aria-hidden="true" /></button></span>; })}
-          {sorted.length === 2 && <span className="qt-usage-marker-delta">{t("usage.markerDelta", { span: markerSpanText(Math.abs(sorted[1] - sorted[0]), lang) })}{focusedScope && (() => {
-            const rate = usageMarkerBurnRate(focusedScope, sorted);
-            const peak = usageMarkerPeakBurn(focusedScope, sorted);
-            const net = usageMarkerNet(focusedScope, sorted);
-            const breakdown = usageMarkerNetBreakdown(focusedScope, sorted);
-            return <>
-              {net != null && breakdown && <span
-                className="qt-usage-marker-net-wrap"
-                onMouseEnter={mobile ? undefined : openNetDetail}
-                onMouseLeave={mobile ? undefined : () => netDetailHoverRef.current?.scheduleClose()}
-              >
-                {!mobile ? <span
-                  className="qt-usage-marker-net"
-                  tabIndex={0}
-                  aria-describedby={netDetailOpen ? netDetailId : undefined}
-                  onFocus={openNetDetail}
-                  onBlur={closeNetDetail}
-                >{t("usage.markerNet", { value: markerNetText(net, focusedScope.metric, focusedScope.unit) })}</span> : <button
-                  type="button"
-                  className="qt-usage-marker-net qt-usage-marker-net-toggle qt-touch-inline"
-                  aria-expanded={netDetailOpen}
-                  aria-controls={netDetailId}
-                  aria-label={t("usage.markerNetDetailToggle")}
-                  onClick={() => setNetDetailOpen((value) => !value)}
-                >{t("usage.markerNet", { value: markerNetText(net, focusedScope.metric, focusedScope.unit) })}</button>}
-                {netDetailOpen && !mobile && <span className="qt-usage-marker-net-detail is-popover" id={netDetailId} role="tooltip">{renderNetDetailRows(breakdown, focusedScope.metric, focusedScope.unit)}</span>}
-              </span>}
-              {rate != null && <span className="qt-usage-marker-rate">{t("usage.markerRate", { rate: markerRateText(rate, focusedScope.metric, focusedScope.unit) })}</span>}
-              {peak && <span className="qt-usage-marker-rate">{t("usage.markerPeakBurn", { rate: markerRateText(peak.ratePerHour, focusedScope.metric, focusedScope.unit), at: dateFormatter.format(peak.from.timestamp) })}</span>}
-            </>;
-          })()}</span>}
-          {mobile && sorted.length === 2 && focusedScope && netDetailOpen && (() => {
-            const breakdown = usageMarkerNetBreakdown(focusedScope, sorted);
-            return breakdown ? <div className="qt-usage-marker-net-detail is-expanded" id={netDetailId}>{renderNetDetailRows(breakdown, focusedScope.metric, focusedScope.unit)}</div> : null;
-          })()}
-        </>;
-      })()}</div>
-      <div className={`qt-usage-chart-wrap ${isDragging ? "is-dragging" : ""}`} onWheelCapture={onWheel}>
-        <svg ref={svgRef} className="qt-usage-chart" viewBox={`0 0 ${chart.width} ${chart.height}`} role="img" aria-label={t("usage.comparisonChartLabel", { count: scopes.length })} onPointerLeave={() => { if (!mobile && !isDragging) setCursor(null); }} onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPointer} onPointerCancel={endPointer} onDoubleClick={() => { if (!mobile && !markerMode) resetView(); }}>
+    <div className="qt-usage-toolbar">
+      <div className="qt-usage-comparison-actions">
+        <Button variant="primary" icon={Plus} disabled={disabled} onClick={openAdd}>{t("usage.addCombination")}</Button>
+        {legendTriggerVisible(legendItems.length) && <div className="qt-usage-legend" ref={legendRef}
+          onBlur={mobile ? undefined : (event) => {
+            if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) closeLegend();
+          }}>
+          <Button icon={Layers} className="qt-usage-legend-trigger" aria-haspopup="dialog" aria-expanded={legendOpen}
+            disabled={markerDragActive} onClick={() => legendOpen ? closeLegend() : setLegendOpen(true)}>
+            {managerTitle}
+            <span className="qt-usage-focus-platform" aria-hidden="true" style={focusedScope ? seriesStyle(focusedScope.colorSlot) : undefined}>
+              <span className="qt-usage-focus-kicker">{t("usage.focusKicker")}</span>
+              <span className="qt-usage-focus-main">
+                <span className="qt-usage-focus-name">{focusPlatform?.name ?? (focusedScope ? trendTitle : allTitle)}</span>
+                <strong className="qt-usage-focus-value">{focusedScope
+                  ? valueText(focusedScope, focusedScope.samples[focusedScope.samples.length - 1]) : `${count} / 4`}</strong>
+              </span>
+            </span>
+          </Button>
+          {legendOpen && !mobile && <div className="qt-usage-legend-popover" role="dialog" aria-label={managerTitle}>
+            {legendRows}
+          </div>}
+        </div>}
+      </div>
+      <div className="qt-usage-range-switch">
+        <SegmentedControl value={range} ariaLabel={zh ? "时间范围" : "Time range"} onChange={selectRange} compact
+          options={[{ value: "24h", label: t("usage.range24h") }, { value: "7d", label: t("usage.range7d") }]} />
+      </div>
+    </div>
+    {partialErrors > 0 && <div className="qt-inline-warning qt-usage-partial-warning" role="alert">{t("usage.historyError", { msg: String(partialErrors) })}</div>}
+    {markerError && <div className="qt-inline-error qt-usage-partial-warning" role="alert">{zh ? "定位线保存失败，已恢复上次保存的位置。" : "Could not save markers. Restored saved positions."}</div>}
+    {legendError && !legendOpen && <div className="qt-inline-error qt-usage-partial-warning" role="alert">{legendError}</div>}
+    {scopePartition.hidden.length > 0 && <div className="qt-inline-warning qt-usage-partial-warning">
+      {zh ? `${scopePartition.hidden.length} 个组合与当前单位 ${scopePartition.absoluteUnit} 不兼容，暂未显示。可在组合管理中调整顺序。`
+        : `${scopePartition.hidden.length} hidden: units differ from ${scopePartition.absoluteUnit}. Reorder in Manage series.`}
+    </div>}
+    {mobile && legendOpen && <DialogShell title={managerTitle} onClose={closeLegend} closeLabel={t("common.close")}
+      size="sm" className="qt-dialog-usage-legend" backdropClassName="qt-usage-dialog-backdrop" closeOnBackdrop
+      footer={<Button onClick={closeLegend}>{t("common.close")}</Button>}>{legendRows}</DialogShell>}
+    {pageState ? <div className={`qt-usage-state is-${pageState.kind}`} role={pageState.kind === "error" ? "alert" : "status"}>
+      <ChartSpline size={42} aria-hidden="true" />
+      <strong>{pageState.kind === "empty" ? t("usage.emptyTitle") : t("usage.statusTitle")}</strong>
+      <span>{pageState.message}</span>
+      {pageState.kind === "empty" && (entryId
+        ? <Button onClick={() => focus(null)}>{allTitle}</Button>
+        : !providers.length && onAddProvider
+          ? <Button icon={Plus} onClick={onAddProvider}>{zh ? "添加本机账户" : "Add local account"}</Button>
+          : count ? <Button onClick={manage}>{zh ? "管理组合" : "Edit series"}</Button>
+          : candidates.length ? <Button icon={Plus} disabled={disabled} onClick={openAdd}>{zh ? "选择账户和窗口" : "Choose account and window"}</Button>
+          : <span>{t("usage.emptyHistory")}</span>)}
+    </div> : <article className="qt-usage-chart-card">
+      <header className="qt-usage-chart-head">
+        <div className="qt-usage-title">
+          <h2>{trendTitle}</h2>
+          {unavailable > 0 && <Button variant="ghost" className="qt-usage-stale" disabled={markerDragActive} onClick={manage}>
+            {zh ? `${unavailable} 个组合未显示` : `${unavailable} hidden`}
+          </Button>}
+          <div>{axes}{focusedHasLongGap ? ` · ${t("usage.gapLegend")}` : splitScopes.some(({split}) => split.bridges.length) ? ` · ${t("usage.shortGap")}` : ""}</div>
+        </div>
+        <div className="qt-usage-head-actions">
+          <Tooltip text={t("usage.markerPlaceHint")} multiline>
+            <Button icon={LocateFixed} variant="ghost" className="qt-usage-marker-toggle" aria-pressed={markerMode}
+              aria-label={`${markerAction} · ${markers.length}/2`} disabled={markerDragActive} onClick={pressMarkerToggle}>{markerAction}</Button>
+          </Tooltip>
+          <IconButton icon={Trash2} label={t("usage.markerClearAll")} disabled={!markers.length || markerDragActive}
+            onClick={() => { setMarkerMode(false); saveMarkers([]); }} />
+          {!mobile && <div className="qt-usage-zoom">
+            <IconButton icon={Minus} label={zh ? "缩小" : "Zoom out"} disabled={currentSpan >= totalSpan} onClick={() => zoom(1.5)} />
+            <IconButton icon={Plus} label={zh ? "放大" : "Zoom in"} disabled={currentSpan <= minSpan} onClick={() => zoom(2/3)} />
+          </div>}
+          <Button icon={RotateCcw} className="qt-usage-reset" variant="ghost" aria-label={focusedId ? t("usage.resetFocus") : t("usage.resetView")}
+            onClick={() => focusedId ? focus(null) : resetView()}>{zh ? "重置" : "Reset"}</Button>
+        </div>
+      </header>
+
+      <div ref={setPlot} className={`qt-usage-chart-wrap ${isDragging ? "is-dragging" : ""}`}>
+        <svg ref={svgRef} className="qt-usage-chart" viewBox={`0 0 ${chart.width} ${chart.height}`} role="group"
+          aria-label={t("usage.comparisonChartLabel", { count: detailScopes.length })}
+          onPointerLeave={() => { if (!mobile && !isDragging) setCursor(null); }}
+          onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={endPointer} onPointerCancel={endPointer} onLostPointerCapture={endPointer}
+          onDoubleClick={() => { if (!mobile && !markerMode) resetView(); }}>
           <defs>
             <clipPath id="qt-usage-plot-clip"><rect x={chart.left} y={chart.top} width={plotWidth} height={plotHeight} rx="2" /></clipPath>
             <linearGradient id="qt-usage-gap-fade" x1="0" x2="1">
@@ -529,19 +742,179 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
             <pattern id="qt-usage-gap-pattern" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
               <line x1="0" y1="0" x2="0" y2="8" className="qt-usage-gap-stripe" />
             </pattern>
+            {detailScopes.map((scope) => <linearGradient key={scope.id} id={`qt-usage-shade-${scope.colorSlot}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stopColor={SERIES_COLORS[scope.colorSlot]} stopOpacity={focusedScope ? .22 : .11} />
+              <stop offset="1" stopColor={SERIES_COLORS[scope.colorSlot]} stopOpacity="0" />
+            </linearGradient>)}
           </defs>
           {yTicks.map((tick) => <line key={tick} className="qt-usage-grid-line" x1={chart.left} x2={chart.right} y1={chart.bottom - tick / 100 * plotHeight} y2={chart.bottom - tick / 100 * plotHeight} />)}{xTicks.map((tick) => <line key={tick} className="qt-usage-grid-line" x1={xOf(tick)} x2={xOf(tick)} y1={chart.top} y2={chart.bottom} />)}
           <g className={`qt-usage-axis qt-usage-axis-left ${absolutePresent ? "is-active" : ""}`}>{absolutePresent && yTicks.map((tick) => { const y = chart.bottom - tick / 100 * plotHeight; return <g key={tick}><line x1={chart.left - 7} x2={chart.left} y1={y} y2={y} /><text x={chart.left - 11} y={y + 4} textAnchor="end">{formatAxisNumber(absoluteScale.max * tick / 100)}</text></g>; })}</g>
           <g className={`qt-usage-axis qt-usage-axis-right ${percentPresent ? "is-active" : ""}`}>{percentPresent && yTicks.map((tick) => { const y = chart.bottom - tick / 100 * plotHeight; return <g key={tick}><line x1={chart.right} x2={chart.right + 7} y1={y} y2={y} /><text x={chart.right + 11} y={y + 4}>{tick}%</text></g>; })}</g>
           <g className="qt-usage-axis qt-usage-axis-bottom is-active">{xTicks.map((tick, index) => <text key={tick} x={xOf(tick)} y={chart.bottom + 24} textAnchor={index === 0 ? "start" : index === xTicks.length - 1 ? "end" : "middle"}>{axisFormatter.format(tick)}</text>)}</g>
-          <g clipPath="url(#qt-usage-plot-clip)">{splitScopes.map(({ scope, split }) => { const muted = focusedId && focusedId !== scope.id; const showLongGaps = shouldShowFocusedGap(focusedId, scope.id); return <g key={scope.id} style={{ "--qt-series-color": SERIES_COLORS[scope.colorSlot] } as CSSProperties} className={muted ? "is-muted" : focusedId === scope.id ? "is-focused" : ""}>{showLongGaps && split.gaps.map((gap) => { const from = xOf(gap.from.timestamp); const to = xOf(gap.to.timestamp); return <g key={`gap-${gap.from.timestamp}`}><rect className="qt-usage-gap-fill" x={from} y={chart.top} width={to - from} height={plotHeight} fill="url(#qt-usage-gap-fade)" /><rect x={from} y={chart.top} width={to - from} height={plotHeight} fill="url(#qt-usage-gap-pattern)" opacity=".34" /><circle className="qt-usage-gap-edge" cx={from} cy={yOf(scope, gap.from.value)} r="4.5" /><circle className="qt-usage-gap-edge" cx={to} cy={yOf(scope, gap.to.value)} r="4.5" /></g>; })}{split.bridges.map((bridge) => <line key={bridge.from.timestamp} className="qt-usage-bridge" x1={xOf(bridge.from.timestamp)} y1={yOf(scope, bridge.from.value)} x2={xOf(bridge.to.timestamp)} y2={yOf(scope, bridge.to.value)} />)}{split.segments.map((segment, index) => { const geometry = buildLineGeometry(segment, xOf, (value) => yOf(scope, value), { smoothingRadius }); return geometry.path ? <path key={index} className="qt-usage-series" d={geometry.path} /> : null; })}{isolatedUsageSamples(split).map((sample) => <circle key={`solo-${sample.timestamp}`} className="qt-usage-endpoint" cx={xOf(sample.timestamp)} cy={yOf(scope, sample.value)} r="4" />)}{cursor && (() => { const sample = nearestSample(scope, cursor.timestamp); return sample && detailIds.includes(scope.id) ? <circle className="qt-usage-hover-dot" cx={cursor.x} cy={yOf(scope, sample.value)} r="4" /> : null; })()}</g>; })}{cursor && <line className="qt-usage-crosshair" x1={cursor.x} x2={cursor.x} y1={chart.top} y2={chart.bottom} />}</g>
-          {markers.filter((ts) => ts >= viewDomain[0] && ts <= viewDomain[1]).map((ts) => { const x = xOf(ts); return <g key={ts} className="qt-usage-marker"><line className="qt-usage-marker-line" x1={x} x2={x} y1={chart.top} y2={chart.bottom} /><g className="qt-usage-marker-handle" onPointerDown={(event) => startMarkerDrag(event, ts)}><circle className="qt-usage-marker-hit" cx={x} cy={chart.top + 9} r={mobile ? 22 : 18} /><circle className="qt-usage-marker-dot" cx={x} cy={chart.top + 9} r={5} /></g></g>; })}
+          <g role="slider" className="qt-usage-inspect" tabIndex={0} aria-label={zh ? "移动图表游标，按回车放置定位线" : "Inspect time; Enter to set marker"}
+            aria-valuemin={viewDomain[0]} aria-valuemax={viewDomain[1]} aria-valuenow={plotTime}
+            aria-valuetext={dateFormatter.format(plotTime)}
+            onFocus={() => { if (times.length && !cursor) setCursor({ timestamp: plotTime, x: xOf(plotTime), dock: "top" }); }}
+            onBlur={() => { if (!mobile) setCursor(null); }}
+            onKeyDown={(event) => onChartKey(event)}>
+            <rect x={chart.left} y={chart.top} width={plotWidth} height={plotHeight} fill="transparent" />
+          </g>
+          <g clipPath="url(#qt-usage-plot-clip)">
+            {paired && <rect className="qt-usage-interval-shade" x={xOf(sorted[0])} y={chart.top} width={xOf(sorted[1]) - xOf(sorted[0])} height={plotHeight} />}
+            {splitScopes.map(({ scope, split }) => {
+              const showLongGaps = shouldShowFocusedGap(focusedId, scope.id);
+              return <g key={scope.id} style={seriesStyle(scope.colorSlot)} className={focusedId === scope.id ? "is-focused" : ""}>
+                {showLongGaps && split.gaps.map((gap) => {
+                  const from = xOf(gap.from.timestamp);
+                  const to = xOf(gap.to.timestamp);
+                  return <g key={gap.from.timestamp}>
+                    <rect x={from} y={chart.top} width={to - from} height={plotHeight} fill="url(#qt-usage-gap-fade)" />
+                    <rect x={from} y={chart.top} width={to - from} height={plotHeight} fill="url(#qt-usage-gap-pattern)" opacity=".34" />
+                    {[gap.from, gap.to].map((sample) => <circle key={sample.timestamp} className="qt-usage-gap-edge" cx={xOf(sample.timestamp)} cy={yOf(scope, sample.value)} r="4" />)}
+                  </g>;
+                })}
+                {split.bridges.map(({from, to}) => <line key={from.timestamp} className="qt-usage-bridge"
+                  x1={xOf(from.timestamp)} y1={yOf(scope, from.value)} x2={xOf(to.timestamp)} y2={yOf(scope, to.value)} />)}
+                {split.segments.map((segment) => {
+                  const { path } = buildLineGeometry(segment, xOf, (value) => yOf(scope, value), { smoothingRadius });
+                  if (!path) return null;
+                  return <g key={segment[0].timestamp}>
+                    <path fill={`url(#qt-usage-shade-${scope.colorSlot})`} d={`${path} L ${xOf(segment[segment.length - 1].timestamp)} ${chart.bottom} L ${xOf(segment[0].timestamp)} ${chart.bottom} Z`} />
+                    <path className="qt-usage-series" d={path} />
+                  </g>;
+                })}
+                {isolatedUsageSamples(split).map((sample) => <circle key={sample.timestamp} className="qt-usage-endpoint" cx={xOf(sample.timestamp)} cy={yOf(scope, sample.value)} r="4" />)}
+                {cursor && (() => {
+                  const sample = nearestSample(scope, cursor.timestamp);
+                  return sample && <circle className="qt-usage-hover-dot" cx={cursor.x} cy={yOf(scope, sample.value)} r="4" />;
+                })()}
+              </g>;
+            })}
+            {cursor && <line className="qt-usage-crosshair" x1={cursor.x} x2={cursor.x} y1={chart.top} y2={chart.bottom} />}
+          </g>
+          {markers.map((ts, index) => {
+            if (ts < viewDomain[0] || ts > viewDomain[1]) return null;
+            const x = xOf(ts);
+            const center = paired ? Math.min(chart.width - 44, Math.max(44, (xOf(sorted[0]) + xOf(sorted[1])) / 2)) : x;
+            const tight = paired && xOf(sorted[1]) - xOf(sorted[0]) < 44;
+            const handleX = tight ? center + (ts === sorted[0] ? -22 : 22) : x;
+            const name = markerLabel(ts);
+            return <g key={index} className="qt-usage-marker">
+              <path className="qt-usage-marker-line" d={`M ${handleX} 25 L ${x} ${chart.top} V ${chart.bottom}`} fill="none" />
+              <g className="qt-usage-marker-handle" role="slider" tabIndex={0} aria-label={(zh ? "拖动定位线 " : "Move marker ") + name}
+                aria-valuemin={viewDomain[0]} aria-valuemax={viewDomain[1]} aria-valuenow={ts} aria-valuetext={dateFormatter.format(ts)}
+                onKeyDown={(event) => onChartKey(event, ts)} onPointerDown={(event) => startMarkerDrag(event, ts)}>
+                <circle className="qt-usage-marker-hit" cx={handleX} cy={22} r={mobile ? 22 : 18} />
+                <circle className="qt-usage-marker-dot" cx={handleX} cy={22} r={12} />
+                <text x={handleX} y={26} textAnchor="middle">{name}</text>
+              </g>
+            </g>;
+          })}
         </svg>
-        {!mobile && cursor && <div className={`qt-usage-tooltip is-docked-${cursor.dock}`} style={{ left: `${Math.min(82, Math.max(12, cursor.x / chart.width * 100))}%` }}><span className="qt-usage-tooltip-time">{dateFormatter.format(cursor.timestamp)}</span>{cursorRows.map(({ scope, sample }) => <div key={scope.id} className="qt-usage-tooltip-row" style={{ "--qt-series-color": SERIES_COLORS[scope.colorSlot] } as CSSProperties}><i /><span>{scope.providerName} · {scope.name}</span><strong>{sample ? formatNumber(sample.value, scope.metric) : "—"}</strong></div>)}</div>}
+        {!mobile && cursor && <div className={`qt-usage-tooltip is-docked-${cursor.dock}`}
+          style={{ left: `clamp(145px, ${cursor.x}px, 100% - 145px)` }}>
+          <span className="qt-usage-tooltip-time">{dateFormatter.format(cursor.timestamp)}</span>
+          {cursorRows.map(({ scope, sample }) => <div key={scope.id} className="qt-usage-tooltip-row" style={seriesStyle(scope.colorSlot)}>
+            <i data-slot={scope.colorSlot} /><span>{scope.providerName} · {scope.name}</span><strong>{valueText(scope, sample)}</strong>
+          </div>)}
+        </div>}
       </div>
-      {mobile && cursor && <div className="qt-usage-mobile-readout" aria-live="polite"><span>{dateFormatter.format(cursor.timestamp)}</span>{cursorRows.map(({ scope, sample }) => <div key={scope.id} style={{ "--qt-series-color": SERIES_COLORS[scope.colorSlot] } as CSSProperties}><i /><span>{scope.providerName} · {scope.name}</span><strong>{sample ? formatNumber(sample.value, scope.metric) : "—"}</strong></div>)}</div>}
-      {!mobile && <footer className="qt-usage-chart-footer"><span><MousePointer2 size={14} aria-hidden="true" />{t("usage.dragHint")}</span><span><Maximize2 size={14} aria-hidden="true" />{t("usage.zoomHint")}</span><span>{t("usage.focusHint")}</span>{focusedHasLongGap && <span className="qt-usage-legend-gap"><i />{t("usage.gapLegend")}</span>}</footer>}
+      <div className="qt-usage-readbar">
+        {cursor ? dateFormatter.format(cursor.timestamp) : zh ? "各组合最新样本" : "Latest samples"}
+        {focusedScope ? <Button variant="ghost" icon={X} onClick={() => focus(null)}>{zh ? "取消聚焦" : "Show all"}</Button>
+          : !mobile && <span><ZoomIn size={14} />{currentSpan < totalSpan ? t("usage.dragHint") : t("usage.zoomHint")}</span>}
+      </div>
+      <div className={`qt-usage-cards ${mobile ? "qt-usage-mobile-readout" : ""}`} aria-live="polite">
+        {cursorRows.map(({scope, sample}) => <button type="button" key={scope.id} className="qt-usage-reading"
+          style={seriesStyle(scope.colorSlot)} aria-pressed={focusedId === scope.id}
+          aria-label={`${focusedId ? (zh ? "取消聚焦" : "Clear focus") : (zh ? "聚焦" : "Focus")} ${seriesLabel(scope)}`}
+          data-tooltip={seriesLabel(scope)} onClick={() => focus(toggleSeriesFocus(focusedId, scope.id))}>
+          <span><i data-slot={scope.colorSlot} />{scope.providerName}</span>
+          <small>{scope.name}</small>
+          <strong>{valueText(scope, sample)}</strong>
+        </button>)}
+      </div>
+
+      <section className="qt-usage-marker-readout">
+        <div className="qt-usage-interval">
+          <h3><Ruler size={18} />{zh ? "区间分析" : "Interval"}</h3>
+          {paired && <span><Clock size={14} />{markerSpanText(sorted[1] - sorted[0], lang)}</span>}
+          {sorted.map((ts) => {
+            const offscreen = ts < viewDomain[0] || ts > viewDomain[1];
+            return <span key={markerLabel(ts)} className={`qt-usage-marker-item ${offscreen ? "is-offscreen" : ""}`}
+              data-tooltip={offscreen ? t("usage.markerOffscreen") : undefined} style={focusedScope ? seriesStyle(focusedScope.colorSlot) : undefined}>
+              <b>{markerLabel(ts)}</b>
+              <time dateTime={new Date(ts).toISOString()}>{dateFormatter.format(ts)}</time>
+              {focusedScope && <strong className="qt-usage-marker-value">{valueText(focusedScope, nearestSample(focusedScope, ts))}</strong>}
+              <button type="button" className="qt-usage-marker-remove" aria-label={`${t("usage.markerRemoveOne")} ${markerLabel(ts)}`}
+                disabled={markerDragActive} onClick={() => saveMarkers(markers.filter((marker) => marker !== ts))}>
+                <X size={14} aria-hidden="true" />
+              </button>
+            </span>;
+          })}
+          {!paired && <span>{markers.length ? (zh ? "再选一个时间点" : "Pick one more time") :
+            markerMode ? (zh ? "在图中选择两个时间点" : "Choose two points") : (zh ? "用两条定位线测量消耗" : "Place two markers to measure usage")}</span>}
+        </div>
+        {sorted.some((ts) => ts < viewDomain[0] || ts > viewDomain[1]) && <span>{zh ? "定位线在视图外" : "Markers outside the view"}</span>}
+        {!paired ? <div className="qt-usage-help"><LocateFixed size={17} />
+          {markerMode ? (zh ? "吸附到附近样本，拖动 A、B 可微调。" : "Drag handles to adjust the snapped times.")
+            : (zh ? "点击「定位线」，再在曲线上选取起点和终点。" : "Select Markers, then choose a start and end time.")}
+        </div> : sorted[1] - sorted[0] < 60_000 ? <div className="qt-usage-help">{zh ? "请让两条定位线至少相隔 1 分钟。" : "Place the markers at least one minute apart."}</div>
+        : !focusedScope ? <div className="qt-usage-cards">
+          {detailScopes.map((scope) => {
+            const [from, to] = sorted.map((ts) => nearestSample(scope, ts));
+            const provider = providers.find((item) => item.id === scope.providerId);
+            return <button type="button" key={scope.id} className="qt-usage-compare"
+              aria-label={`${zh ? "分析" : "Analyze"} ${seriesLabel(scope)}`} onClick={() => focus(scope.id)}>
+              <ProviderAvatar avatar={provider?.avatar} nativeId={provider?.kind.type === "native" ? provider.kind.provider : null} entryName={scope.providerName} />
+              <span><small>{scope.providerName} · {scope.name}</small><b>
+                {from && to ? `${valueText(scope, from)} → ${valueText(scope, to)}` : (zh ? "缺少端点" : "No samples")}
+              </b></span>
+              <ChevronRight size={14} />
+            </button>;
+          })}
+        </div>
+        : net == null || !breakdown || rate == null ? <div className="qt-usage-help">
+          {zh ? "定位线附近没有可用样本，请移至有数据的时段。" : "No endpoint sample. Move the markers onto observed data."}
+        </div> : <div className="qt-usage-results">
+          <span className="qt-usage-marker-net-wrap"
+            onMouseEnter={mobile ? undefined : openNetDetail}
+            onMouseLeave={mobile ? undefined : () => netDetailHoverRef.current?.scheduleClose()}>
+            {!mobile ? <span className="qt-usage-marker-net"
+              tabIndex={0} role="button" aria-expanded={netDetailOpen}
+              aria-describedby={netDetailOpen ? netDetailId : undefined}
+              onFocus={openNetDetail} onBlur={closeNetDetail} onClick={toggleNetDetail}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") { event.preventDefault(); toggleNetDetail(); }
+              }}>
+              <small>{zh ? "净消耗" : "Net usage"}<Info size={14} /></small>
+              <b>{markerNetText(net, focusedScope.metric, focusedScope.unit)}</b>
+            </span> : <button type="button" className="qt-usage-marker-net qt-usage-marker-net-toggle qt-touch-inline"
+              aria-expanded={netDetailOpen} aria-controls={netDetailId} aria-label={t("usage.markerNetDetailToggle")}
+              onClick={() => setNetDetailOpen((value) => !value)}>
+              <small>{zh ? "净消耗" : "Net usage"}<Info size={14} /></small>
+              <b>{markerNetText(net, focusedScope.metric, focusedScope.unit)}</b>
+            </button>}
+            {netDetailOpen && !mobile && <span className="qt-usage-marker-net-detail is-popover" id={netDetailId} role="tooltip">
+              {renderNetDetailRows(breakdown, focusedScope.metric, focusedScope.unit)}
+            </span>}
+          </span>
+          <span><small>{zh ? "平均速率" : "Avg. rate"}</small><b>{markerRateText(rate, focusedScope.metric, focusedScope.unit)}</b></span>
+          <span><small>{zh ? "峰值速率" : "Peak rate"}</small>
+            <b>{peak ? markerRateText(peak.ratePerHour, focusedScope.metric, focusedScope.unit) : "—"}</b>
+            {peak && <small>
+              {Math.round((peak.to.timestamp - peak.from.timestamp) / focusedScope.bucketMs) > 2 && (zh ? "跨缺口 · " : "Gap · ")}
+              {dateFormatter.formatRange(peak.from.timestamp, peak.to.timestamp)}
+            </small>}
+          </span>
+          {netDetailOpen && mobile && <div className="qt-usage-marker-net-detail is-expanded" id={netDetailId}>
+            {renderNetDetailRows(breakdown, focusedScope.metric, focusedScope.unit)}
+          </div>}
+        </div>}
+      </section>
     </article>}
-    {addDialogOpen && <UsageComparisonDialog candidates={candidates} selected={effectiveSelection} onClose={() => setAddDialogOpen(false)} onSave={saveSelection} />}
+    {addDialogOpen && <UsageComparisonDialog candidates={candidates} selected={effectiveSelection}
+      onClose={() => setAddDialogOpen(false)} onManage={manage}
+      onSave={async (next) => { await saveSelection(next); focus(null); }} />}
   </section>;
 }

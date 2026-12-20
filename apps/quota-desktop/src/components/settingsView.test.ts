@@ -23,6 +23,7 @@ import {
   runtimeLabel,
   savedApkIsCurrent,
   shouldShowRateLimitLoginCta,
+  type SettingsPage,
   type SettingsTab,
   thresholdCombinationValid,
 } from "./settingsView";
@@ -287,12 +288,12 @@ describe("设置页签消费时序", () => {
 });
 
 describe("设置页签集合（#133 网络环境页）", () => {
-  it("页签顺序：常规 → 更新 → 网络环境 → 数据管理", () => {
-    expect([...SETTINGS_TAB_ORDER]).toEqual(["general", "update", "network", "data"]);
+  it("页签顺序：常规 → 外观 → 提醒 → 托盘 → 网络与同步 → 数据管理 → 更新与关于", () => {
+    expect([...SETTINGS_TAB_ORDER]).toEqual(["general", "appearance", "alerts", "tray", "network", "data", "update"]);
   });
 
   it("页签顺序与联合类型一致（导航渲染不出现类型外的页签）", () => {
-    const allTabs: SettingsTab[] = ["general", "update", "network", "data"];
+    const allTabs: SettingsPage[] = ["general", "appearance", "alerts", "tray", "network", "data", "update"];
     for (const tab of SETTINGS_TAB_ORDER) expect(allTabs).toContain(tab);
   });
 

@@ -60,6 +60,7 @@ function InfoDisclosure({
 
 export function PortableInitGate({ inProgress, onDone }: { inProgress: boolean; onDone: () => void }) {
   const { t } = useLang();
+  const [acknowledged, setAcknowledged] = useState(false);
   const [remaining, setRemaining] = useState(CLEAR_CONFIG_COUNTDOWN_SECONDS);
   const [action, setAction] = useState<"confirm" | "cancel" | null>(null);
   const initializing = inProgress || action === "confirm";
@@ -73,6 +74,7 @@ export function PortableInitGate({ inProgress, onDone }: { inProgress: boolean; 
   }, [remaining]);
 
   const confirm = async () => {
+    if (!acknowledged || remaining > 0 || busy) return;
     setAction("confirm");
     setError(null);
     try {
@@ -128,13 +130,18 @@ export function PortableInitGate({ inProgress, onDone }: { inProgress: boolean; 
           {t("portable.confirmHint")}
         </p>
         {error && <p className="qt-inline-error">{error}</p>}
+        <label className="qt-portable-consent">
+          <input type="checkbox" checked={acknowledged} disabled={busy}
+            onChange={event => setAcknowledged(event.currentTarget.checked)} />
+          {t("start.risk")}
+        </label>
         <footer>
           <Button disabled={busy} onClick={() => void cancel()}>
             {t("portable.cancel")}
           </Button>
           <Button
             variant="danger"
-            disabled={button.locked || busy}
+            disabled={!acknowledged || button.locked || busy}
             onClick={() => void confirm()}
           >
             {initializing ? t("portable.initializing") : button.locked

@@ -145,8 +145,8 @@ describe("UsageStatsPage 刷新同步契约", () => {
         <UsageStatsPage providers={[ag]} providersLoading={false} />
       </QueryClientProvider>,
     );
-    fireEvent.focus(await screen.findByRole("button", { name: zh["usage.legendTrigger"] }));
-    const legend = await screen.findByRole("dialog", { name: zh["usage.legendTrigger"] });
+    fireEvent.click(await screen.findByRole("button", { name: "组合管理" }));
+    const legend = await screen.findByRole("dialog", { name: "组合管理" });
     expect(legend.textContent).toContain("AG · Gemini · 5h (1)");
     expect(legend.textContent).toContain("AG · Gemini · 5h (2)");
     expect(container.querySelectorAll("circle.qt-usage-endpoint")).toHaveLength(2);
@@ -170,8 +170,8 @@ describe("UsageStatsPage 刷新同步契约", () => {
       </QueryClientProvider>,
     );
 
-    fireEvent.focus(await screen.findByRole("button", { name: zh["usage.legendTrigger"] }));
-    const legend = await screen.findByRole("dialog", { name: zh["usage.legendTrigger"] });
+    fireEvent.click(await screen.findByRole("button", { name: "组合管理" }));
+    const legend = await screen.findByRole("dialog", { name: "组合管理" });
     await waitFor(() => {
       expect(legend.textContent).toContain("AG · 旧池名称 · 周限");
     });
@@ -226,7 +226,7 @@ describe("UsageStatsPage 刷新同步契约", () => {
     await waitFor(() => {
       expect(container.querySelector(".qt-usage-legend-trigger")).not.toBeNull();
     });
-    fireEvent.focus(container.querySelector(".qt-usage-legend-trigger")!);
+    fireEvent.click(container.querySelector(".qt-usage-legend-trigger")!);
     await waitFor(() => {
       expect(container.textContent).toContain("AG · 旧池名称 · 周限");
     });
@@ -329,7 +329,7 @@ describe("UsageStatsPage 刷新同步契约", () => {
     await waitFor(() => {
       expect(container.querySelector(".qt-usage-legend-trigger")).not.toBeNull();
     });
-    fireEvent.focus(container.querySelector(".qt-usage-legend-trigger")!);
+    fireEvent.click(container.querySelector(".qt-usage-legend-trigger")!);
     await waitFor(() => {
       expect(container.textContent).toContain("AG · 陈旧实时名 · 周限");
     });
@@ -384,5 +384,181 @@ describe("UsageStatsPage 刷新同步契约", () => {
     expect(container.textContent).not.toContain("陈旧实时名");
     expect(container.querySelectorAll("path.qt-usage-series")).toHaveLength(1);
     qc.clear();
+  });
+  function mountChart(mobile = false, providers: ProviderEntry[] = [{ id: "ag", name: "AG", kind: { type: "native", provider: "antigravity" }, enabled: true }], initialProviderId?: string) {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const onAddProvider = vi.fn();
+    const view = render(
+      <QueryClientProvider client={client}>
+        <UsageStatsPage providers={providers} providersLoading={false} mobile={mobile} initialProviderId={initialProviderId} onAddProvider={onAddProvider} />
+      </QueryClientProvider>,
+    );
+    return { ...view, onAddProvider };
+  }
+
+  function withIntervals() {
+    const last = mockState.histories.ag[0];
+    mockState.histories.ag = [20, 50, 40].map((used, i) => ({ ...last, used, sampled_at: last.sampled_at - (2 - i) * 3_600_000 }));
+    return mockState.histories.ag.map((point) => point.sampled_at);
+  }
+
+  it("键盘定位两条线，区间对比进入聚焦，移动 A 后重算，写失败回退", async () => {
+    const [start, mid, end] = withIntervals();
+    const { container } = mountChart();
+    const chart = await screen.findByRole("slider", { name: /游标/ });
+    fireEvent.click(screen.getByRole("button", { name: /定位线 · 0/ }));
+    fireEvent.keyDown(chart, { key: "Home" });
+    fireEvent.keyDown(chart, { key: "Enter" });
+    fireEvent.keyDown(chart, { key: "End" });
+    fireEvent.keyDown(chart, { key: "Enter" });
+    await waitFor(() => expect(mockState.settings?.usage_marker_lines).toEqual([start, end]));
+    const analyze = screen.getByRole("button", { name: /分析 AG/ });
+    expect(analyze.textContent).toContain("80% → 60%");
+    fireEvent.click(analyze);
+    expect(container.querySelector(".qt-usage-marker-net")?.textContent).toContain("20%");
+    const a = screen.getByRole("slider", { name: "拖动定位线 A" });
+    fireEvent.keyDown(a, { key: "ArrowRight" });
+    await waitFor(() => expect(mockState.settings?.usage_marker_lines).toEqual([mid, end]));
+    expect(container.querySelector(".qt-usage-marker-net")?.textContent).toContain("-10%");
+    vi.mocked(api.patchSettings).mockRejectedValueOnce(new Error("disk"));
+    fireEvent.keyDown(a, { key: "ArrowLeft" });
+    expect((await screen.findByRole("alert")).textContent).toContain("定位线");
+    expect(container.querySelector(".qt-usage-marker-net")?.textContent).toContain("-10%");
+    expect(mockState.settings?.usage_marker_lines).toEqual([mid, end]);
+  });
+
+  it("移动端保留读数，点开净消耗分解并收起", async () => {
+    const [start, , end] = withIntervals();
+    mockState.settings!.usage_marker_lines = [end, start];
+    const { container } = mountChart(true);
+    fireEvent.click(await screen.findByRole("button", { name: /聚焦 AG/ }));
+    expect(container.querySelector(".qt-usage-mobile-readout")?.textContent).toContain("60%");
+    const toggle = screen.getByRole("button", { name: zh["usage.markerNetDetailToggle"] });
+    fireEvent.click(toggle);
+    const panel = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+    expect(panel.textContent).toContain("已观测累计消耗 30%");
+    expect(panel.textContent).toContain("已观测累计恢复 10%");
+    expect(panel.textContent).toContain("未观测净变化 0%");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("满四项仍可进入管理，失效项可排序且色槽不变，移除需二次确认", async () => {
+    const [first] = mockState.settings!.usage_comparison_series!;
+    const others = [1, 2, 3].map((i) => ({ ...first, color_slot: i, window_key: "stale-" + i }));
+    mockState.settings!.usage_comparison_series = [first, ...others];
+    mountChart(true);
+    const add = await screen.findByRole<HTMLButtonElement>("button", { name: "添加组合" });
+    await waitFor(() => expect(add.disabled).toBe(false));
+    fireEvent.click(add);
+    fireEvent.click(await screen.findByRole("button", { name: "管理组合" }));
+    fireEvent.click((await screen.findAllByRole("button", { name: /上移/ }))[1]);
+    await waitFor(() => expect(mockState.settings?.usage_comparison_series).toEqual([others[0], first, ...others.slice(1)]));
+    fireEvent.click(screen.getAllByRole("button", { name: /移除组合/ })[0]);
+    expect(mockState.settings?.usage_comparison_series).toHaveLength(4);
+    fireEvent.click(screen.getByRole("button", { name: "确认移除" }));
+    await waitFor(() => expect(mockState.settings?.usage_comparison_series).toEqual([first, ...others.slice(1)]));
+  });
+
+  it("添加弹窗可切换度量，双度量保留原窗口键，保存失败保留选择", async () => {
+    mockState.histories.ag[0] = { ...mockState.histories.ag[0], remaining: 80, unit: "USD" };
+    mockState.settings!.usage_comparison_series = [];
+    mountChart();
+    const add = await screen.findByRole<HTMLButtonElement>("button", { name: "添加组合" });
+    await waitFor(() => expect(add.disabled).toBe(false));
+    fireEvent.click(add);
+    const metric = await screen.findByRole("combobox", { name: "度量" });
+    fireEvent.change(metric, { target: { value: "absolute" } });
+    vi.mocked(api.patchSettings).mockRejectedValueOnce(new Error("disk"));
+    const submit = screen.getByRole("button", { name: "加入对比" });
+    fireEvent.click(submit);
+    expect((await screen.findByRole("alert")).textContent).toContain("disk");
+    fireEvent.click(submit);
+    await waitFor(() => expect(mockState.settings?.usage_comparison_series).toEqual([
+      { provider_id: "ag", window_key: "Antigravity::team-a::week", metric: "absolute", color_slot: 0 },
+    ]));
+  });
+
+  it("本机无账户引导添加，不显示无效图表", async () => {
+    mockState.settings!.usage_comparison_series = [];
+    const { onAddProvider } = mountChart(true, []);
+    fireEvent.click(await screen.findByRole("button", { name: "添加本机账户" }));
+    expect(onAddProvider).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("slider")).toBeNull();
+  });
+  it("桌面路过和焦点不展开，点击和键盘可开合，外部按下收起", async () => {
+    mountChart();
+    const trigger = await screen.findByRole("button", { name: "组合管理" });
+    fireEvent.mouseEnter(trigger);
+    fireEvent.focus(trigger);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(trigger, { detail: 1 });
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(trigger, { detail: 0 });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(trigger, { detail: 0 });
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("从账户直达时临时查看该账户，不覆盖原组合", async () => {
+    const original = mockState.settings!.usage_comparison_series;
+    mockState.histories.other = mockState.histories.ag;
+    mountChart(false, ["ag", "other"].map((id) => ({ id, name: id, kind: { type: "native", provider: "antigravity" }, enabled: true })), "other");
+    fireEvent.click(await screen.findByRole("button", { name: /取消聚焦 other/ }));
+    expect(await screen.findByRole("button", { name: /聚焦 ag/ })).toBeTruthy();
+    expect(mockState.settings!.usage_comparison_series).toEqual(original);
+  });
+
+  it("图表空格键直接开始定位，桌面点击固定净消耗详情，再点或 Esc 收起", async () => {
+    const [start,,end] = withIntervals();
+    const { container } = mountChart();
+    const chart = await screen.findByRole("slider", { name: /游标/ });
+    fireEvent.keyDown(chart, { key: "Home" });
+    fireEvent.keyDown(chart, { key: " " });
+    fireEvent.keyDown(chart, { key: "End" });
+    fireEvent.keyDown(chart, { key: "Enter" });
+    await waitFor(() => expect(mockState.settings?.usage_marker_lines).toEqual([start, end]));
+    fireEvent.click(screen.getByRole("button", { name: /分析 AG/ }));
+    const net = container.querySelector(".qt-usage-marker-net")!;
+    fireEvent.mouseEnter(net);
+    fireEvent.click(net);
+    expect(screen.getByRole("tooltip").textContent).toContain("已观测累计消耗 30%");
+    fireEvent.click(net);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    fireEvent.focus(net);
+    expect(screen.getByRole("tooltip")).toBeTruthy();
+    fireEvent.keyDown(net, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("重复候选与第二种绝对单位都不可保存", async () => {
+    mockState.histories.ag = ["USD", "CNY"].map((unit) => ({
+      window_key: unit, sampled_at: Date.now() - 3_600_000, unit, remaining: 12,
+    }));
+    mockState.settings!.usage_comparison_series = [{ provider_id: "ag", window_key: "USD", metric: "absolute", color_slot: 1 }];
+    mountChart();
+    await screen.findByRole("slider", { name: /游标/ });
+    fireEvent.click(screen.getByRole("button", { name: "添加组合" }));
+    const submit = screen.getByRole<HTMLButtonElement>("button", { name: "加入对比" });
+    expect(submit.disabled).toBe(true);
+    expect(screen.getByRole("alert").textContent).toContain("已在图中");
+    const windowPicker = screen.getByRole("combobox", { name: "模型或额度窗口" });
+    fireEvent.change(windowPicker, { target: { value: "CNY" } });
+    expect(screen.getByRole("alert").textContent).toContain("USD");
+    expect(submit.disabled).toBe(true);
+  });
+
+  it("部分失效时仍绘制可用曲线，提示可直达管理，排序失败保持顺序", async () => {
+    const selected = mockState.settings!.usage_comparison_series!;
+    selected.push({ ...selected[0], window_key: "stale", color_slot: 2 });
+    mountChart();
+    await screen.findByRole("slider", { name: /游标/ });
+    fireEvent.click(screen.getByRole("button", { name: "1 个组合未显示" }));
+    vi.mocked(api.patchSettings).mockRejectedValueOnce(new Error("disk"));
+    fireEvent.click(screen.getAllByRole("button", { name: "下移" })[0]);
+    expect((await screen.findByRole("alert")).textContent).toContain("disk");
+    expect(mockState.settings!.usage_comparison_series).toEqual(selected);
+    expect(screen.getAllByRole("button", { name: "上移" })[0].hasAttribute("disabled")).toBe(true);
   });
 });

@@ -18,10 +18,11 @@ interface Props {
   single: boolean;
   metric: PrimaryMetric;
   alert?: boolean;
+  renderMeter?: (percent: number) => React.ReactNode;
 }
 
 /** 同一行只突出一个主读数。金额、计次优先保留单位，缺分母不画比例条。 */
-export function MobileQuotaWindow({ data, index, single, metric, alert }: Props) {
+export function MobileQuotaWindow({ data, index, single, metric, alert, renderMeter }: Props) {
   const { lang, t } = useLang();
   const { remaining, total, used, unit, reset_at: reset, is_valid: valid } = data;
   const label = data.plan_name?.trim() ? windowShortLabel(data.plan_name, index, lang)
@@ -64,10 +65,10 @@ export function MobileQuotaWindow({ data, index, single, metric, alert }: Props)
         {valid === false && <span className="qt-quota-unavailable">{t("dav.unavailable")}</span>}
       </div>
     </div>
-    {meter != null && <div className="qt-quota-track" role="meter" aria-label={`${name} · ${t("dav.remaining")}`}
+    {meter != null && (renderMeter ? renderMeter(meter) : <div className="qt-quota-track" role="meter" aria-label={`${name} · ${t("dav.remaining")}`}
       aria-valuemin={0} aria-valuemax={100} aria-valuenow={Number(meter.toFixed(2))}>
       <span className={alert ? "is-alert" : undefined} style={{ width: `${meter}%` }} />
-    </div>}
+    </div>)}
     {(resetTime != null || details.length > 0) && <div className="qt-quota-details">
       {resetTime != null && <time dateTime={new Date(resetTime).toISOString()}>
         <Clock3 size={13} aria-hidden="true" />{t("dav.reset", { time: quotaTime(resetTime, lang) })}

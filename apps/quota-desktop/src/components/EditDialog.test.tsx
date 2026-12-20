@@ -98,9 +98,10 @@ describe("主度量偏好三段控件（T-23）", () => {
     expect(pressedOf(html, zh["edit.primaryMetricAuto"])).toBe("false");
   });
 
-  it("新增条目（initial=null）同样缺省 auto", () => {
+  it("新增条目先选平台，再进入主度量设置（缺省 auto 由 EditDialogFlow 实测）", () => {
     const html = renderDialog(null);
-    expect(pressedOf(html, zh["edit.primaryMetricAuto"])).toBe("true");
+    expect(html).toContain("DeepSeek");
+    expect(html).toContain("Antigravity");
   });
 });
 

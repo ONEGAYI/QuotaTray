@@ -19,6 +19,28 @@ function show(node: React.ReactNode) {
   const client = new QueryClient();
   render(<QueryClientProvider client={client}><LangProvider>{node}</LangProvider></QueryClientProvider>);
 }
+it("快照区只有顶部向下滑过阈值才刷新，缓存保留且标明只读", async () => {
+  vi.mocked(api.webdavStatus).mockResolvedValue({enabled:true, rows:[], error:null});
+  vi.mocked(api.webdavSync).mockResolvedValue({enabled:true, rows:[], error:null});
+  show(<div className="qt-main-content"><DesktopQuotas /></div>);
+  const status = await screen.findByText("只读");
+  const zone = status.closest("section")!;
+  const scroller = zone.parentElement!;
+  await waitFor(() => expect(api.webdavSync).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(screen.getByRole("button",{name:"刷新快照"}).hasAttribute("disabled")).toBe(false));
+  function pull(dy: number) {
+    const point = (y: number) => ({identifier:1, clientY:y, clientX:20});
+    fireEvent.touchStart(zone,{touches:[point(40)]});
+    fireEvent.touchMove(zone,{touches:[point(40+dy)]});
+    fireEvent.touchEnd(zone,{touches:[],changedTouches:[point(40+dy)]});
+  }
+  scroller.scrollTop=110; pull(86);
+  scroller.scrollTop=0; pull(12);
+  expect(api.webdavSync).toHaveBeenCalledTimes(1);
+  pull(86);
+  await waitFor(() => expect(api.webdavSync).toHaveBeenCalledTimes(2));
+});
+
 const off = { enabled: false, rows: [], error: null };
 it("手机启动、手动刷新与回前台失败后保留各窗口和原查询时刻，错误不原样回显", async () => {
   const cached = { enabled: true, rows: [{ provider:"codex", at: 1700000000000, windows: [

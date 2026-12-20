@@ -370,3 +370,22 @@ export function groupUsageByPool(
   });
   return order.map((id) => groups.get(id)!);
 }
+
+/** 稳定的后端窗口 ID 优先。快照临时 ID 每次采样都会变化，脚本等用未本地化的名称和重名序号。 */
+export function homeWindows(items: UsagePoolItem[], ids?: string[]) {
+  const counts = new Map<string, number>();
+  return items.map(item => {
+    const id = ids?.[item.index];
+    const name = item.data.plan_name ?? "";
+    const n = counts.get(name) ?? 0;
+    counts.set(name, n + 1);
+    const key = id && !id.startsWith("tray:snapshot:") ? "id:" + id : JSON.stringify([name, n]);
+    return { ...item, key };
+  });
+}
+
+export function chosenHomeWindows<T extends { key: string }>(items: T[], pins: string[]): T[] {
+  const found = pins.map(key => items.find(x => x.key === key));
+  const fallback = items.filter(x => !found.includes(x));
+  return [0, 1].map(i => found[i] ?? fallback.shift()).filter((x): x is T => !!x);
+}

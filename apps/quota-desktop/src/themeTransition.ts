@@ -63,6 +63,7 @@ export function applyThemeTransition(
 ): void {
   const applyDom = () => document.documentElement.classList.toggle("dark", next === "dark");
   if (
+    document.documentElement.dataset.qtMotion === "still" ||
     typeof document.startViewTransition !== "function" ||
     window.matchMedia("(prefers-reduced-motion: reduce)").matches
   ) {
