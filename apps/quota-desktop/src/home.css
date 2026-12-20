@@ -1,12 +1,28 @@
 /* 首页只改变卡片与页签；拖排仍以 .qt-main-content 为滚动容器。 */
 .qt-app-shell.is-desktop .qt-page-heading { align-items: center; gap: 10px; margin-bottom: 16px; flex-wrap: wrap; }
-.qt-page-heading .qt-page-tabs { gap: 18px; align-items: stretch; }
-.qt-page-heading .qt-page-tabs::before { pointer-events: none; }
-.qt-page-heading .qt-page-tab { font-size: 20px; padding-block: 5px; }
+.qt-page-heading .qt-page-tabs {
+  display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); padding: 4px;
+  align-items: stretch; gap: 0; border-radius: 999px;
+  background: color-mix(in srgb,var(--qt-text-soft) 11%,transparent);
+  box-shadow: inset 1px 1px 3px var(--qt-shadow),0 1px var(--qt-glint);
+}
+.qt-page-heading .qt-page-tabs::before {
+  pointer-events: none; inset: 4px auto 4px 4px; width: calc(50% - 4px); border-radius: inherit;
+  background: linear-gradient(115deg,var(--qt-surface),var(--qt-frost));
+  box-shadow: inset 0 1px var(--qt-glint),0 2px 5px var(--qt-shadow);
+  transition: transform var(--qt-dur-4) var(--qt-ease);
+}
+.qt-page-tabs:has(#qt-tab-usage.is-active)::before { transform: translateX(100%); }
+.qt-page-heading .qt-page-tab {
+  font-size: 15px; padding: 6px 16px; min-height: 34px; border-radius: inherit;
+  color: var(--qt-text-soft); white-space: nowrap;
+}
 .qt-page-heading .qt-page-tab.is-active { color: var(--qt-accent-strong); }
-.qt-page-heading .qt-page-tab.is-active::after {
-  content: ""; position: absolute; inset: auto 8% -3px; height: 3px; border-radius: 999px;
-  background: linear-gradient(90deg, var(--qt-accent), var(--qt-mint, var(--qt-success)), var(--qt-gold, var(--qt-warning)));
+.qt-page-heading .qt-page-tab:focus-visible { outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) { .qt-page-heading .qt-page-tabs::before { transition: none; } }
+/* 聚焦页的滚动高度可能不足以滚过快照标题；保留组件挂载及其分池选择。 */
+body.qt-mobile-runtime .qt-panel-page:has(.qt-home.is-focused) :is(.qt-dav-remote,.qt-dav-local) {
+  display: none;
 }
 .qt-home {
   --home-ease: cubic-bezier(.18, 1, .28, 1);
