@@ -48,7 +48,7 @@ export function HomeDeck({ entries, onUsage, children, visible = true }: {
       // Android 同步开启后，本机列表上方还有电脑快照；聚焦滚到本机栏，不跳回快照顶端。
       const offset = root.current!.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
       scroller.scrollTop = focus ? (document.body.classList.contains("qt-mobile-runtime")
-        ? Math.max(0, scroller.scrollTop + offset - 12) : 0) : scroll.current;
+        ? Math.max(0, scroller.scrollTop + offset) : 0) : scroll.current;
     }
     const from = Array.from(root.current?.querySelectorAll<HTMLElement>("[data-card-id]") ?? [])
       .find(card => card.dataset.cardId === last);
