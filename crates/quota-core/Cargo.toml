@@ -19,6 +19,8 @@ getrandom = { workspace = true }
 keyring-core = { workspace = true }
 base64 = { workspace = true }
 dirs = { workspace = true }
+# MSRV 1.88 尚无 std 文件锁；防止 GUI 与 CLI 同时兑换一次性刷新令牌。
+fs2 = "0.4.3"
 reqwest = { workspace = true }
 url = { workspace = true }
 zeroize = { workspace = true }
