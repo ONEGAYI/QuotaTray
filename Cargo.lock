@@ -3534,7 +3534,7 @@ dependencies = [
 
 [[package]]
 name = "quota-cli"
-version = "0.24.1"
+version = "0.25.0"
 dependencies = [
  "arboard",
  "async-trait",
@@ -3555,7 +3555,7 @@ dependencies = [
 
 [[package]]
 name = "quota-core"
-version = "0.24.1"
+version = "0.25.0"
 dependencies = [
  "aes-gcm",
  "android-native-keyring-store",
@@ -3589,7 +3589,7 @@ dependencies = [
 
 [[package]]
 name = "quota-desktop"
-version = "0.24.1"
+version = "0.25.0"
 dependencies = [
  "aes-gcm",
  "argon2",

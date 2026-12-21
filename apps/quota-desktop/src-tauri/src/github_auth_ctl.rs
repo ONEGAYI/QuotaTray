@@ -15,8 +15,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use quota_core::Vault;
 use quota_core::github_auth::{
-    DevicePollOutcome, GITHUB_DEVICE_VERIFICATION_URI, GithubAuthError, clear_github_auth,
-    fetch_github_login, load_github_auth, poll_device_token, resolve_client_id, save_github_auth,
+    DevicePollOutcome, DevicePollWithRenewal, GITHUB_DEVICE_VERIFICATION_URI, GithubAuthError,
+    GithubRenewal, clear_github_auth, fetch_github_login, load_github_auth,
+    poll_device_token_with_renewal, resolve_client_id, save_github_auth_with_renewal,
     start_device_flow,
 };
 use quota_core::update::{DualHttpClients, build_dual_http_clients};
@@ -267,6 +268,7 @@ impl GithubAuthCtl {
         vault: &Vault,
         access_token: &str,
         login: Option<String>,
+        renewal: Option<&GithubRenewal>,
     ) -> Result<Option<GithubAuthStatusDto>, GithubAuthError> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if guard.generation != session_id
@@ -277,7 +279,7 @@ impl GithubAuthCtl {
         {
             return Ok(None);
         }
-        let saved = save_github_auth(data_root, vault, access_token, login)?;
+        let saved = save_github_auth_with_renewal(data_root, vault, access_token, login, renewal)?;
         guard.active = None;
         guard.last_error = None;
         Ok(Some(GithubAuthStatusDto::SignedIn { login: saved.login }))
@@ -330,7 +332,7 @@ pub(crate) trait PollTransport: Send {
         &mut self,
         client_id: &str,
         device_code: &str,
-    ) -> Result<DevicePollOutcome, GithubAuthError>;
+    ) -> Result<DevicePollWithRenewal, GithubAuthError>;
 
     async fn fetch_login(&mut self, access_token: &str) -> Result<Option<String>, GithubAuthError>;
 }
@@ -365,10 +367,10 @@ impl PollTransport for AppPollTransport {
         &mut self,
         client_id: &str,
         device_code: &str,
-    ) -> Result<DevicePollOutcome, GithubAuthError> {
+    ) -> Result<DevicePollWithRenewal, GithubAuthError> {
         self.refresh_clients_if_needed();
         let (direct, proxied) = self.clients.as_dyn();
-        poll_device_token(direct, proxied, client_id, device_code).await
+        poll_device_token_with_renewal(direct, proxied, client_id, device_code).await
     }
 
     async fn fetch_login(&mut self, access_token: &str) -> Result<Option<String>, GithubAuthError> {
@@ -466,18 +468,18 @@ pub(crate) async fn drive_device_poll_loop(
         }
 
         match outcome {
-            Ok(DevicePollOutcome::Pending) => {
+            Ok((DevicePollOutcome::Pending, _)) => {
                 last_transient_error = None;
                 continue;
             }
-            Ok(DevicePollOutcome::SlowDown { interval }) => {
+            Ok((DevicePollOutcome::SlowDown { interval }, _)) => {
                 last_transient_error = None;
                 interval_secs = interval
                     .unwrap_or_else(|| interval_secs.saturating_add(SLOW_DOWN_STEP_SECS))
                     .max(MIN_POLL_INTERVAL_SECS);
                 continue;
             }
-            Ok(DevicePollOutcome::Authorized { access_token }) => {
+            Ok((DevicePollOutcome::Authorized { access_token }, renewal)) => {
                 let login = tokio::select! {
                     biased;
                     _ = session.cancel.wait_cancelled() => return PollLoopExit::Superseded,
@@ -498,6 +500,7 @@ pub(crate) async fn drive_device_poll_loop(
                     session.vault,
                     access_token.as_str(),
                     login,
+                    renewal.as_ref(),
                 ) {
                     Ok(Some(status)) => return PollLoopExit::Authorized(status),
                     Ok(None) => return PollLoopExit::Superseded,
@@ -509,13 +512,13 @@ pub(crate) async fn drive_device_poll_loop(
                     }
                 }
             }
-            Ok(DevicePollOutcome::Expired) => {
+            Ok((DevicePollOutcome::Expired, _)) => {
                 return session.finish_with_error(session.lang.err_github_oauth_expired());
             }
-            Ok(DevicePollOutcome::Denied) => {
+            Ok((DevicePollOutcome::Denied, _)) => {
                 return session.finish_with_error(session.lang.err_github_oauth_denied());
             }
-            Ok(DevicePollOutcome::Failed(reason)) => {
+            Ok((DevicePollOutcome::Failed(reason), _)) => {
                 log::warn!("GitHub Device Flow 授权失败：{reason}");
                 return session.finish_with_error(session.lang.err_github_oauth_failed(&reason));
             }
@@ -698,7 +701,9 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use quota_core::InMemoryStore;
-    use quota_core::github_auth::{GITHUB_AUTH_FILE, github_auth_path, mark_github_auth_invalid};
+    use quota_core::github_auth::{
+        GITHUB_AUTH_FILE, github_auth_path, mark_github_auth_invalid, save_github_auth,
+    };
     use quota_core::http::HttpError;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -712,7 +717,7 @@ mod tests {
     }
 
     struct ScriptedTransport {
-        polls: VecDeque<Result<DevicePollOutcome, GithubAuthError>>,
+        polls: VecDeque<Result<DevicePollWithRenewal, GithubAuthError>>,
         login_res: Option<Result<Option<String>, GithubAuthError>>,
         poll_times: Vec<tokio::time::Instant>,
         poll_count: Arc<AtomicUsize>,
@@ -724,7 +729,10 @@ mod tests {
             login_res: Result<Option<String>, GithubAuthError>,
         ) -> Self {
             Self {
-                polls: polls.into(),
+                polls: polls
+                    .into_iter()
+                    .map(|r| r.map(|outcome| (outcome, None)))
+                    .collect(),
                 login_res: Some(login_res),
                 poll_times: Vec::new(),
                 poll_count: Arc::new(AtomicUsize::new(0)),
@@ -738,12 +746,12 @@ mod tests {
             &mut self,
             _client_id: &str,
             _device_code: &str,
-        ) -> Result<DevicePollOutcome, GithubAuthError> {
+        ) -> Result<DevicePollWithRenewal, GithubAuthError> {
             self.poll_times.push(tokio::time::Instant::now());
             self.poll_count.fetch_add(1, Ordering::SeqCst);
             self.polls
                 .pop_front()
-                .unwrap_or(Ok(DevicePollOutcome::Pending))
+                .unwrap_or(Ok((DevicePollOutcome::Pending, None)))
         }
 
         async fn fetch_login(
@@ -891,11 +899,26 @@ mod tests {
                 Ok(DevicePollOutcome::Pending),
                 Ok(DevicePollOutcome::SlowDown { interval: None }),
                 Ok(DevicePollOutcome::SlowDown { interval: Some(12) }),
-                Ok(DevicePollOutcome::Authorized {
-                    access_token: token.to_string().into(),
-                }),
             ],
             Ok(Some("octocat".into())),
+        );
+        // 让真实 Device Flow 解析器提供密钥对，覆盖控制器向存储传递续期信息的边界。
+        struct LoginHttp(&'static str);
+        #[async_trait]
+        impl quota_core::http::HttpClient for LoginHttp {
+            async fn execute(
+                &self,
+                _: quota_core::http::HttpRequest,
+            ) -> Result<quota_core::http::HttpResponse, HttpError> {
+                Ok(quota_core::http::HttpResponse {
+                    status: 200,
+                    body: serde_json::json!({"access_token":self.0,"expires_in":28800,"refresh_token":"desktop_renewal_test","refresh_token_expires_in":15897600}).to_string(),
+                    raw: vec![],
+                })
+            }
+        }
+        transport.polls.push_back(
+            poll_device_token_with_renewal(&LoginHttp(token), None, "cid", "dc_secret_999").await,
         );
 
         let exit = drive_device_poll_loop(
@@ -938,6 +961,15 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join(GITHUB_AUTH_FILE)).unwrap();
         assert!(!raw.contains(token), "磁盘不得落明文 token");
         assert!(raw.contains("v1:"), "磁盘应存密文");
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            json["renewal"]["refresh_token_enc"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("v1:"))
+        );
+        assert!(!raw.contains("desktop_renewal_test"));
+        let dto = serde_json::to_string(&ctl.current_status(&dir)).unwrap();
+        assert!(!dto.contains("renewal") && !dto.contains("token") && !dto.contains("v1:"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1235,6 +1267,7 @@ mod tests {
                 &vault,
                 "gho_stale_must_not_save",
                 Some("stale".into()),
+                None,
             )
             .unwrap(),
             None,

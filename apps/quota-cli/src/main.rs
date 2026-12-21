@@ -748,11 +748,7 @@ async fn auto_update_hint(ctx: &Ctx) {
     // 设置页写入），保证两入口对 GitHub 的出口一致
     let proxy = update::proxy_url_of(prefs.update_proxy_port);
     // 单轮直连/代理各 2s，未配置代理则 4s；所有网络步骤共享 5s 截止时间。
-    let per_channel = if proxy.is_some() {
-        std::time::Duration::from_secs(2)
-    } else {
-        std::time::Duration::from_secs(4)
-    };
+    let per_channel = update::startup_channel_timeout(proxy.is_some());
     let Ok(clients) = quota_core::update::build_dual_http_clients(per_channel, proxy.as_deref())
     else {
         return;

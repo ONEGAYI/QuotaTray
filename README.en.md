@@ -271,6 +271,7 @@ Credential fields in ~/.quotatray/config.json (v1:<base64>, versioned & authenti
 
 - Checks GitHub Releases via a direct-first, proxy-fallback dual channel and persists `ETag` (`304 Not Modified` consumes zero API quota).
 - On shared proxy/TUN exits hitting GitHub's 60 req/hr anonymous limit, sign in via **Settings → Update** or `quota update login` (GitHub OAuth Device Flow, public read-only scope) to raise your personal quota to **5,000 req/hr**.
+- When GitHub issues a refresh token, QuotaTray stores it encrypted and renews access during update checks. If your previous sign-in has expired, sign in once after upgrading. Temporary network failures leave your credentials in place for the next check.
 
 **Build from source** (requires Rust ≥ 1.88, Node.js, pnpm):
 
