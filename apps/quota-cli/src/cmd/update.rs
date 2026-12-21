@@ -442,7 +442,7 @@ async fn run_login_with(
     let started = Instant::now();
     let mut logical_elapsed = Duration::ZERO;
 
-    let access_token = loop {
+    let (access_token, renewal) = loop {
         let wait_dur = Duration::from_secs(interval_secs);
         let elapsed = started.elapsed().max(logical_elapsed);
         if elapsed.saturating_add(wait_dur) > expires_in {
@@ -455,7 +455,7 @@ async fn run_login_with(
         }
         logical_elapsed = logical_elapsed.saturating_add(wait_dur);
 
-        match quota_core::poll_device_token(
+        match quota_core::github_auth::poll_device_token_with_renewal(
             session.direct,
             session.proxied,
             session.client_id,
@@ -463,23 +463,25 @@ async fn run_login_with(
         )
         .await
         {
-            Ok(DevicePollOutcome::Authorized { access_token }) => break access_token,
-            Ok(DevicePollOutcome::Pending) => continue,
-            Ok(DevicePollOutcome::SlowDown { interval }) => {
+            Ok((DevicePollOutcome::Authorized { access_token }, renewal)) => {
+                break (access_token, renewal);
+            }
+            Ok((DevicePollOutcome::Pending, _)) => continue,
+            Ok((DevicePollOutcome::SlowDown { interval }, _)) => {
                 interval_secs = match interval {
                     Some(secs) => secs.max(interval_secs).max(5),
                     None => interval_secs.saturating_add(5),
                 };
             }
-            Ok(DevicePollOutcome::Denied) => {
+            Ok((DevicePollOutcome::Denied, _)) => {
                 let _ = writeln!(err, "{}", t(lang, T::UpdateLoginDenied));
                 return 1;
             }
-            Ok(DevicePollOutcome::Expired) => {
+            Ok((DevicePollOutcome::Expired, _)) => {
                 let _ = writeln!(err, "{}", t(lang, T::UpdateLoginExpired));
                 return 1;
             }
-            Ok(DevicePollOutcome::Failed(reason)) => {
+            Ok((DevicePollOutcome::Failed(reason), _)) => {
                 let _ = writeln!(err, "{}", texts::update_login_failed_reason(lang, &reason));
                 return 1;
             }
@@ -500,11 +502,12 @@ async fn run_login_with(
         .await
         .ok()
         .flatten();
-    let saved = match quota_core::save_github_auth(
+    let saved = match quota_core::github_auth::save_github_auth_with_renewal(
         &session.ctx.data_root(),
         &vault,
         &access_token,
         login,
+        renewal.as_ref(),
     ) {
         Ok(record) => record,
         Err(e) => {
@@ -1472,7 +1475,13 @@ mod tests {
             Box::new(|_| resp_with_headers(200, r#"{"error":"slow_down","interval":10}"#, vec![])),
             Box::new(|_| resp_with_headers(200, r#"{"error":"slow_down"}"#, vec![])),
             Box::new(move |_| {
-                resp_with_headers(200, format!(r#"{{"access_token":"{token}"}}"#), vec![])
+                resp_with_headers(
+                    200,
+                    format!(
+                        r#"{{"access_token":"{token}","expires_in":28800,"refresh_token":"cli_renewal_test","refresh_token_expires_in":15897600}}"#
+                    ),
+                    vec![],
+                )
             }),
             Box::new(|_| resp_with_headers(200, r#"{"login":"octocat"}"#, vec![])),
         ]);
@@ -1520,6 +1529,14 @@ mod tests {
         let raw_file =
             std::fs::read_to_string(quota_core::github_auth_path(&ctx.data_root())).unwrap();
         assert!(!raw_file.contains(token), "磁盘文件绝不可含明文 token");
+        let json: serde_json::Value = serde_json::from_str(&raw_file).unwrap();
+        assert!(
+            json["renewal"]["refresh_token_enc"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("v1:"))
+        );
+        assert_eq!(json["renewal"]["client_id"], "Ov23test");
+        assert!(!raw_file.contains("cli_renewal_test") && !out_str.contains("cli_renewal_test"));
         let rec = quota_core::load_github_auth(&ctx.data_root())
             .unwrap()
             .unwrap();

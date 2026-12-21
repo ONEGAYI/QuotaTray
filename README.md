@@ -271,6 +271,7 @@ quota update login|logout           # GitHub OAuth 登录/退出，提升更新�
 
 - 定期或手动检查 GitHub Releases，自动按直连优先、失败经代理兜底的双通道请求，并持久化 ETag 缓存（`304 Not Modified` 不消耗限额）。
 - 若处于 TUN 或共享代理出口遭遇匿名 60 次/小时限流，可在「设置 · 更新」或执行 `quota update login` 登录 GitHub（OAuth Device Flow，仅公开只读权限），立即将限额提升至 **5,000 次/小时**。
+- 如果 GitHub 返回了刷新令牌，QuotaTray 会加密保存，并在检查更新时自动续期。旧版授权若已失效，请在新版重新登录一次。网络暂时不可用时会保留授权，留待下次检查重试。
 
 **从源码构建**（要求 Rust ≥ 1.88、Node.js、pnpm）：
 
