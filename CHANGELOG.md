@@ -2,6 +2,18 @@
 
 本项目所有显著变更记录于此文件。格式基于 [Keep a CHANGELOG](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [0.24.1] - 2026-12-21
+
+本版修复 Windows 托盘浮窗冷启动时的底色闪变，让加载占位与实际内容对齐。
+
+### 问题修复
+
+**托盘浮窗冷启动**（Windows，`fcc9c7a`、`3a8721d`）
+
+- 建窗时沿用上次同步的色谱，按当前明暗模式选择底色。数据就绪后只淡入内容，背景保持不变。
+- 对齐骨架屏的选择器、圆环和页脚，消除紧凑模式下多余的滚动区域。
+- 系统开启“减少动态”时跳过或停止淡入，恢复动效后不再重播。
+
 ## [0.24.0] - 2026-12-20
 
 本版以「松金」为默认色谱，重做账户总览、托盘、设置和使用统计。更新后可在「设置 → 外观」切换色谱、明暗模式、布局密度、动效和光效强度。
@@ -1200,6 +1212,7 @@
 - CLI 中 clap 内置的错误骨架文案（`error:` / `Usage:`）为库英文原文，无法翻译（生态限制）（#4）
 
 <!-- 变更链接 -->
+[0.24.1]: https://github.com/ONEGAYI/QuotaTray/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.23.0...v0.24.0
 [0.23.0]: https://github.com/ONEGAYI/QuotaTray/compare/v0.22.4...v0.23.0
 [0.22.4]: https://github.com/ONEGAYI/QuotaTray/compare/v0.22.3...v0.22.4
