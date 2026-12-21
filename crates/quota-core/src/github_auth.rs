@@ -2,10 +2,10 @@
 //!
 //! 职责边界：
 //! - 使用 RFC 8628 Device Flow（空 scope，仅用于提升 GitHub API 公开接口额度）；
-//! - 访问令牌经 [`Vault`] 以独立 AAD（[`GITHUB_AUTH_AAD`]）加密后落盘至
+//! - 访问令牌与可选的刷新令牌经 [`Vault`] 使用不同 AAD 分别加密，整组原子落盘至
 //!   `<data_root>/github_auth.json`，不进入 `config.json` 与 `.qtray-export` 迁移包；
 //! - 所有网络请求均遵循「直连优先、失败且有代理时经代理重试」双通道策略；
-//! - 严格遵循安全红线：明文 `access_token` 与 `device_code` 绝不落盘、绝不进入
+//! - 严格遵循安全红线：明文 `access_token`、`refresh_token` 与 `device_code` 绝不落盘、绝不进入
 //!   `Debug` 输出或错误文案。
 
 use std::path::{Path, PathBuf};
@@ -171,43 +171,136 @@ impl GithubAuthError {
 
 // ---- 加密存储 --------------------------------------------------------------
 
-/// 读取持久化 GitHub 认证记录；文件不存在返回 `Ok(None)`。
-pub fn load_github_auth(data_root: &Path) -> Result<Option<GithubAuthRecord>, GithubAuthError> {
-    let path = github_auth_path(data_root);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(GithubAuthError::Io(e)),
-    };
-    let record: GithubAuthRecord =
-        serde_json::from_str(&text).map_err(|e| GithubAuthError::Parse(e.to_string()))?;
-    Ok(Some(record))
+const REFRESH_AAD: &str = "github-update-oauth-refresh";
+const REFRESH_MARGIN_SECS: i64 = 300;
+
+/// 仅在 Device Flow 成功到加密保存之间持有；不实现 Serialize 或 Debug。
+pub struct GithubRenewal {
+    refresh_token: Zeroizing<String>,
+    client_id: String,
+    expires_at: i64,
+    refresh_expires_at: Option<i64>,
 }
 
-/// 加密并原子落盘 GitHub 访问令牌，同时将 `invalid` 置为 `false`。
+#[derive(Serialize, Deserialize)]
+struct StoredRenewal {
+    refresh_token_enc: String,
+    client_id: String,
+    expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_expires_at: Option<i64>,
+}
+
+// 保留原公开记录和磁盘顶层字段。旧版没有 renewal，不能假设其令牌会过期。
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StoredAuth {
+    #[serde(flatten)]
+    pub record: GithubAuthRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renewal: Option<StoredRenewal>,
+}
+
+impl StoredAuth {
+    pub fn renewable(&self) -> bool {
+        self.renewal.is_some()
+    }
+
+    pub fn due(&self) -> bool {
+        self.renewal
+            .as_ref()
+            .is_some_and(|r| r.expires_at <= chrono::Utc::now().timestamp() + REFRESH_MARGIN_SECS)
+    }
+
+    pub fn expired(&self) -> bool {
+        self.renewal
+            .as_ref()
+            .is_some_and(|r| r.expires_at <= chrono::Utc::now().timestamp())
+    }
+
+    fn encrypt(
+        vault: &Vault,
+        token: &str,
+        login: Option<String>,
+        renewal: Option<&GithubRenewal>,
+    ) -> Result<Self, GithubAuthError> {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(GithubAuthError::InvalidInput(
+                "GitHub 访问令牌不能为空".into(),
+            ));
+        }
+        let record = GithubAuthRecord {
+            token_enc: vault.encrypt(token, GITHUB_AUTH_AAD)?,
+            login: login
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            invalid: false,
+        };
+        let renewal = renewal
+            .map(|r| -> Result<_, VaultError> {
+                Ok(StoredRenewal {
+                    refresh_token_enc: vault.encrypt(&r.refresh_token, REFRESH_AAD)?,
+                    client_id: r.client_id.clone(),
+                    expires_at: r.expires_at,
+                    refresh_expires_at: r.refresh_expires_at,
+                })
+            })
+            .transpose()?;
+        Ok(Self { record, renewal })
+    }
+}
+
+// 只在读改写临界区持有；联网期间允许重新登录和清除，回包提交时再比较旧密文。
+fn auth_lock(root: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(root)?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.join("github_auth.lock"))?;
+    fs2::FileExt::lock_exclusive(&file)?;
+    Ok(file)
+}
+
+/// 读取持久化 GitHub 认证记录；文件不存在返回 `Ok(None)`。
+pub fn load_github_auth(data_root: &Path) -> Result<Option<GithubAuthRecord>, GithubAuthError> {
+    Ok(load_stored_auth(data_root)?.map(|stored| stored.record))
+}
+
+pub(crate) fn load_stored_auth(data_root: &Path) -> Result<Option<StoredAuth>, GithubAuthError> {
+    let text = match std::fs::read_to_string(github_auth_path(data_root)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    serde_json::from_str(&text)
+        .map(Some)
+        .map_err(|_| GithubAuthError::Parse("GitHub 授权记录格式错误".into()))
+}
+
+/// 兼容仅有访问令牌的旧登录入口。
 pub fn save_github_auth(
     data_root: &Path,
     vault: &Vault,
     token: &str,
     login: Option<String>,
 ) -> Result<GithubAuthRecord, GithubAuthError> {
-    let token = token.trim();
-    if token.is_empty() {
-        return Err(GithubAuthError::InvalidInput(
-            "GitHub 访问令牌不能为空".into(),
-        ));
-    }
-    let login = login
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let token_enc = vault.encrypt(token, GITHUB_AUTH_AAD)?;
-    let record = GithubAuthRecord {
-        token_enc,
-        login,
-        invalid: false,
-    };
-    write_record_atomic(data_root, &record)?;
-    Ok(record)
+    save_github_auth_with_renewal(data_root, vault, token, login, None)
+}
+
+/// 一次原子替换整组授权，避免跨登录复用旧的刷新令牌。
+pub fn save_github_auth_with_renewal(
+    data_root: &Path,
+    vault: &Vault,
+    token: &str,
+    login: Option<String>,
+    renewal: Option<&GithubRenewal>,
+) -> Result<GithubAuthRecord, GithubAuthError> {
+    let stored = StoredAuth::encrypt(vault, token, login, renewal)?;
+    let _lock = auth_lock(data_root)?;
+    write_record_atomic(data_root, &stored)?;
+    Ok(stored.record)
 }
 
 /// 使用 [`GITHUB_AUTH_AAD`] 解密持久化记录中的 GitHub 访问令牌。
@@ -224,14 +317,15 @@ pub fn decrypt_github_token(
 pub fn mark_github_auth_invalid(
     data_root: &Path,
 ) -> Result<Option<GithubAuthRecord>, GithubAuthError> {
-    let Some(mut record) = load_github_auth(data_root)? else {
+    let _lock = auth_lock(data_root)?;
+    let Some(mut stored) = load_stored_auth(data_root)? else {
         return Ok(None);
     };
-    if !record.invalid {
-        record.invalid = true;
-        write_record_atomic(data_root, &record)?;
+    if !stored.record.invalid {
+        stored.record.invalid = true;
+        write_record_atomic(data_root, &stored)?;
     }
-    Ok(Some(record))
+    Ok(Some(stored.record))
 }
 
 /// CAS 标记持久化记录失效：仅当磁盘记录存在、`token_enc == expected_token_enc` 且当前
@@ -242,20 +336,25 @@ pub fn mark_github_auth_invalid_if_matches(
     data_root: &Path,
     expected_token_enc: &str,
 ) -> Result<bool, GithubAuthError> {
-    let Some(mut record) = load_github_auth(data_root)? else {
+    let _lock = auth_lock(data_root)?;
+    let Some(mut stored) = load_stored_auth(data_root)? else {
         return Ok(false);
     };
-    if record.invalid || record.token_enc != expected_token_enc {
+    if stored.record.invalid || stored.record.token_enc != expected_token_enc {
         return Ok(false);
     }
-    record.invalid = true;
-    write_record_atomic(data_root, &record)?;
+    stored.record.invalid = true;
+    write_record_atomic(data_root, &stored)?;
     Ok(true)
 }
 
 /// 清除持久化 GitHub 认证记录（文件不存在时幂等成功）。
 pub fn clear_github_auth(data_root: &Path) -> Result<(), GithubAuthError> {
     let path = github_auth_path(data_root);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    let _lock = auth_lock(data_root)?;
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -263,7 +362,7 @@ pub fn clear_github_auth(data_root: &Path) -> Result<(), GithubAuthError> {
     }
 }
 
-fn write_record_atomic(data_root: &Path, record: &GithubAuthRecord) -> Result<(), GithubAuthError> {
+fn write_record_atomic(data_root: &Path, record: &StoredAuth) -> Result<(), GithubAuthError> {
     std::fs::create_dir_all(data_root)?;
     let bytes =
         serde_json::to_vec_pretty(record).map_err(|e| GithubAuthError::Parse(e.to_string()))?;
@@ -390,6 +489,20 @@ pub async fn poll_device_token(
     client_id: &str,
     device_code: &str,
 ) -> Result<DevicePollOutcome, GithubAuthError> {
+    poll_device_token_with_renewal(direct, proxied, client_id, device_code)
+        .await
+        .map(|(outcome, _)| outcome)
+}
+
+pub type DevicePollWithRenewal = (DevicePollOutcome, Option<GithubRenewal>);
+
+/// 登录入口同时接收可选续期信息；旧轮询接口保留仅取访问令牌的约定。
+pub async fn poll_device_token_with_renewal(
+    direct: &dyn HttpClient,
+    proxied: Option<&dyn HttpClient>,
+    client_id: &str,
+    device_code: &str,
+) -> Result<DevicePollWithRenewal, GithubAuthError> {
     let client_id = client_id.trim();
     let device_code = device_code.trim();
     if client_id.is_empty() {
@@ -411,7 +524,7 @@ async fn poll_device_token_single(
     http: &dyn HttpClient,
     client_id: &str,
     device_code: &str,
-) -> Result<DevicePollOutcome, GithubAuthError> {
+) -> Result<DevicePollWithRenewal, GithubAuthError> {
     let body = form_urlencoded::Serializer::new(String::new())
         .append_pair("client_id", client_id)
         .append_pair("device_code", device_code)
@@ -426,29 +539,15 @@ async fn poll_device_token_single(
         });
     }
 
-    #[derive(Deserialize)]
-    struct RawTokenPoll {
-        #[serde(default)]
-        access_token: Option<String>,
-        #[serde(default)]
-        error: Option<String>,
-        #[serde(default)]
-        error_description: Option<String>,
-        #[serde(default)]
-        interval: Option<u64>,
-    }
-
-    let raw: RawTokenPoll = serde_json::from_str(&resp.body)
-        .map_err(|e| GithubAuthError::Parse(redact::redact_with_request(&e.to_string(), &req)))?;
-
-    if let Some(token) = raw
-        .access_token
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(DevicePollOutcome::Authorized {
-            access_token: Zeroizing::new(token),
-        });
+    let mut raw: TokenResponse = serde_json::from_str(&resp.body)
+        .map_err(|_| GithubAuthError::Parse("GitHub 授权响应格式错误".into()))?;
+    if let Some(token) = raw.take_access() {
+        return Ok((
+            DevicePollOutcome::Authorized {
+                access_token: token,
+            },
+            raw.take_renewal(client_id),
+        ));
     }
 
     let Some(error) = raw
@@ -478,6 +577,192 @@ async fn poll_device_token_single(
                 .unwrap_or(other);
             Ok(DevicePollOutcome::Failed(redact_and_limit(reason, &req)))
         }
+    }
+    .map(|outcome| (outcome, None))
+}
+
+#[derive(Deserialize)]
+struct TokenResponse {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<i64>,
+    refresh_token_expires_in: Option<i64>,
+    error: Option<String>,
+    error_description: Option<String>,
+    interval: Option<u64>,
+}
+
+impl TokenResponse {
+    fn take_access(&mut self) -> Option<Zeroizing<String>> {
+        self.access_token
+            .take()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| Zeroizing::new(s.trim().to_owned()))
+    }
+
+    fn take_renewal(&mut self, client_id: &str) -> Option<GithubRenewal> {
+        let refresh_token = self.refresh_token.take().filter(|s| !s.trim().is_empty())?;
+        let now = chrono::Utc::now().timestamp();
+        let expires_at = now.checked_add(self.expires_in.filter(|v| *v >= 0)?)?;
+        Some(GithubRenewal {
+            refresh_token: Zeroizing::new(refresh_token),
+            client_id: client_id.to_owned(),
+            expires_at,
+            refresh_expires_at: self
+                .refresh_token_expires_in
+                .and_then(|s| now.checked_add(s)),
+        })
+    }
+}
+
+pub(crate) enum RefreshResult {
+    Rotated(StoredAuth),
+    Invalidated,
+    Deferred,
+    Superseded,
+    StorageFailed,
+}
+
+enum Exchange {
+    Tokens(Zeroizing<String>, GithubRenewal),
+    Rejected,
+    Retry,
+}
+
+// 刷新响应不进入日志、错误详情或前端。只有令牌端点的明确拒绝才要求重新登录。
+async fn exchange(http: &dyn HttpClient, client_id: &str, secret: &str) -> Exchange {
+    let body = form_urlencoded::Serializer::new(String::new())
+        .append_pair("client_id", client_id)
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("refresh_token", secret)
+        .finish();
+    let req = github_oauth_post(GITHUB_ACCESS_TOKEN_URL, body).with_declared_secret(secret);
+    let Ok(resp) = http.execute(req).await else {
+        return Exchange::Retry;
+    };
+    let Ok(mut raw) = serde_json::from_str::<TokenResponse>(&resp.body) else {
+        return Exchange::Retry;
+    };
+    if matches!(resp.status, 200 | 400) && raw.error.as_deref() == Some("bad_refresh_token") {
+        return Exchange::Rejected;
+    }
+    if !resp.is_success() || raw.error.is_some() {
+        return Exchange::Retry;
+    }
+    match (raw.take_access(), raw.take_renewal(client_id)) {
+        (Some(access), Some(renewal)) => Exchange::Tokens(access, renewal),
+        _ => Exchange::Retry,
+    }
+}
+
+fn invalidate_refresh(
+    root: &Path,
+    expected: &GithubAuthRecord,
+) -> Result<RefreshResult, GithubAuthError> {
+    if mark_github_auth_invalid_if_matches(root, &expected.token_enc)? {
+        Ok(RefreshResult::Invalidated)
+    } else {
+        Ok(RefreshResult::Superseded)
+    }
+}
+
+fn still_current(root: &Path, expected: &GithubAuthRecord) -> Result<bool, GithubAuthError> {
+    Ok(load_github_auth(root)?.is_some_and(|r| !r.invalid && r.token_enc == expected.token_enc))
+}
+
+// 服务端已消耗旧令牌。保留同一份新密文，短暂退避后只重试提交，绝不重复兑换。
+// 每次写入前重新检查登录状态；等待期间不持有登录/退出锁。
+async fn commit_rotation(
+    root: &Path,
+    expected: &GithubAuthRecord,
+    rotated: StoredAuth,
+    mut write: impl FnMut(&Path, &StoredAuth) -> Result<(), GithubAuthError>,
+) -> Result<RefreshResult, GithubAuthError> {
+    for delay in [0, 25, 75] {
+        if delay != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let Ok(_lock) = auth_lock(root) else { continue };
+        match still_current(root, expected) {
+            Ok(false) => return Ok(RefreshResult::Superseded),
+            Err(_) => continue,
+            Ok(true) => {}
+        }
+        if write(root, &rotated).is_ok() {
+            return Ok(RefreshResult::Rotated(rotated));
+        }
+    }
+    Ok(rotation_lost(root, expected))
+}
+
+fn rotation_lost(root: &Path, expected: &GithubAuthRecord) -> RefreshResult {
+    log::warn!(target: crate::EVENT_TARGET, "GitHub 续期后保存失败，需要重新授权");
+    invalidate_refresh(root, expected).unwrap_or(RefreshResult::StorageFailed)
+}
+
+/// 刷新令牌仅能兑换一次。跨进程非阻塞认领，另一方可用旧令牌或匿名查询；
+/// 登录/退出不等待网络，迟到的兑换结果不能覆盖用户的新选择。
+pub(crate) async fn refresh(
+    root: &Path,
+    vault: &Vault,
+    stored: &StoredAuth,
+    direct: &dyn HttpClient,
+    proxied: Option<&dyn HttpClient>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<RefreshResult, GithubAuthError> {
+    let Some(renewal) = &stored.renewal else {
+        return Ok(RefreshResult::Deferred);
+    };
+    let flight = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("github_auth.refresh.lock"))?;
+    if let Err(err) = fs2::FileExt::try_lock_exclusive(&flight) {
+        if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            return Ok(RefreshResult::Deferred);
+        }
+        return Err(err.into());
+    }
+    if !still_current(root, &stored.record)? {
+        return Ok(RefreshResult::Superseded);
+    }
+    let Ok(plain) = vault.decrypt(&renewal.refresh_token_enc, REFRESH_AAD) else {
+        log::warn!(target: crate::EVENT_TARGET, "GitHub 刷新令牌解密失败，需要重新授权");
+        return invalidate_refresh(root, &stored.record);
+    };
+    let secret = Zeroizing::new(plain);
+    // 只有 CLI 启动检查有总期限。每个通道都先预留完整请求时限和写入余量，
+    // 防止在复核或直连耗尽预算后才发出不可撤销的兑换。
+    let budget = crate::update::startup_channel_timeout(proxied.is_some())
+        + std::time::Duration::from_millis(150);
+    let exchange_once = async |http: &dyn HttpClient| {
+        if deadline
+            .is_some_and(|end| end.saturating_duration_since(tokio::time::Instant::now()) < budget)
+        {
+            return Exchange::Retry;
+        }
+        crate::update::before_deadline(deadline, exchange(http, &renewal.client_id, &secret))
+            .await
+            .unwrap_or(Exchange::Retry)
+    };
+    let first = exchange_once(direct).await;
+    let result = match (first, proxied) {
+        (Exchange::Retry, Some(proxy)) => exchange_once(proxy).await,
+        (verdict, _) => verdict,
+    };
+    match result {
+        Exchange::Tokens(access, next) => {
+            let Ok(rotated) =
+                StoredAuth::encrypt(vault, &access, stored.record.login.clone(), Some(&next))
+            else {
+                return Ok(rotation_lost(root, &stored.record));
+            };
+            commit_rotation(root, &stored.record, rotated, write_record_atomic).await
+        }
+        Exchange::Rejected => invalidate_refresh(root, &stored.record),
+        Exchange::Retry => Ok(RefreshResult::Deferred),
     }
 }
 
@@ -625,6 +910,58 @@ mod tests {
             resolve_client_id_from(Some("  Ov23customClient123  ")),
             "Ov23customClient123"
         );
+    }
+
+    #[tokio::test]
+    async fn review_rotation_retries_same_ciphertext_and_never_restores_an_old_session() {
+        for mode in ["transient", "permanent", "logout"] {
+            let dir = TempHome::with_files(&[]);
+            let root = dir.path();
+            let vault = Vault::open(&InMemoryStore::new()).unwrap();
+            let old = save_github_auth(root, &vault, "mock_old", None).unwrap();
+            let next = StoredAuth::encrypt(&vault, "mock_new", None, None).unwrap();
+            let encrypted = next.record.token_enc.clone();
+            let mut calls = 0;
+            let result = commit_rotation(root, &old, next, |root, record| {
+                calls += 1;
+                assert!(record.record.token_enc == encrypted);
+                if calls == 1 || mode == "permanent" {
+                    return Err(GithubAuthError::Io(
+                        std::io::ErrorKind::PermissionDenied.into(),
+                    ));
+                }
+                write_record_atomic(root, record)
+            });
+            let result = if mode == "logout" {
+                tokio::pin!(result);
+                tokio::select! {
+                    biased;
+                    done=&mut result=>done,
+                    _=tokio::task::yield_now()=>{
+                        clear_github_auth(root).unwrap();
+                        result.await
+                    }
+                }
+            } else {
+                result.await
+            };
+            let disk = load_github_auth(root).unwrap();
+            match mode {
+                "transient" => {
+                    assert!(matches!(result, Ok(RefreshResult::Rotated(_))));
+                    assert_eq!(calls, 2);
+                    assert!(disk.unwrap().token_enc == encrypted);
+                }
+                "permanent" => {
+                    assert!(matches!(result, Ok(RefreshResult::Invalidated)));
+                    assert!(disk.unwrap().invalid);
+                }
+                _ => {
+                    assert!(matches!(result, Ok(RefreshResult::Superseded)));
+                    assert!(disk.is_none());
+                }
+            }
+        }
     }
 
     #[test]

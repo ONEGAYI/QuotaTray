@@ -18,7 +18,6 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use crate::github_auth::{GithubTokenVerdict, verify_github_token};
 use crate::http::{HttpClient, HttpError, HttpRequest, ReqwestHttpClient, redact};
@@ -273,6 +272,8 @@ pub enum UpdateError {
         status_text: String,
         detail: Option<String>,
     },
+    #[error("GitHub 续期后无法保存凭据，请检查数据目录权限并重新登录")]
+    RenewalStorage,
     #[error("release 信息解析失败：{0}")]
     Parse(String),
 }
@@ -476,7 +477,7 @@ pub struct ManagedCheckReport {
     /// 本次检查是否命中 `304 Not Modified` 并由本地 ETag 缓存还原状态。
     pub not_modified: bool,
     /// 本次检查期间是否实际将磁盘持久化 GitHub 授权标记为失效
-    /// （GitHub 复核拒绝或密文解密失败，写回前核对同一份密文）。
+    /// （刷新令牌被拒、旧版访问令牌复核被拒或密文解密失败；写回前核对同一份密文）。
     pub auth_invalidated: bool,
     /// 本次检查结束时是否仍以有效已登录态完成（匿名或本次已判定失效均为 `false`）。
     pub used_valid_auth: bool,
@@ -767,7 +768,12 @@ pub async fn check_update_with_options(
         .0
 }
 
-async fn before_deadline<F: std::future::Future>(
+/// 启动检查的单通道超时。与兑换前的预算判定共用，确保不在总截止前截断正常兑换。
+pub fn startup_channel_timeout(has_proxy: bool) -> Duration {
+    Duration::from_secs(if has_proxy { 2 } else { 4 })
+}
+
+pub(crate) async fn before_deadline<F: std::future::Future>(
     deadline: Option<tokio::time::Instant>,
     task: F,
 ) -> Option<F::Output> {
@@ -841,13 +847,20 @@ async fn check_update_conditional(
     )
 }
 
+fn mark_invalid(root: &Path, expected: &str) -> bool {
+    crate::github_auth::mark_github_auth_invalid_if_matches(root, expected).unwrap_or_else(|e| {
+        log::warn!(target: crate::EVENT_TARGET,"标记 GitHub 授权失效落盘失败：{e}");
+        false
+    })
+}
+
 /// 桌面端与 CLI 共用的托管更新检查编排：
 ///
 /// 1. 读取 `<data_root>/github_auth.json`：仅当存在且 `!invalid` 且调用方提供了 `vault`
 ///    时解密令牌；解密失败则经 CAS（`mark_github_auth_invalid_if_matches`）标记失效并回退匿名；
 /// 2. 读取 `<data_root>/update_cache.json` 获取 ETag；
 /// 3. 执行双通道条件请求；401 时匿名补查并复核令牌；
-/// 4. 仅复核确认失效时，对同一份密文写回 `invalid = true`；
+/// 4. 可续期授权提前 5 分钟轮换，提前拒绝时复核后补救；无续期信息的记录沿用旧失效策略；
 /// 5. 统一同步 ETag 缓存：`304` 带新 ETag 时刷新落盘并按当前版本与架构重算状态，
 ///    `200` 带 ETag 时写入缓存，`404 NoRelease` 或 `200` 缺少 ETag 时清理旧缓存。
 pub async fn check_update_managed(
@@ -874,73 +887,96 @@ pub async fn check_update_managed_with_deadline(
     selector: AssetSelector,
     deadline: Option<tokio::time::Instant>,
 ) -> ManagedCheckReport {
-    let mut decrypt_invalidated = false;
-    let mut used_token_enc: Option<String> = None;
-    let mut decrypted_token: Option<Zeroizing<String>> = None;
-
-    match crate::github_auth::load_github_auth(data_root) {
-        Ok(Some(record)) if !record.invalid => {
-            if let Some(vault) = vault {
-                match crate::github_auth::decrypt_github_token(&record, vault) {
-                    Ok(token) => {
-                        used_token_enc = Some(record.token_enc);
-                        decrypted_token = Some(token);
-                    }
-                    Err(e) => {
-                        log::warn!(
-                            target: crate::EVENT_TARGET,
-                            "解密 GitHub 授权令牌失败，将标记失效并回退匿名检查：{e}"
-                        );
-                        match crate::github_auth::mark_github_auth_invalid_if_matches(
-                            data_root,
-                            &record.token_enc,
-                        ) {
-                            Ok(changed) => decrypt_invalidated = changed,
-                            Err(mark_err) => {
-                                log::warn!(
-                                    target: crate::EVENT_TARGET,
-                                    "标记 GitHub 授权失效落盘失败：{mark_err}"
-                                );
-                            }
-                        }
+    use crate::github_auth::{self, RefreshResult};
+    let mut auth_invalidated = false;
+    let mut stored = match github_auth::load_stored_auth(data_root) {
+        Ok(record) => record.filter(|s| !s.record.invalid && vault.is_some()),
+        Err(e) => {
+            log::warn!(target: crate::EVENT_TARGET, "读取 GitHub 授权记录失败，本次走匿名检查：{e}");
+            None
+        }
+    };
+    let cached = load_update_etag_cache(data_root);
+    let mut fallback: Option<CheckUpdateReport> = None;
+    let mut attempted = false;
+    // 至多轮换一次。正常在到期前续期；服务端提前拒绝时，保留匿名结果再重试。
+    let (report, used_valid_auth) = loop {
+        if let (Some(auth), Some(vault)) = (&stored, vault)
+            && !attempted
+            && (auth.due() || fallback.is_some())
+        {
+            attempted = true;
+            let result =
+                github_auth::refresh(data_root, vault, auth, direct, proxied, deadline).await;
+            match result {
+                Ok(RefreshResult::Rotated(next)) => stored = Some(next),
+                Ok(RefreshResult::Invalidated) => {
+                    auth_invalidated = true;
+                    stored = None;
+                }
+                Ok(RefreshResult::Superseded) => stored = None,
+                Ok(RefreshResult::StorageFailed) => {
+                    return ManagedCheckReport {
+                        result: Err(UpdateError::RenewalStorage),
+                        channel: None,
+                        not_modified: false,
+                        auth_invalidated: false,
+                        used_valid_auth: false,
+                    };
+                }
+                Err(_) => {
+                    log::warn!(target: crate::EVENT_TARGET, "GitHub 授权续期读写失败，本次匿名检查");
+                    stored = None;
+                }
+                Ok(RefreshResult::Deferred) => {
+                    // 超时或网络异常不能证明授权失效。尚未到期的旧令牌可用至到期。
+                    if auth.expired() || fallback.is_some() {
+                        stored = None;
                     }
                 }
             }
         }
-        Ok(_) => {}
-        Err(e) => {
-            log::warn!(
-                target: crate::EVENT_TARGET,
-                "读取 GitHub 授权记录失败，本次走匿名检查：{e}"
-            );
+        let token = if let (Some(auth), Some(vault)) = (&stored, vault) {
+            match github_auth::decrypt_github_token(&auth.record, vault) {
+                Ok(token) => Some(token),
+                Err(_) => {
+                    log::warn!(target: crate::EVENT_TARGET, "解密 GitHub 授权令牌失败，本次走匿名检查");
+                    auth_invalidated = mark_invalid(data_root, &auth.record.token_enc);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if token.is_none()
+            && let Some(previous) = fallback.take()
+        {
+            break (previous, false);
         }
-    }
-
-    let cached = load_update_etag_cache(data_root);
-    let (report, used_valid_auth) = {
         let opts = CheckUpdateOptions {
-            auth_token: decrypted_token.as_deref().map(String::as_str),
+            auth_token: token.as_deref().map(String::as_str),
             if_none_match: cached.as_ref().map(|c| c.etag.as_str()),
         };
-        check_update_conditional(direct, proxied, current, selector, opts, deadline).await
-    };
-    drop(decrypted_token);
-
-    let mut http_invalidated = false;
-    if report.auth_invalidated
-        && let Some(ref expected_enc) = used_token_enc
-    {
-        match crate::github_auth::mark_github_auth_invalid_if_matches(data_root, expected_enc) {
-            Ok(changed) => http_invalidated = changed,
-            Err(e) => {
-                log::warn!(
-                    target: crate::EVENT_TARGET,
-                    "标记 GitHub 授权失效落盘失败：{e}"
-                );
+        let (report, used_auth) =
+            check_update_conditional(direct, proxied, current, selector, opts, deadline).await;
+        if report.auth_invalidated
+            && let Some(auth) = &stored
+        {
+            if !auth.renewable() {
+                auth_invalidated = mark_invalid(data_root, &auth.record.token_enc);
+            } else if !attempted {
+                fallback = Some(report);
+                continue;
             }
         }
-    }
-
+        if report.result.is_err()
+            && let Some(previous) = fallback
+            && previous.result.is_ok()
+        {
+            break (previous, false);
+        }
+        break (report, used_auth);
+    };
     let mut channel = None;
     let mut not_modified = false;
     let result = match report.result {
@@ -999,7 +1035,7 @@ pub async fn check_update_managed_with_deadline(
         result,
         channel,
         not_modified,
-        auth_invalidated: decrypt_invalidated || http_invalidated,
+        auth_invalidated,
         used_valid_auth,
     }
 }
@@ -2664,6 +2700,330 @@ mod tests {
     }
 
     // ---- check_update_managed（托管编排：CAS 401 防竞态 + 缓存一致性） ----
+
+    fn renewable_auth(root: &std::path::Path, vault: &Vault, expires_in: i64) {
+        let record =
+            crate::github_auth::save_github_auth(root, vault, "old_access", Some("octocat".into()))
+                .unwrap();
+        let mut json = serde_json::to_value(record).unwrap();
+        let now = chrono::Utc::now().timestamp();
+        json["renewal"] = serde_json::json!({
+            "client_id":"app-at-login",
+            "refresh_token_enc":vault.encrypt("test_refresh_value", "github-update-oauth-refresh").unwrap(),
+            "expires_at":now + expires_in,
+            "refresh_expires_at":now + 36000
+        });
+        std::fs::write(crate::github_auth::github_auth_path(root), json.to_string()).unwrap();
+    }
+
+    fn github_ok(body: &str) -> HeaderMockResp {
+        HeaderMockResp::Ok {
+            status: 200,
+            body: body.into(),
+            headers: vec![],
+        }
+    }
+
+    const ROTATED: &str = r#"{"access_token":"rotated_access","refresh_token":"rotated_refresh","expires_in":28800,"refresh_token_expires_in":15897600}"#;
+
+    #[tokio::test]
+    async fn renewal_rotates_both_tokens_before_release_and_reuses_them_after_restart() {
+        use crate::github_auth::*;
+        for expires_in in [-1, 60] {
+            let dir = crate::provider::testing::TempHome::with_files(&[]);
+            let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+            renewable_auth(dir.path(), &vault, expires_in);
+            let http = HeaderMockHttp::new(vec![
+                github_ok(ROTATED),
+                github_ok(RELEASE_JSON),
+                github_ok(RELEASE_JSON),
+            ]);
+            for _ in 0..2 {
+                let report =
+                    check_update_managed(dir.path(), Some(&vault), &http, None, "0.1.0", X64_SETUP)
+                        .await;
+                assert!(
+                    report.result.is_ok() && report.used_valid_auth && !report.auth_invalidated
+                );
+            }
+            let requests = http.captured_requests();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(
+                requests[0].url,
+                "https://github.com/login/oauth/access_token"
+            );
+            assert_eq!(requests[0].method, crate::http::Method::Post);
+            let body = requests[0].body.as_deref().unwrap();
+            assert!(
+                body.contains("grant_type=refresh_token")
+                    && body.contains("client_id=app-at-login")
+                    && body.contains("refresh_token=test_refresh_value")
+                    && !body.contains("client_secret")
+            );
+            assert!(!format!("{:?}", requests[0]).contains("test_refresh_value"));
+            for req in &requests[1..] {
+                assert!(
+                    req.headers
+                        .iter()
+                        .any(|(_, v)| v == "Bearer rotated_access")
+                );
+            }
+            let record = load_github_auth(dir.path()).unwrap().unwrap();
+            assert_eq!(record.login.as_deref(), Some("octocat"));
+            assert!(decrypt_github_token(&record, &vault).unwrap().as_str() == "rotated_access");
+            let raw = std::fs::read_to_string(github_auth_path(dir.path())).unwrap();
+            assert!(!raw.contains("rotated_access") && !raw.contains("rotated_refresh"));
+            let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let enc = json["renewal"]["refresh_token_enc"].as_str().unwrap();
+            assert!(vault.decrypt(enc, GITHUB_AUTH_AAD).is_err());
+            assert!(
+                vault.decrypt(enc, "github-update-oauth-refresh").unwrap() == "rotated_refresh"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn renewal_transient_failures_keep_credentials_and_bad_refresh_requires_login() {
+        for (response, invalid) in [
+            (HeaderMockResp::NetworkFail, false),
+            (github_ok(r#"{"error":"temporarily_unavailable"}"#), false),
+            (github_ok(r#"{"access_token":"incomplete"}"#), false),
+            (github_ok(r#"{"error":"bad_refresh_token"}"#), true),
+        ] {
+            let dir = crate::provider::testing::TempHome::with_files(&[]);
+            let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+            renewable_auth(dir.path(), &vault, -1);
+            let path = crate::github_auth::github_auth_path(dir.path());
+            let old = std::fs::read(&path).unwrap();
+            let http = HeaderMockHttp::new(vec![response, github_ok(RELEASE_JSON)]);
+            let report =
+                check_update_managed(dir.path(), Some(&vault), &http, None, "0.1.0", X64_SETUP)
+                    .await;
+            assert!(report.result.is_ok() && !report.used_valid_auth);
+            assert_eq!(report.auth_invalidated, invalid);
+            assert_eq!(
+                crate::github_auth::load_github_auth(dir.path())
+                    .unwrap()
+                    .unwrap()
+                    .invalid,
+                invalid
+            );
+            if !invalid {
+                assert!(std::fs::read(path).unwrap() == old);
+            }
+            let requests = http.captured_requests();
+            assert!(
+                !requests[1]
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn renewal_single_flight_does_not_overwrite_logout_or_relogin() {
+        use crate::github_auth::{self, RefreshResult};
+        struct PausedExchange(tokio::sync::Notify, tokio::sync::Notify);
+        #[async_trait]
+        impl HttpClient for PausedExchange {
+            async fn execute(
+                &self,
+                _: HttpRequest,
+            ) -> Result<crate::http::HttpResponse, HttpError> {
+                self.0.notify_one();
+                self.1.notified().await;
+                Ok(crate::http::HttpResponse {
+                    status: 200,
+                    body: ROTATED.into(),
+                    raw: Vec::new(),
+                })
+            }
+        }
+        for logout in [true, false] {
+            let dir = crate::provider::testing::TempHome::with_files(&[]);
+            let root = dir.path();
+            let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+            renewable_auth(root, &vault, -1);
+            let auth = github_auth::load_stored_auth(root).unwrap().unwrap();
+            let http = PausedExchange(Default::default(), Default::default());
+            let first = github_auth::refresh(root, &vault, &auth, &http, None, None);
+            let concurrent = async {
+                http.0.notified().await;
+                let other = HeaderMockHttp::new(vec![]);
+                let second = github_auth::refresh(root, &vault, &auth, &other, None, None)
+                    .await
+                    .unwrap();
+                assert!(matches!(second, RefreshResult::Deferred));
+                assert!(other.captured_requests().is_empty());
+                if logout {
+                    github_auth::clear_github_auth(root).unwrap();
+                } else {
+                    github_auth::save_github_auth(
+                        root,
+                        &vault,
+                        "other_account",
+                        Some("new".into()),
+                    )
+                    .unwrap();
+                }
+                http.1.notify_one();
+            };
+            let (result, ()) = tokio::join!(first, concurrent);
+            assert!(matches!(result.unwrap(), RefreshResult::Superseded));
+            let saved = github_auth::load_github_auth(root).unwrap();
+            if logout {
+                assert!(saved.is_none());
+            } else {
+                let record = saved.unwrap();
+                assert_eq!(record.login.as_deref(), Some("new"));
+                assert!(!record.invalid);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn renewal_retries_via_proxy_and_preserves_anonymous_result_on_failed_retry() {
+        let dir = crate::provider::testing::TempHome::with_files(&[]);
+        let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+        renewable_auth(dir.path(), &vault, 60);
+        let http = HeaderMockHttp::new(vec![HeaderMockResp::NetworkFail, github_ok(RELEASE_JSON)]);
+        let proxy = HeaderMockHttp::new(vec![github_ok(ROTATED)]);
+        let report = check_update_managed(
+            dir.path(),
+            Some(&vault),
+            &http,
+            Some(&proxy),
+            "0.1.0",
+            X64_SETUP,
+        )
+        .await;
+        assert!(report.used_valid_auth && !report.auth_invalidated && report.result.is_ok());
+        assert!(
+            proxy.captured_requests()[0]
+                .url
+                .ends_with("/oauth/access_token")
+        );
+        let http = HeaderMockHttp::new(vec![
+            rejected_github_token(),
+            github_ok(RELEASE_JSON),
+            rejected_github_token(),
+            github_ok(ROTATED),
+            HeaderMockResp::NetworkFail,
+        ]);
+        let report =
+            check_update_managed(dir.path(), Some(&vault), &http, None, "0.1.0", X64_SETUP).await;
+        assert!(report.result.is_ok() && !report.used_valid_auth && !report.auth_invalidated);
+        let requests = http.captured_requests();
+        assert!(
+            requests[3]
+                .body
+                .as_deref()
+                .unwrap()
+                .contains("refresh_token=rotated_refresh")
+        );
+    }
+
+    #[tokio::test]
+    async fn renewal_broken_refresh_ciphertext_needs_relogin_not_infinite_anonymous_checks() {
+        let dir = crate::provider::testing::TempHome::with_files(&[]);
+        let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+        renewable_auth(dir.path(), &vault, -1);
+        let path = crate::github_auth::github_auth_path(dir.path());
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["renewal"]["refresh_token_enc"] = json["token_enc"].clone();
+        std::fs::write(path, json.to_string()).unwrap();
+        let http = HeaderMockHttp::new(vec![github_ok(RELEASE_JSON)]);
+        let report =
+            check_update_managed(dir.path(), Some(&vault), &http, None, "0.1.0", X64_SETUP).await;
+        assert!(report.result.is_ok() && !report.used_valid_auth && report.auth_invalidated);
+        assert_eq!(http.captured_requests().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_budget_never_starts_a_late_direct_or_proxy_exchange() {
+        struct Delayed(HeaderMockHttp);
+        #[async_trait]
+        impl HttpClient for Delayed {
+            async fn execute(
+                &self,
+                req: HttpRequest,
+            ) -> Result<crate::http::HttpResponse, HttpError> {
+                if req.url.ends_with("/user") || req.url.ends_with("/oauth/access_token") {
+                    tokio::time::sleep(Duration::from_millis(1800)).await;
+                }
+                self.0.execute(req).await
+            }
+            async fn execute_with_headers(
+                &self,
+                req: HttpRequest,
+            ) -> Result<crate::http::HttpResponseWithHeaders, HttpError> {
+                self.0.execute_with_headers(req).await
+            }
+        }
+        for early_401 in [true, false] {
+            let dir = crate::provider::testing::TempHome::with_files(&[]);
+            let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+            renewable_auth(dir.path(), &vault, if early_401 { 7200 } else { -1 });
+            let old = crate::github_auth::load_github_auth(dir.path()).unwrap();
+            let direct = Delayed(HeaderMockHttp::new(if early_401 {
+                vec![
+                    rejected_github_token(),
+                    github_ok(RELEASE_JSON),
+                    rejected_github_token(),
+                    github_ok(ROTATED),
+                ]
+            } else {
+                vec![HeaderMockResp::NetworkFail, github_ok(RELEASE_JSON)]
+            }));
+            let proxy = HeaderMockHttp::new(vec![github_ok(ROTATED)]);
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_millis(if early_401 { 5000 } else { 3000 });
+            let result = check_update_managed_with_deadline(
+                dir.path(),
+                Some(&vault),
+                &direct,
+                if early_401 { None } else { Some(&proxy) },
+                "0.1.0",
+                X64_SETUP,
+                Some(deadline),
+            )
+            .await;
+            assert!(result.result.is_ok() && !result.auth_invalidated && !result.used_valid_auth);
+            assert!(proxy.captured_requests().is_empty());
+            assert_eq!(
+                direct.0.captured_requests().len(),
+                if early_401 { 3 } else { 2 }
+            );
+            assert!(crate::github_auth::load_github_auth(dir.path()).unwrap() == old);
+        }
+    }
+
+    #[tokio::test]
+    async fn renewal_confirmed_early_401_refreshes_and_retries_with_new_access() {
+        let dir = crate::provider::testing::TempHome::with_files(&[]);
+        let vault = Vault::open(&crate::vault::InMemoryStore::new()).unwrap();
+        renewable_auth(dir.path(), &vault, 7200);
+        let http = HeaderMockHttp::new(vec![
+            rejected_github_token(),
+            github_ok(RELEASE_JSON),
+            rejected_github_token(),
+            github_ok(ROTATED),
+            github_ok(RELEASE_JSON),
+        ]);
+        let report =
+            check_update_managed(dir.path(), Some(&vault), &http, None, "0.1.0", X64_SETUP).await;
+        assert!(report.result.is_ok() && !report.auth_invalidated && report.used_valid_auth);
+        let requests = http.captured_requests();
+        assert_eq!(requests.len(), 5);
+        assert!(
+            requests[4]
+                .headers
+                .iter()
+                .any(|(_, v)| v == "Bearer rotated_access")
+        );
+    }
 
     #[tokio::test]
     async fn check_update_managed_refreshes_etag_on_304_and_clears_cache_when_200_lacks_etag() {
