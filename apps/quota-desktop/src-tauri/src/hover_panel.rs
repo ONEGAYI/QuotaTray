@@ -472,23 +472,53 @@ fn cursor_anchored_position(
     PhysicalPosition::new(x.clamp(work_area.x, max_x), y.clamp(work_area.y, max_y))
 }
 
-fn hover_surface(dark: bool, mode: &str, height_logical: i32) -> (String, Color) {
-    let (theme, shade) = if dark { ("dark", 13) } else { ("light", 248) };
+// 只镜像纸色/夜色；WebView 尚未启动时也能按当前明暗建窗，不再维护第二套色卡。
+type SurfaceColors = [[u8; 3]; 2];
+const PINE: SurfaceColors = [[225, 241, 235], [9, 28, 33]];
+const SURFACE_CACHE: &str = "hover-colors.json";
+
+fn surface_colors(root: &std::path::Path) -> SurfaceColors {
+    std::fs::read(root.join(SURFACE_CACHE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(PINE)
+}
+
+pub(crate) fn cache_surface_colors(root: &std::path::Path, colors: SurfaceColors) {
+    if surface_colors(root) == colors {
+        return;
+    }
+    let bytes = serde_json::to_vec(&colors).expect("RGB arrays are serializable");
+    if let Err(e) = quota_core::update::write_atomic_bytes(&root.join(SURFACE_CACHE), &bytes) {
+        log::warn!("缓存悬停窗底色失败：{e}");
+    }
+}
+
+fn hover_surface(
+    dark: bool,
+    mode: &str,
+    height_logical: i32,
+    colors: SurfaceColors,
+) -> (String, Color) {
+    let theme = if dark { "dark" } else { "light" };
+    let [r, g, b] = colors[usize::from(dark)];
     let mode = if mode == "single" { "single" } else { "multi" };
     let compact = u8::from(height_logical == PANEL_HEIGHT_COMPACT as i32);
     (
         format!("index.html?view=tray-hover&theme={theme}&mode={mode}&compact={compact}"),
-        Color(shade, shade, shade, 255),
+        Color(r, g, b, 255),
     )
 }
 
 fn create(app: &AppHandle, height_logical: i32) -> tauri::Result<WebviewWindow> {
     let state = app.state::<crate::state::AppState>();
     let dark = *state.resolved_theme.read().unwrap();
+    let colors = surface_colors(state.paths.root());
     let (url, background) = hover_surface(
         dark,
         &state.settings.read().unwrap().hover_panel_mode,
         height_logical,
+        colors,
     );
     let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
         .title("QuotaTray")
@@ -1329,32 +1359,51 @@ mod tests {
 
     #[test]
     fn hover_url_native_background_and_css_shell_match_for_all_boot_hints() {
-        let css = include_str!("../../src/index.css");
-        for (dark, theme, shade, selector) in [
-            (false, "light", 248, ":root {"),
-            (true, "dark", 13, ":root.dark {"),
+        let css = include_str!("../../src/themePreferences.css");
+        assert!(css.contains("--qt-shell: var(--qt-paper);"));
+        assert!(css.contains("--qt-shell: var(--qt-night);"));
+        for (dark, theme, expected) in [
+            (false, "light", Color(225, 241, 235, 255)),
+            (true, "dark", Color(9, 28, 33, 255)),
         ] {
-            let rules = css
-                .split_once(selector)
-                .unwrap()
-                .1
-                .split('}')
-                .next()
-                .unwrap();
-            assert!(rules.contains(&format!("--qt-shell: #{shade:02x}{shade:02x}{shade:02x};")));
             for mode in ["multi", "single"] {
                 for (height, compact) in [(520, 0), (260, 1)] {
-                    let (url, color) = hover_surface(dark, mode, height);
+                    let (url, color) = hover_surface(dark, mode, height, PINE);
                     assert_eq!(
                         url,
                         format!(
                             "index.html?view=tray-hover&theme={theme}&mode={mode}&compact={compact}"
                         )
                     );
-                    assert_eq!(color, tauri::window::Color(shade, shade, shade, 255));
+                    assert_eq!(color, expected);
                 }
             }
         }
+    }
+
+    #[test]
+    fn cold_hover_uses_cached_pair_even_after_theme_switch_and_recovers_from_bad_cache() {
+        let root = std::env::temp_dir().join(format!("qt-hover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(surface_colors(&root), PINE);
+        let glacier = [[225, 237, 250], [9, 23, 45]];
+        cache_surface_colors(&root, glacier);
+        let colors = surface_colors(&root);
+        assert_eq!(
+            hover_surface(false, "multi", 520, colors).1,
+            Color(225, 237, 250, 255)
+        );
+        assert_eq!(
+            hover_surface(true, "single", 260, colors).1,
+            Color(9, 23, 45, 255)
+        );
+        cache_surface_colors(&root, PINE);
+        assert_eq!(surface_colors(&root), PINE);
+        let file = root.join(SURFACE_CACHE);
+        std::fs::write(&file, "[[999,0,0],[0,0,0]]").unwrap();
+        assert_eq!(surface_colors(&root), PINE);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

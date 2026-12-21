@@ -741,11 +741,24 @@ function HoverPanelInner() {
     waitingForBootData ? parseBootSurfaceHints(window.location.search) : null,
   );
   // 只给真正展示过骨架的面板淡入。首轮结束即丢弃提示，后续重取不再回到骨架。
-  const [revealContent] = useState(bootHints !== null);
+  const [revealContent, setRevealContent] = useState(bootHints !== null);
   useEffect(() => {
     if (!waitingForBootData) setBootHints(null);
   }, [waitingForBootData]);
   const showSkeleton = bootHints !== null && waitingForBootData;
+  useLayoutEffect(() => {
+    if (showSkeleton || !revealContent) return;
+    // 减少动态会跳过或取消淡入，不会触发 animationend。复用浮窗时不能重播。
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!reduced) return;
+    if (reduced.matches) {
+      setRevealContent(false);
+      return;
+    }
+    const finish = () => setRevealContent(false);
+    reduced.addEventListener("change", finish, { once: true });
+    return () => reduced.removeEventListener("change", finish);
+  }, [showSkeleton, revealContent]);
   // 单次刷新失败的归属：只有失败请求就是当前抽屉账户时才进详情，
   // 否则挂到该账户名下的列表错误。单账户模式下详情即当前账户。
   const applyRefreshFailure = useCallback(
@@ -1085,7 +1098,9 @@ function HoverPanelInner() {
       className={revealContent ? "qt-hover-panel qt-skeleton-reveal" : "qt-hover-panel"}
       {...panelPointerEvents}
     >
-      <header className="qt-hover-header">
+      <header className="qt-hover-header" onAnimationEnd={(event) => {
+        if (event.animationName === "qt-skeleton-reveal") setRevealContent(false);
+      }}>
         <div className="qt-hover-brand">
           <BrandMark className="qt-hover-mark" />
           <div>

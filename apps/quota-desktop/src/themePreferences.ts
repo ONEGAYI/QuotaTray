@@ -41,6 +41,17 @@ function decode(raw: string | null): Appearance {
   }
 }
 
+function rgb(hex: string): [number, number, number] {
+  const value = parseInt(hex.slice(1), 16);
+  return [value >> 16, (value >> 8) & 255, value & 255];
+}
+
+/** 原生建窗早于 WebView 读取 localStorage，镜像同一色卡的纸色和夜色。 */
+export function hoverSurfaceColors(palette: Palette) {
+  const [, , , , , , paper, night] = palettes[palette];
+  return [rgb(paper), rgb(night)] as const;
+}
+
 function apply(value: Appearance) {
   const root = document.documentElement;
   root.dataset.qtPalette = value.palette;
@@ -55,9 +66,8 @@ function apply(value: Appearance) {
   root.style.setProperty("--qt-paper", paper);
   root.style.setProperty("--qt-night", night);
   root.style.setProperty("--qt-ink", ink);
-  const channels = (hex: string) => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(" ");
-  root.style.setProperty("--qt-ink-rgb", channels(ink));
-  root.style.setProperty("--qt-mint-rgb", channels(mint));
+  root.style.setProperty("--qt-ink-rgb", rgb(ink).join(" "));
+  root.style.setProperty("--qt-mint-rgb", rgb(mint).join(" "));
   current = value;
   listeners.forEach(notify => notify());
 }

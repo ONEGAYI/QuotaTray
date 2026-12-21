@@ -12,10 +12,12 @@ import {
   useEffect,
   useMemo,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { api } from "./api";
+import { getAppearance, hoverSurfaceColors, subscribeAppearance } from "./themePreferences";
 import { useSettings } from "./queries";
 import { applyThemeTransition, themeTriggerOrigin } from "./themeTransition";
 import { cacheThemePreference, initialSurfaceTheme } from "./components/Skeleton";
@@ -36,6 +38,7 @@ export function resolveSetting(setting: string): ResolvedTheme {
 const ThemeContext = createContext<ResolvedTheme>("light");
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
+  const palette = useSyncExternalStore(subscribeAppearance, () => getAppearance().palette);
   const settings = useSettings();
   const setting = settings.data?.theme;
   // 另一 WebView 提交明暗设置后只重取 Settings，原生窗口/托盘跟随自己的解析结果。
@@ -83,10 +86,14 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     void win
       .setTheme(setting === "system" ? null : resolved)
       .catch((e) => console.error("setTheme 调用失败：", e));
-    void api.setResolvedTheme(resolved).catch((e) =>
+  }, [resolved, setting]);
+
+  useEffect(() => {
+    if (!setting) return;
+    void api.setResolvedTheme(resolved, hoverSurfaceColors(palette)).catch((e) =>
       console.error("托盘主题推送失败：", e),
     );
-  }, [resolved, setting]);
+  }, [resolved, setting, palette]);
 
   const value = useMemo(() => resolved, [resolved]);
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

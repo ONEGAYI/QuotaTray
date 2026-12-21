@@ -108,6 +108,7 @@ describe("悬停窗骨架", () => {
     expect(container.querySelector(".qt-hover-hero .qt-skeleton-value")).not.toBeNull();
     expect(container.querySelector(".qt-hover-hero .qt-skeleton-ring")).not.toBeNull();
     expect(container.querySelectorAll(".qt-skeleton-progress")).toHaveLength(1);
+    expect(container.querySelector(".qt-hover-usage-list .qt-skeleton-caption")).toBeNull();
     expect(container.querySelector(".qt-hover-status-row, .qt-hover-footer")).toBeNull();
   });
 });

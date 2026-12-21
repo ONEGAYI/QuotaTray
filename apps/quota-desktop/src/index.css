@@ -823,7 +823,7 @@ button:focus-visible {
 .qt-number-control > span { color: var(--qt-text-soft); font-size: 12px; }
 
 /* ---- 托盘悬停面板（独立 tray-hover 窗口，A「余额优先」） ---- */
-body.qt-hover-body { overflow: hidden; background: transparent; }
+body.qt-hover-body { overflow: hidden; background: var(--qt-shell); }
 .qt-hover-panel {
   display: flex;
   width: 100vw;
@@ -863,7 +863,8 @@ body.qt-hover-body { overflow: hidden; background: transparent; }
 .qt-hover-hero strong { display: inline-flex; align-items: baseline; gap: 6px; font-size: 30px; font-variant-numeric: tabular-nums; letter-spacing: -.04em; }
 .qt-hover-hero strong small { color: var(--qt-text-soft); font-size: 12px; font-weight: 550; letter-spacing: 0; }
 .qt-hover-reset { position: relative; color: var(--qt-text-soft); font-size: 11px; font-variant-numeric: tabular-nums; }
-.qt-hover-ring { position: relative; display: grid; width: 58px; height: 58px; flex: none; place-items: center; }
+.qt-hover-ring, .qt-skeleton-ring { width: 58px; height: 58px; }
+.qt-hover-ring { position: relative; display: grid; flex: none; place-items: center; }
 .qt-hover-ring svg { position: absolute; inset: 0; width: 100%; height: 100%; transform: rotate(-90deg); }
 .qt-hover-ring circle { fill: none; stroke: color-mix(in srgb, var(--qt-text-faint) 24%, transparent); stroke-width: 6; }
 .qt-hover-ring .qt-hover-ring-value {
@@ -2044,11 +2045,9 @@ body.qt-mobile-runtime .qt-avatar-preview-actions .qt-btn { min-height: 44px; }
 .qt-skeleton-avatar { width: 38px; height: 38px; border-radius: var(--qt-radius-md); }
 .qt-skeleton-hover .qt-hover-row:nth-child(even) .qt-skeleton-line,
 .qt-skeleton-card:nth-child(even) .qt-skeleton-line { width: 84px; }
-.qt-skeleton-selector { width: 100%; height: 32px; border-radius: var(--qt-radius-sm); }
+.qt-skeleton-selector { width: 100%; height: 36px; border-radius: var(--qt-radius-sm); }
 .qt-skeleton-value { width: 116px; height: 28px; border-radius: var(--qt-radius-xs); }
 .qt-skeleton-ring {
-  width: 48px;
-  height: 48px;
   mask-image: radial-gradient(closest-side, transparent calc(100% - 5px), var(--qt-text) calc(100% - 4px));
 }
 .qt-skeleton-progress { width: 100%; height: 5px; }
