@@ -1,11 +1,22 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { initAppearance, setAppearance } from "./themePreferences";
+import { initAppearance, setAppearance, hoverSurfaceColors, paletteKeys, palettes } from "./themePreferences";
 import { applyThemeTransition } from "./themeTransition";
 
 afterEach(() => {
   localStorage.clear();
   vi.restoreAllMocks();
+});
+
+it.each(paletteKeys)("原生悬停窗 %s 的亮暗底色与页面首帧一致", palette => {
+  const stop = initAppearance();
+  setAppearance({ palette });
+  const style = document.documentElement.style;
+  const colors = hoverSurfaceColors(palette);
+  expect(colors.map(rgb => "#" + rgb.map(n => n.toString(16).padStart(2, "0")).join("").toUpperCase()))
+    .toEqual([style.getPropertyValue("--qt-paper"), style.getPropertyValue("--qt-night")]);
+  if (palette === "pine") expect(palettes.pine.slice(6, 8)).toEqual(["#E1F1EB", "#091C21"]);
+  stop();
 });
 
 it("首帧恢复色谱与光强，跨窗口更新不会回写，静止模式跳过扩散", () => {

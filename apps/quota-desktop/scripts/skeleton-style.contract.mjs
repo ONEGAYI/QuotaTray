@@ -47,6 +47,14 @@ test("扫光为业务循环，真实内容用标准时长淡入；减弱动效�
   }
 });
 
+test("悬停窗保留色谱底色，只淡入内容，圆环与正文共用尺寸", async () => {
+  const shell = await read("../src/shell.css");
+  assert.doesNotMatch(css, /body\.qt-hover-body\s*\{[^}]*background:\s*transparent/);
+  assert.match(shell, /\.qt-hover-panel\.qt-skeleton-reveal\s*\{[^}]*animation:\s*none/);
+  assert.match(shell, /\.qt-hover-panel\.qt-skeleton-reveal\s*>\s*\*\s*\{[^}]*animation:\s*qt-skeleton-reveal/);
+  assert.match(css, /\.qt-hover-ring,\s*\.qt-skeleton-ring\s*\{[^}]*width:\s*58px;[^}]*height:\s*58px/);
+});
+
 test("首帧模块无原生 title，且样式索引指向 T-019 正文", async () => {
   assert.doesNotMatch(await read("../src/components/Skeleton.tsx"), /\btitle\s*=/i);
   const ref = "references/common-ui/skeleton.md";

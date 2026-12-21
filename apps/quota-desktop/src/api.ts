@@ -180,8 +180,8 @@ export const api = {
   inspectTransferPackage: (path: string): Promise<TransferContainerInfo> =>
     invoke("inspect_transfer_package", { path }),
   /** 推送解析后的实际主题（ThemeProvider 调用，托盘圆环图标配色取用）。 */
-  setResolvedTheme: (theme: "light" | "dark"): Promise<void> =>
-    invoke("set_resolved_theme", { theme }),
+  setResolvedTheme: (theme: "light" | "dark", hoverColors?: ReturnType<typeof import("./themePreferences").hoverSurfaceColors>): Promise<void> =>
+    invoke("set_resolved_theme", { theme, hoverColors }),
   getSnapshots: (): Promise<Record<string, SnapshotEntry>> => invoke("get_snapshots"),
   getUpdateState: (): Promise<UpdateStateDto> => invoke("get_update_state"),
   checkUpdateNow: (): Promise<UpdateStateDto> => invoke("check_update_now"),

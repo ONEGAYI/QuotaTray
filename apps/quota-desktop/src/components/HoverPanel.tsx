@@ -741,7 +741,7 @@ function HoverPanelInner() {
     waitingForBootData ? parseBootSurfaceHints(window.location.search) : null,
   );
   // 只给真正展示过骨架的面板淡入。首轮结束即丢弃提示，后续重取不再回到骨架。
-  const [revealContent] = useState(bootHints !== null);
+  const [revealContent, setRevealContent] = useState(bootHints !== null);
   useEffect(() => {
     if (!waitingForBootData) setBootHints(null);
   }, [waitingForBootData]);
@@ -1085,7 +1085,9 @@ function HoverPanelInner() {
       className={revealContent ? "qt-hover-panel qt-skeleton-reveal" : "qt-hover-panel"}
       {...panelPointerEvents}
     >
-      <header className="qt-hover-header">
+      <header className="qt-hover-header" onAnimationEnd={(event) => {
+        if (event.animationName === "qt-skeleton-reveal") setRevealContent(false);
+      }}>
         <div className="qt-hover-brand">
           <BrandMark className="qt-hover-mark" />
           <div>

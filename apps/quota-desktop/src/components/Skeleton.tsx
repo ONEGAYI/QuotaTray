@@ -85,7 +85,7 @@ function SingleAccount({ compact }: { compact: boolean }) {
         </div>
         {!compact && <div className="qt-hover-status-row"><Block shape="metric" /><Block shape="caption" /></div>}
         <div className="qt-hover-usage-list">
-          {(compact ? [0] : [0, 1]).map((row) => (
+          {compact ? <Block shape="progress" /> : [0, 1].map((row) => (
             <div key={row} className="qt-skeleton-stack"><Block shape="caption" /><Block shape="progress" /></div>
           ))}
         </div>

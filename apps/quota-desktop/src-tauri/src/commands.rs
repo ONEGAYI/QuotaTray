@@ -3500,7 +3500,14 @@ pub fn set_resolved_theme(
     app: AppHandle,
     state: State<'_, AppState>,
     theme: String,
+    hover_colors: Option<[[u8; 3]; 2]>,
 ) -> Result<(), String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if let Some(colors) = hover_colors {
+        crate::hover_panel::cache_surface_colors(state.paths.root(), colors);
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = hover_colors;
     #[cfg(windows)]
     {
         if matches!(theme.as_str(), "dark" | "light") {

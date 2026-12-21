@@ -142,6 +142,23 @@
 /* 悬停窗沿用原生给定尺寸，保留滚动区、抽屉与刷新中原读数。 */
 .qt-hover-panel { border-radius:var(--qt-radius-lg); box-shadow:inset 0 1px var(--qt-glint); }
 .qt-hover-header { border-bottom:1px solid var(--qt-border); }
+/* 保留面板底色和折射层，避免从原生底色再次闪回渐变。 */
+.qt-hover-panel.qt-skeleton-reveal { animation: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .qt-hover-panel.qt-skeleton-reveal > * { animation: qt-skeleton-reveal var(--qt-dur-2) ease-out; }
+}
+.qt-skeleton-hover .qt-hover-header { min-height: 66px; }
+.qt-skeleton-hover .qt-hover-selectors .qt-skeleton-caption { margin-block: 3px; }
+.qt-skeleton-hover .qt-hover-brand > div,
+.qt-skeleton-hover .qt-hover-row-id,
+.qt-skeleton-hover .qt-hover-row-metrics { gap: 7px; }
+.qt-skeleton-hover .qt-skeleton-avatar,
+.qt-skeleton-hover .qt-skeleton-ring { background-color: color-mix(in srgb, var(--qt-accent) 17%, transparent); }
+.qt-skeleton-hover .qt-skeleton-block::after {
+  background: linear-gradient(105deg, transparent 15%, var(--qt-glint) 50%, transparent 85%);
+}
+.qt-skeleton-hover .qt-hover-usage-list:has(> .qt-skeleton-progress) { padding-block: 0; }
+.qt-skeleton-hover .qt-hover-footer .qt-skeleton-metric { width: 88px; }
 .qt-hover-list { padding:6px 9px; }
 .qt-hover-list .qt-hover-row {
   border-radius:var(--qt-radius-md);
@@ -188,7 +205,7 @@
 .qt-hover-pools button { min-height:30px; padding-inline:8px; font-size:12px; }
 .qt-hover-pools button[aria-disabled=true]:not([aria-selected=true]) { opacity:.52; }
 .qt-hover-panel .qt-hover-usage.is-selectable { transition:background-color var(--qt-dur-2) var(--qt-ease); }
-.qt-hover-footer { background:var(--qt-glass); }
+.qt-hover-footer { min-height:46px; background:var(--qt-glass); }
 .qt-mobile-topbar .qt-mobile-brand { gap:8px; font-size:18px; letter-spacing:-.6px; }
 .qt-mobile-bottom-nav button.is-active { background:linear-gradient(var(--qt-accent-soft), transparent); }
 body.qt-mobile-runtime .qt-main-content { overscroll-behavior-y:contain; }
