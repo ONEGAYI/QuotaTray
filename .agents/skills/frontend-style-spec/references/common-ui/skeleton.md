@@ -4,6 +4,7 @@
 
 ## 首帧与真实内容共用布局
 
+- **悬停窗间距**：品牌、账户名称与右侧指标各自的双行占位间距为 7px，选择器标签占位上下各留 3px。
 - **多账户悬停窗**：保留品牌与两枚动作图标的位置。列表复用 `.qt-hover-row` 的三列：38px 圆角头像、名称与副标题、右对齐的两条指标。行间按真实列表分隔；紧凑态只画两行。
 - **单账户悬停窗**：头部下方并排放置两个 36px 高的选择器；主读数与正文同尺寸的 58px 空心圆环相对，下方用细槽预留额度窗口的进度位置。紧凑态保留选择器、主读数和一条无标签的窗口进度槽，省去状态行，260px 高度内无需滚动。两种模式均仅在非紧凑态保留页脚。
 - **主窗**：桌面沿用 45px 标题栏、页签与操作区；Android 沿用 [T-011 移动壳层](../mobile/layout.md) 的顶部应用栏与底部导航，不画桌面窗口控制和顶部页签。账户页预留三张卡片（常规主行最小高 98px），统计页预留一张曲线卡，以图头、网格与图例辨认页面，不画虚构的余额、趋势或百分比。
@@ -15,9 +16,8 @@
 ## 颜色、动效与辅助技术
 
 - 悬停窗用当前色谱的纸色或夜色打底，骨架与正文共用棱镜渐变和反光层。桌面端随主题推送在数据目录的 `hover-colors.json` 缓存两组 RGB，供下次冷建窗按实际明暗取色；缺失或损坏时回退松金。色谱偏好仍以 WebView 为准。
-
 - 遵循 [DT-001–DT-004](../design-tokens/tokens.md)：壳层、卡面和分隔线沿用现有明暗成对的 `--qt-*` 令牌；骨架底纹与扫光用 `color-mix(in srgb, var(--qt-*) N%, transparent)` 派生，禁写固定 hex / rgba，也不借用固定品牌底色。块、控件和卡片的圆角按用途取 `--qt-radius-*` 五档；文字条、进度槽和圆环用 `999px` 药丸。
-- 骨架本身首帧直接可见。扫光是独立的业务长动画（`1.35s linear infinite`），只移动高光，不改变占位尺寸。数据就绪时替换骨架，给**真实内容**挂 `.qt-skeleton-reveal`，用 `--qt-dur-2` 淡入。悬停窗只让面板内的内容淡入，不改变面板本身的透明度。开启 `prefers-reduced-motion: reduce` 时移除扫光与入场动画，只留静态柔和底纹，内容直接出现。
+- 骨架本身首帧直接可见。扫光是独立的业务长动画（`1.35s linear infinite`），只移动高光，不改变占位尺寸。数据就绪时替换骨架，给**真实内容**挂 `.qt-skeleton-reveal`，用 `--qt-dur-2` 淡入。悬停窗只让面板内的内容淡入，不改变面板本身的透明度。开启 `prefers-reduced-motion: reduce` 时移除扫光与入场动画，只留静态柔和底纹，内容直接出现。浮窗跳过或中断淡入后，恢复动效也不重播。
 - 容器标 `aria-busy="true"`；纯装饰骨架块标 `aria-hidden="true"`。不生成可聚焦或可点击的假控件，不使用原生 `title=`（见 [T-001](tooltip.md)）。
 
 **代码锚点**：`apps/quota-desktop/src/components/Skeleton.tsx` 导出 `parseBootSurfaceHints`、`applyInitialThemeClass`、`HoverPanelSkeleton` 和 `MainWindowSkeleton`。首次渲染前在外部模块入口同步应用 URL 主题；无主题参数的静态窗口沿用本机缓存的显式偏好，系统档或缓存不可读时跟随系统。主题上下文以同一初始值接手；不在 `index.html` 内联脚本。悬停窗底色与内容淡入见 `hover_panel.rs` 与 `shell.css`。通用样式见 `apps/quota-desktop/src/index.css` 的 `.qt-skeleton-block`、`qt-skeleton-shimmer` 与 `.qt-skeleton-reveal`。

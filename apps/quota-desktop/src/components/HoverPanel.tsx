@@ -746,6 +746,19 @@ function HoverPanelInner() {
     if (!waitingForBootData) setBootHints(null);
   }, [waitingForBootData]);
   const showSkeleton = bootHints !== null && waitingForBootData;
+  useLayoutEffect(() => {
+    if (showSkeleton || !revealContent) return;
+    // 减少动态会跳过或取消淡入，不会触发 animationend。复用浮窗时不能重播。
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!reduced) return;
+    if (reduced.matches) {
+      setRevealContent(false);
+      return;
+    }
+    const finish = () => setRevealContent(false);
+    reduced.addEventListener("change", finish, { once: true });
+    return () => reduced.removeEventListener("change", finish);
+  }, [showSkeleton, revealContent]);
   // 单次刷新失败的归属：只有失败请求就是当前抽屉账户时才进详情，
   // 否则挂到该账户名下的列表错误。单账户模式下详情即当前账户。
   const applyRefreshFailure = useCallback(

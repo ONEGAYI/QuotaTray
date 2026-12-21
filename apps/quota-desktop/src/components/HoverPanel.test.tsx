@@ -135,6 +135,23 @@ function mountPending(search: string) {
 }
 
 describe("悬停面板冷启动", () => {
+  it.each([true, false])("减少动态时结束首屏入场，恢复动效不重播（初始减少：%s）", async (initial) => {
+    const media = Object.assign(new EventTarget(), { matches: initial });
+    vi.stubGlobal("matchMedia", () => media);
+    const { providers, container } = mountPending("?view=tray-hover");
+    expect(screen.getByRole("status", { busy: true })).toBeTruthy();
+    await act(async () => providers.resolve([]));
+    const panel = (await screen.findByText(zh["hover.noEnabled"])).closest(".qt-hover-panel")!;
+    expect(panel.classList.contains("qt-skeleton-reveal")).toBe(!initial);
+    for (const matches of [true, false]) {
+      act(() => {
+        media.matches = matches;
+        media.dispatchEvent(new Event("change"));
+      });
+      expect(container.querySelector(".qt-skeleton-reveal")).toBeNull();
+    }
+  });
+
   it("账户和设置先返回时保留骨架，首份快照到达后直接显示余额", async () => {
     ctx.mode = "multi";
     const { providers, settings, snapshots, rerender } = mountPending("?view=tray-hover&mode=multi");
