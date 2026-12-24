@@ -150,7 +150,7 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
     if with_state(app, |s| std::mem::replace(&mut s.building, true)) {
         return Ok(());
     }
-    let window = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         LABEL,
         WebviewUrl::App("index.html?view=tray-menu".into()),
@@ -164,8 +164,8 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
     .shadow(true)
     .focused(false)
     .focusable(false)
-    .visible(false)
-    .build();
+    .visible(false);
+    let window = crate::window_corners::Surface::TrayMenu.build(builder);
     with_state(app, |s| s.building = false);
     window.map(|_| ())
 }
@@ -268,8 +268,16 @@ pub fn dismiss(app: &AppHandle) {
 
 // 非激活窗收不到失焦事件。只在菜单打开时检查 Esc 与外部按下，不注册全局钩子。
 // 图标上的再次右键由 tray 的 Up 统一切换，不能在 Down 提前关闭再被 Up 重开。
-fn outside(session: Session, p: POINT, right: bool) -> bool {
-    !(session.shown.is_some_and(|b| b.contains(p)) || right && session.tray.contains(p))
+fn outside(
+    session: Session,
+    p: POINT,
+    right: bool,
+    in_region: impl FnOnce(i32, i32) -> bool,
+) -> bool {
+    !(right && session.tray.contains(p)
+        || session
+            .shown
+            .is_some_and(|b| b.contains(p) && in_region(p.x - b.x, p.y - b.y)))
 }
 
 fn watch(app: AppHandle, ticket: u64) {
@@ -288,7 +296,11 @@ fn watch(app: AppHandle, ticket: u64) {
                 down(VK_ESCAPE)
                     || ((right || down(VK_LBUTTON) || down(VK_MBUTTON))
                         && GetCursorPos(&mut point) != 0
-                        && outside(session, point, right))
+                        && outside(session, point, right, |x, y| {
+                            app.get_webview_window(LABEL).is_none_or(|window| {
+                                crate::window_corners::Surface::TrayMenu.permits_hit(&window, x, y)
+                            })
+                        }))
             };
             if dismiss_now || (session.shown.is_none() && start.elapsed() > Duration::from_secs(8))
             {
@@ -462,9 +474,23 @@ mod tests {
                 h: 96,
             }),
         };
-        assert!(!outside(s, POINT { x: 10, y: 110 }, true));
-        assert!(outside(s, POINT { x: 10, y: 110 }, false));
-        assert!(!outside(s, POINT { x: 23, y: 45 }, false));
-        assert!(outside(s, POINT { x: 90, y: 45 }, true));
+        let rectangle = |_, _| true;
+        assert!(!outside(s, POINT { x: 10, y: 110 }, true, rectangle));
+        assert!(outside(s, POINT { x: 10, y: 110 }, false, rectangle));
+        assert!(!outside(s, POINT { x: 23, y: 45 }, false, rectangle));
+        assert!(outside(s, POINT { x: 90, y: 45 }, true, rectangle));
+
+        let moved = Session {
+            shown: Some(Bounds {
+                x: -100,
+                y: 20,
+                w: 90,
+                h: 96,
+            }),
+            ..s
+        };
+        let rounded = |x, y| (x, y) != (1, 1);
+        assert!(outside(moved, POINT { x: -99, y: 21 }, false, rounded));
+        assert!(!outside(moved, POINT { x: -55, y: 20 }, false, rounded));
     }
 }

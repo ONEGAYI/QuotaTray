@@ -55,6 +55,8 @@ mod update_ctl;
 mod update_download;
 mod webdav;
 mod webview_memory;
+#[cfg(desktop)]
+mod window_corners;
 
 use quota_core::{RuntimeMode, SecretStore};
 use tauri::Manager;

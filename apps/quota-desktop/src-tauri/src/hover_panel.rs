@@ -520,7 +520,7 @@ fn create(app: &AppHandle, height_logical: i32) -> tauri::Result<WebviewWindow> 
         height_logical,
         colors,
     );
-    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
+    let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
         .title("QuotaTray")
         .inner_size(PANEL_WIDTH, f64::from(height_logical))
         .background_color(background)
@@ -533,8 +533,8 @@ fn create(app: &AppHandle, height_logical: i32) -> tauri::Result<WebviewWindow> 
         .skip_taskbar(true)
         .shadow(true)
         .focused(false)
-        .visible(false)
-        .build()?;
+        .visible(false);
+    let window = crate::window_corners::Surface::Hover.build(builder)?;
     #[cfg(windows)]
     {
         let generation = with_life(app, |life| {
@@ -557,15 +557,23 @@ fn physical_box(rect: Rect) -> PhysicalBox {
     }
 }
 
-fn window_box(window: &tauri::WebviewWindow) -> Option<PhysicalBox> {
+// 看门狗和延时收起共用命中判定。原生区域查询留在生命周期锁之外。
+fn panel_at(window: &WebviewWindow, cursor: PhysicalPosition<i32>) -> Option<PhysicalBox> {
     let position = window.outer_position().ok()?;
     let size = window.outer_size().ok()?;
-    Some(PhysicalBox {
+    let panel = PhysicalBox {
         x: position.x,
         y: position.y,
         width: size.width,
         height: size.height,
-    })
+    };
+    (panel.contains(cursor)
+        && crate::window_corners::Surface::Hover.permits_hit(
+            window,
+            cursor.x - panel.x,
+            cursor.y - panel.y,
+        ))
+    .then_some(panel)
 }
 
 /// 隐藏托盘 flyout 场景下，上游可能把托盘 rect 报成任务栏 chevron。
@@ -837,7 +845,7 @@ fn watch_pointer(
         let mut outside = None;
         if let Some(cursor) = cursor_position(app) {
             with_life(app, |life| life.tray_inside = tray_surface.contains(cursor));
-            if !pointer_over_surfaces(cursor, Some(tray_surface), window_box(&window)) {
+            if !pointer_over_surfaces(cursor, Some(tray_surface), panel_at(&window, cursor)) {
                 let since = outside_since.unwrap_or_else(Instant::now);
                 if since.elapsed() >= Duration::from_millis(HIDE_DELAY_MS) {
                     hide(app);
@@ -881,7 +889,7 @@ fn schedule_hide(app: &AppHandle, ticket: u64) {
                 return;
             };
             let cursor = cursor_position(app);
-            let panel = window_box(&window);
+            let panel = cursor.and_then(|p| panel_at(&window, p));
             if with_life(app, |life| life.hide_due(ticket, cursor, panel)) {
                 hide(app);
             }
