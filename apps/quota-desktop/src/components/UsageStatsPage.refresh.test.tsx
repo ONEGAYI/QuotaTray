@@ -403,6 +403,59 @@ describe("UsageStatsPage 刷新同步契约", () => {
     return mockState.histories.ag.map((point) => point.sampled_at);
   }
 
+  it("窗口恰好触及下界时保留样本，下一分钟才让该桶过期", async () => {
+    vi.useFakeTimers();
+    const build = vi.spyOn(chartView, "buildHistorySeries");
+    try {
+      const now = Date.now();
+      const recent = mockState.histories.ag[0];
+      const edge = now - 7 * 86_400_000 + 60_000;
+      mockState.histories.ag = [{ ...recent, sampled_at: edge }, recent];
+      const { container } = mountChart();
+      const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await tick(10);
+      expect(container.querySelectorAll(".qt-usage-endpoint")).toHaveLength(2);
+      build.mockClear();
+      await tick(60_000);
+      expect(container.querySelectorAll(".qt-usage-endpoint")).toHaveLength(2);
+      expect(build).not.toHaveBeenCalled();
+      await tick(60_000);
+      expect(container.querySelectorAll(".qt-usage-endpoint")).toHaveLength(1);
+      expect(build).toHaveBeenCalledTimes(1);
+    } finally {
+      build.mockRestore();
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("首次选择跳过七天内已无采样的窗口", async () => {
+    const recent = mockState.histories.ag[0];
+    mockState.histories.ag = [{ ...recent, window_key: "expired", sampled_at: Date.now() - 8 * 86_400_000 }, recent];
+    mockState.settings!.usage_comparison_series = null;
+    mountChart();
+    await waitFor(() => expect(mockState.settings!.usage_comparison_series?.[0]?.window_key).toBe(recent.window_key));
+  });
+
+  it("24 小时视图中其他账户刷新不重新分桶当前曲线", async () => {
+    withIntervals();
+    const providers: ProviderEntry[] = ["ag", "other"].map((id) => ({
+      id, name: id, enabled: true, kind: { type: "native", provider: "antigravity" },
+    }));
+    const { container } = mountChart(false, providers);
+    await waitFor(() => expect(container.querySelectorAll(".qt-usage-series")).toHaveLength(1));
+    fireEvent.click(screen.getByText(zh["usage.range24h"]));
+    const build = vi.spyOn(chartView, "buildHistorySeries");
+    try {
+      mockState.histories.other = [{ ...mockState.histories.ag[0], window_key: "other" }];
+      await act(async () => {
+        for (const cb of mockState.listeners.get("provider-state-changed") ?? []) cb({ payload: "other" });
+      });
+      await waitFor(() => expect(build.mock.calls.some(([points]) => points[0]?.window_key === "other")).toBe(true));
+      expect(build.mock.calls.filter(([points]) => points.length === 3)).toHaveLength(0);
+    } finally { build.mockRestore(); }
+  });
+
   function withFourWindows() {
     const keys = ["alpha", "beta", "gamma", "delta"];
     const last = Date.now() - 60_000;

@@ -169,6 +169,35 @@ describe("标题栏显示设置缓存失效", () => {
 });
 
 describe("历史查询滚动时间窗", () => {
+  it.each(["单账户", "比较页"])("%s 首读期间只收到一次变更，迟到的空历史不能覆盖新点", async (mode) => {
+    const client = new QueryClient();
+    const ids = ["p"];
+    let notify!: () => void;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      notify = () => handler({ event, id: 1, payload: "p" });
+      return () => {};
+    });
+    let finishOld!: () => void;
+    const fresh = [{ window_key: "new", sampled_at: Date.now(), used: 20, unit: "%" }];
+    vi.mocked(api.getHistory).mockClear()
+      .mockImplementationOnce(() => new Promise((resolve) => { finishOld = () => resolve([]); }))
+      .mockResolvedValue(fresh);
+    const useSingle = () => useHistory("p", 1000);
+    const useComparison = () => useHistories(ids, 1000)[0];
+    const view = renderHook(mode === "单账户" ? useSingle : useComparison, {
+      wrapper: ({ children }: PropsWithChildren) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await waitFor(() => expect(finishOld).toBeDefined());
+      await act(async () => { notify(); finishOld(); });
+      expect(api.getHistory).toHaveBeenCalledTimes(2);
+      await waitFor(() => expect(view.result.current.data).toEqual(fresh));
+    } finally {
+      view.unmount();
+      client.clear();
+    }
+  });
+
   it("整页历史卸载后保留一分钟，随即回收", async () => {
     vi.useFakeTimers();
     const qc = new QueryClient();

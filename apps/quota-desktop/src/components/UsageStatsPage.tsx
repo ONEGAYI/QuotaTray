@@ -172,15 +172,31 @@ function clampDomain(min: number, max: number, totalMin: number, totalMax: numbe
   return [min, max];
 }
 
-// 候选使用完整的七天查询结果。记录实际边界，以便视窗滑动后判断是否仍可直接复用。
+// 点集随 React Query 回执替换。每个账户每档最多缓存一份，候选和曲线共用。
 function prepareHistory(points: HistoryPoint[] | undefined) {
-  let earliest = Infinity;
-  let newest = 0;
-  for (const point of points ?? []) {
-    earliest = Math.min(earliest, point.sampled_at);
-    newest = Math.max(newest, point.sampled_at);
+  const newest = points?.reduce((max, point) => Math.max(max, point.sampled_at), 0) ?? 0;
+  const cache = new Map<UsageRange, { asOf: number; through: number; series: HistorySeries[] }>();
+  function seriesFor(range: UsageRange, now: number) {
+    const previous = cache.get(range);
+    if (previous && previous.asOf <= now && now <= previous.through) return previous.series;
+
+    // 时间窗两端都含边界。仅当有点离开、进入或时钟回拨时才需要重新裁剪。
+    const { spanMs, bucketMs } = USAGE_RANGES[range];
+    let through = Infinity;
+    const visible = (points ?? []).filter(({ sampled_at: at }) => {
+      if (at < now - spanMs) return false;
+      if (at > now) {
+        through = Math.min(through, at - 1);
+        return false;
+      }
+      through = Math.min(through, at + spanMs);
+      return true;
+    });
+    const series = buildHistorySeries(visible, bucketMs);
+    cache.set(range, { asOf: now, through, series });
+    return series;
   }
-  return { points, earliest, newest, weekly: buildHistorySeries(points ?? [], USAGE_RANGES["7d"].bucketMs) };
+  return { points, newest, seriesFor };
 }
 
 export function UsageStatsPage({ providers, providersLoading, providersError, mobile = false, onAddProvider, initialProviderId, initialWindow }: Props) {
@@ -262,7 +278,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   }, [totalDomain]);
 
   const candidates = useMemo<UsageComparisonCandidate[]>(() => providers.flatMap((provider, providerIndex) => {
-    const providerCandidates = (historyData[providerIndex]?.weekly ?? []).map((series, index) => ({
+    const providerCandidates = (historyData[providerIndex]?.seriesFor("7d", rangeNow) ?? []).map((series, index) => ({
       id: usageComparisonId(provider.id, series.windowKey, series.metric), providerId: provider.id, providerName: provider.name,
       provider, latest: series.samples[series.samples.length - 1]?.value, quantity: series.quantity,
       windowKey: series.windowKey, windowName: resolveHistoryWindowName(provider.id, series.windowKey, index, lang, snapshotWindowLabels), metric: series.metric, unit: series.unit,
@@ -270,7 +286,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     return provider.kind.type === "native" && provider.kind.provider === "antigravity"
       ? disambiguateAntigravityWindows(providerCandidates)
       : providerCandidates;
-  }), [historyData, lang, providers, snapshotWindowLabels]);
+  }), [historyData, lang, providers, rangeNow, snapshotWindowLabels]);
 
   const storedSelection = settings.data?.usage_comparison_series;
   const effectiveSelection = useMemo<UsageComparisonSeries[]>(() => {
@@ -373,20 +389,12 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   }, [candidates, entryId, saveSelection, settings.data?.usage_comparison_series, t]);
 
   const scopePartition = useMemo(() => {
-    const byProvider = new Map<number, HistorySeries[]>();
     const buildScope = (selection: UsageComparisonSeries): UsageScope[] => {
       const providerIndex = providers.findIndex((provider) => provider.id === selection.provider_id);
       const history = historyData[providerIndex];
       if (!history?.points) return [];
       const provider = providers[providerIndex];
-      let built = byProvider.get(providerIndex);
-      if (!built) {
-        // 缓存中可能保留已滑出时间窗的点；此时仍须先裁剪原始点，再按范围分桶。
-        built = range === "7d" && history.earliest >= totalDomain[0] && history.newest <= totalDomain[1]
-          ? history.weekly
-          : buildHistorySeries(history.points.filter((point) => point.sampled_at >= totalDomain[0] && point.sampled_at <= totalDomain[1]), rangeConfig.bucketMs);
-        byProvider.set(providerIndex, built);
-      }
+      const built = history.seriesFor(range, rangeNow);
       // 度量维度参与匹配（issue #143 双产）：同窗口的金额与百分比是两条
       // 独立曲线，selection 各自锚定自己度量的那条
       const seriesIndex = built.findIndex((item) => item.windowKey === selection.window_key && item.metric === selection.metric);
@@ -405,7 +413,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     const direct = partition.visible.find(matches)
       ?? (entry ? buildScope({ provider_id: entry.providerId, window_key: entry.windowKey, metric: entry.metric, color_slot: 0 })[0] : null);
     return { ...partition, direct };
-  }, [candidates, effectiveSelection, entryId, initialWindow, historyData, lang, providers, range, rangeConfig.bucketMs, snapshotWindowLabels, totalDomain]);
+  }, [candidates, effectiveSelection, entryId, initialWindow, historyData, lang, providers, range, rangeConfig.bucketMs, rangeNow, snapshotWindowLabels]);
   const scopes = scopePartition.visible;
   const focusedScope = entryId ? scopePartition.direct : scopes.find((scope) => scope.id === selectedFocus);
   const focusedId = focusedScope?.id ?? null;

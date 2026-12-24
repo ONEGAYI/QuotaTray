@@ -223,6 +223,18 @@ export function historyFromNow(spanMs: number, nowMs: number = Date.now()): numb
   return Math.max(0, nowMs - spanMs);
 }
 
+// 没有缓存的首读若仍在途，单独 invalidate 会复用旧 Promise，吞掉本次落库事件。
+// 只取消尚无数据的读请求；已有数据的刷新交给 invalidate 自身处理。
+function refreshLocalRead(qc: QueryClient, queryKey: readonly string[]) {
+  void qc.cancelQueries({ queryKey, predicate: (query) => query.state.data === undefined });
+  void qc.invalidateQueries({ queryKey });
+}
+
+function refreshStateAndSnapshots(qc: QueryClient) {
+  refreshLocalRead(qc, ["provider-states"]);
+  refreshLocalRead(qc, ["snapshots"]);
+}
+
 /** 单条 Provider 的本地历史；成功查询事件到达后立即刷新新落库点。 */
 export function useHistory(id: string, spanMs: number) {
   const qc = useQueryClient();
@@ -230,7 +242,7 @@ export function useHistory(id: string, spanMs: number) {
     if (!id) return;
     const unlisten = listen<string>("provider-state-changed", (event) => {
       if (event.payload === id) {
-        void qc.invalidateQueries({ queryKey: ["history", id] });
+        refreshLocalRead(qc, ["history", id]);
       }
     }).catch((err) => {
       console.error("provider-state-changed 历史失效监听失败：", err);
@@ -257,9 +269,8 @@ export function useHistories(ids: string[], spanMs: number) {
     let active = true;
     const unlisten = listen<string>("provider-state-changed", (event) => {
       if (active && ids.includes(event.payload)) {
-        void qc.invalidateQueries({ queryKey: ["history", event.payload] });
-        void qc.invalidateQueries({ queryKey: ["provider-states"] });
-        void qc.invalidateQueries({ queryKey: ["snapshots"] });
+        refreshLocalRead(qc, ["history", event.payload]);
+        refreshStateAndSnapshots(qc);
       }
     }).catch((err) => {
       console.error("provider-state-changed 多历史失效监听失败：", err);
@@ -292,10 +303,7 @@ export function useProviderStateEvents(enabled = true) {
     let active = true;
     const unlisten = listen<string>("provider-state-changed", () => {
       if (!active) return;
-      // 首读尚无缓存时 invalidate 会复用旧 Promise，先取消旧回执再读当前结果。
-      void qc.cancelQueries({ queryKey: ["provider-states"], predicate: (q) => q.state.data === undefined });
-      void qc.invalidateQueries({ queryKey: ["provider-states"] });
-      void qc.invalidateQueries({ queryKey: ["snapshots"] });
+      refreshStateAndSnapshots(qc);
     }).then((off) => {
       if (active) setReady(true);
       return off;
