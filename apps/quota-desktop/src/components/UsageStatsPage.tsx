@@ -8,7 +8,7 @@ import { api } from "../api";
 import { markerNetText, markerRateText, markerSpanText, markerUnobservedText } from "../display";
 import { useLang } from "../i18n";
 import { useHistories, useProviderStates, useSettings } from "../queries";
-import type { ProviderEntry, QueryOutcome, Settings, UsageComparisonSeries } from "../types";
+import type { HistoryPoint, ProviderEntry, QueryOutcome, Settings, UsageComparisonSeries } from "../types";
 import { UsageComparisonDialog, type UsageComparisonCandidate } from "./UsageComparisonDialog";
 import { initialUsageComparisons, partitionCompatibleUsageScopes, removeUsageComparison, resolveUsageComparisonMetrics, shouldShowFocusedGap, usageComparisonId, usageTooltipDock } from "./usageComparisonView";
 import { Button, DialogShell, IconButton, SegmentedControl, Tooltip } from "./ui";
@@ -172,6 +172,17 @@ function clampDomain(min: number, max: number, totalMin: number, totalMax: numbe
   return [min, max];
 }
 
+// 候选使用完整的七天查询结果。记录实际边界，以便视窗滑动后判断是否仍可直接复用。
+function prepareHistory(points: HistoryPoint[] | undefined) {
+  let earliest = Infinity;
+  let newest = 0;
+  for (const point of points ?? []) {
+    earliest = Math.min(earliest, point.sampled_at);
+    newest = Math.max(newest, point.sampled_at);
+  }
+  return { points, earliest, newest, weekly: buildHistorySeries(points ?? [], USAGE_RANGES["7d"].bucketMs) };
+}
+
 export function UsageStatsPage({ providers, providersLoading, providersError, mobile = false, onAddProvider, initialProviderId, initialWindow }: Props) {
   const { lang, t } = useLang();
   const zh = lang === "zh";
@@ -186,11 +197,13 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   );
   const providerIds = useMemo(() => providers.map((provider) => provider.id), [providers]);
   const histories = useHistories(providerIds, HISTORY_FETCH_SPAN_MS);
-  // useQueries 的外层数组每次渲染都变化。只在实际点集变化时重新分桶；
-  // 移动鼠标/拖线不能对所有账户的七天历史逐帧排序。
-  const [historyData, setHistoryData] = useState(() => histories.map((query) => query.data));
-  if (historyData.length !== histories.length || histories.some((query, index) => historyData[index] !== query.data)) {
-    setHistoryData(histories.map((query) => query.data));
+  // useQueries 的外层数组每次渲染都变化。单个账户刷新时复用其他账户的分桶结果。
+  const [historyData, setHistoryData] = useState(() => histories.map((query) => prepareHistory(query.data)));
+  if (historyData.length !== histories.length || histories.some((query, index) => historyData[index].points !== query.data)) {
+    setHistoryData(histories.map(({ data }, index) => {
+      const previous = historyData[index];
+      return previous && previous.points === data ? previous : prepareHistory(data);
+    }));
   }
   const [rangeNow, setRangeNow] = useState(() => Date.now());
   const [range, setRange] = useState<UsageRange>("7d");
@@ -237,7 +250,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
 
   useEffect(() => { const timer = window.setInterval(() => setRangeNow(Date.now()), 60_000); return () => window.clearInterval(timer); }, []);
   useEffect(() => {
-    const newest = historyData.flatMap((points) => points ?? []).reduce((max, point) => Math.max(max, point.sampled_at), 0);
+    const newest = historyData.reduce((max, history) => Math.max(max, history.newest), 0);
     if (newest > rangeNow) setRangeNow(newest);
   }, [historyData, rangeNow]);
   useEffect(() => {
@@ -249,8 +262,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   }, [totalDomain]);
 
   const candidates = useMemo<UsageComparisonCandidate[]>(() => providers.flatMap((provider, providerIndex) => {
-    const points = historyData[providerIndex] ?? [];
-    const providerCandidates = buildHistorySeries(points, USAGE_RANGES["7d"].bucketMs).map((series, index) => ({
+    const providerCandidates = (historyData[providerIndex]?.weekly ?? []).map((series, index) => ({
       id: usageComparisonId(provider.id, series.windowKey, series.metric), providerId: provider.id, providerName: provider.name,
       provider, latest: series.samples[series.samples.length - 1]?.value, quantity: series.quantity,
       windowKey: series.windowKey, windowName: resolveHistoryWindowName(provider.id, series.windowKey, index, lang, snapshotWindowLabels), metric: series.metric, unit: series.unit,
@@ -361,12 +373,20 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
   }, [candidates, entryId, saveSelection, settings.data?.usage_comparison_series, t]);
 
   const scopePartition = useMemo(() => {
+    const byProvider = new Map<number, HistorySeries[]>();
     const buildScope = (selection: UsageComparisonSeries): UsageScope[] => {
       const providerIndex = providers.findIndex((provider) => provider.id === selection.provider_id);
-      if (providerIndex < 0) return [];
+      const history = historyData[providerIndex];
+      if (!history?.points) return [];
       const provider = providers[providerIndex];
-      const points = (historyData[providerIndex] ?? []).filter((point) => point.sampled_at >= totalDomain[0] && point.sampled_at <= totalDomain[1]);
-      const built = buildHistorySeries(points, rangeConfig.bucketMs);
+      let built = byProvider.get(providerIndex);
+      if (!built) {
+        // 缓存中可能保留已滑出时间窗的点；此时仍须先裁剪原始点，再按范围分桶。
+        built = range === "7d" && history.earliest >= totalDomain[0] && history.newest <= totalDomain[1]
+          ? history.weekly
+          : buildHistorySeries(history.points.filter((point) => point.sampled_at >= totalDomain[0] && point.sampled_at <= totalDomain[1]), rangeConfig.bucketMs);
+        byProvider.set(providerIndex, built);
+      }
       // 度量维度参与匹配（issue #143 双产）：同窗口的金额与百分比是两条
       // 独立曲线，selection 各自锚定自己度量的那条
       const seriesIndex = built.findIndex((item) => item.windowKey === selection.window_key && item.metric === selection.metric);
@@ -385,7 +405,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     const direct = partition.visible.find(matches)
       ?? (entry ? buildScope({ provider_id: entry.providerId, window_key: entry.windowKey, metric: entry.metric, color_slot: 0 })[0] : null);
     return { ...partition, direct };
-  }, [candidates, effectiveSelection, entryId, initialWindow, historyData, lang, providers, rangeConfig.bucketMs, snapshotWindowLabels, totalDomain]);
+  }, [candidates, effectiveSelection, entryId, initialWindow, historyData, lang, providers, range, rangeConfig.bucketMs, snapshotWindowLabels, totalDomain]);
   const scopes = scopePartition.visible;
   const focusedScope = entryId ? scopePartition.direct : scopes.find((scope) => scope.id === selectedFocus);
   const focusedId = focusedScope?.id ?? null;
@@ -432,16 +452,18 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     updateSelection(removeUsageComparison(effectiveSelection, item.providerId, item.windowKey, item.metric));
   };
 
-  const absoluteScale = niceAbsoluteScale(detailScopes.filter((scope) => scope.metric === "absolute").flatMap((scope) => scope.samples.map((sample) => sample.value)));
+  const absoluteScale = useMemo(() => niceAbsoluteScale(detailScopes
+    .filter((scope) => scope.metric === "absolute")
+    .flatMap((scope) => scope.samples.map((sample) => sample.value))), [detailScopes]);
   const percentPresent = detailScopes.some((scope) => scope.metric === "percent");
   const absolutePresent = detailScopes.some((scope) => scope.metric === "absolute");
   const chart = { ...chartSize, left: absolutePresent ? 50 : 24, right: chartSize.width - (percentPresent ? 46 : 24), top: 39, bottom: chartSize.height - 31 };
   const plotWidth = Math.max(1, chart.right - chart.left);
   const plotHeight = chart.bottom - chart.top;
-  const xOf = (timestamp: number) => chart.left + ((timestamp - viewDomain[0]) / (viewDomain[1] - viewDomain[0])) * plotWidth;
+  const xOf = useCallback((timestamp: number) => chart.left + ((timestamp - viewDomain[0]) / (viewDomain[1] - viewDomain[0])) * plotWidth, [chart.left, viewDomain, plotWidth]);
   const cursor = inspection && inspection.timestamp >= viewDomain[0] && inspection.timestamp <= viewDomain[1]
     ? { ...inspection, x: xOf(inspection.timestamp) } : null;
-  const yOf = (scope: UsageScope, value: number) => chart.bottom - (value / (scope.metric === "percent" ? 100 : absoluteScale.max)) * plotHeight;
+  const yOf = useCallback((scope: UsageScope, value: number) => chart.bottom - (value / (scope.metric === "percent" ? 100 : absoluteScale.max)) * plotHeight, [chart.bottom, absoluteScale.max, plotHeight]);
   const xTickCount = Math.max(2, Math.min(7, Math.floor(plotWidth / 112)));
   const xTicks = Array.from({ length: xTickCount }, (_, index) => viewDomain[0] + ((viewDomain[1] - viewDomain[0]) * index) / (xTickCount - 1));
   const yTicks = [0, 25, 50, 75, 100];
@@ -450,6 +472,16 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     scope,
     split: splitUsageSeries(scope.samples, scope.bucketMs),
   })), [detailScopes]);
+  // 游标和定位线只影响叠加层，不改变曲线。仅保留路径字符串，不缓存几何中间点。
+  const plottedScopes = useMemo(() => splitScopes.map(({ scope, split }) => ({
+    scope, split,
+    paths: split.segments.map((segment) => {
+      const { path } = buildLineGeometry(segment, xOf, (value) => yOf(scope, value), { smoothingRadius });
+      const start = segment[0].timestamp;
+      const end = segment[segment.length - 1].timestamp;
+      return { start, path, shade: `${path} L ${xOf(end)} ${chart.bottom} L ${xOf(start)} ${chart.bottom} Z` };
+    }),
+  })), [splitScopes, xOf, yOf, smoothingRadius, chart.bottom]);
   const focusedHasLongGap = splitScopes.some(({ scope, split }) => (
     shouldShowFocusedGap(focusedId, scope.id) && split.gaps.length > 0
   ));
@@ -770,7 +802,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
           </g>
           <g clipPath="url(#qt-usage-plot-clip)">
             {paired && <rect className="qt-usage-interval-shade" x={xOf(sorted[0])} y={chart.top} width={xOf(sorted[1]) - xOf(sorted[0])} height={plotHeight} />}
-            {splitScopes.map(({ scope, split }) => {
+            {plottedScopes.map(({ scope, split, paths }) => {
               const showLongGaps = shouldShowFocusedGap(focusedId, scope.id);
               return <g key={scope.id} style={seriesStyle(scope.colorSlot)} className={focusedId === scope.id ? "is-focused" : ""}>
                 {showLongGaps && split.gaps.map((gap) => {
@@ -784,11 +816,10 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
                 })}
                 {split.bridges.map(({from, to}) => <line key={from.timestamp} className="qt-usage-bridge"
                   x1={xOf(from.timestamp)} y1={yOf(scope, from.value)} x2={xOf(to.timestamp)} y2={yOf(scope, to.value)} />)}
-                {split.segments.map((segment) => {
-                  const { path } = buildLineGeometry(segment, xOf, (value) => yOf(scope, value), { smoothingRadius });
+                {paths.map(({ start, path, shade }) => {
                   if (!path) return null;
-                  return <g key={segment[0].timestamp}>
-                    <path fill={`url(#qt-usage-shade-${scope.colorSlot})`} d={`${path} L ${xOf(segment[segment.length - 1].timestamp)} ${chart.bottom} L ${xOf(segment[0].timestamp)} ${chart.bottom} Z`} />
+                  return <g key={start}>
+                    <path fill={`url(#qt-usage-shade-${scope.colorSlot})`} d={shade} />
                     <path className="qt-usage-series" d={path} />
                   </g>;
                 })}

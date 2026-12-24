@@ -425,46 +425,30 @@ pub struct HistoryJson {
 /// 的全局升序输出天然满足；同桶后到的点覆盖先到的）；输出按窗口名
 /// 分组、组内按时间升序。
 pub fn bucket_points_by_window(
-    points: &[quota_core::HistoryPoint],
+    points: Vec<quota_core::HistoryPoint>,
     bucket_ms: u64,
 ) -> Vec<quota_core::HistoryPoint> {
-    // debug_assert! 在 release 下仍对块内表达式做名称解析，
-    // helper 的 cfg 必须连调用点一起剔除（否则 release 编译失败）
-    #[cfg(debug_assertions)]
-    debug_assert!(
-        is_sorted_per_window(points),
-        "每个窗口时间线须按 sampled_at 升序（覆盖语义的前提）"
-    );
     use std::collections::BTreeMap;
-    let mut by_window: BTreeMap<&str, BTreeMap<u64, quota_core::HistoryPoint>> = BTreeMap::new();
+    let mut by_window: BTreeMap<String, Vec<quota_core::HistoryPoint>> = BTreeMap::new();
     for point in points {
-        by_window
-            .entry(point.window_key.as_str())
-            .or_default()
-            .insert(point.sampled_at / bucket_ms, point.clone());
-    }
-    let mut result = Vec::new();
-    for (_key, buckets) in by_window {
-        result.extend(buckets.into_values());
-    }
-    result
-}
-
-/// debug 断言辅助：跨窗口可交错，但同一窗口时间线内不得回退。
-#[cfg(debug_assertions)]
-fn is_sorted_per_window(points: &[quota_core::HistoryPoint]) -> bool {
-    use std::collections::HashMap;
-    let mut last: HashMap<&str, u64> = HashMap::new();
-    for point in points {
-        if last
-            .get(point.window_key.as_str())
-            .is_some_and(|&t| t > point.sampled_at)
-        {
-            return false;
+        let rows = match by_window.get_mut(&point.window_key) {
+            Some(rows) => rows,
+            None => by_window.entry(point.window_key.clone()).or_default(),
+        };
+        // 每条时间线有序，只需比较末桶；同桶直接移入新点，不复制窗口名和单位。
+        if let Some(last) = rows.last_mut() {
+            debug_assert!(
+                last.sampled_at <= point.sampled_at,
+                "每个窗口时间线须按 sampled_at 升序（覆盖语义的前提）"
+            );
+            if last.sampled_at / bucket_ms == point.sampled_at / bucket_ms {
+                *last = point;
+                continue;
+            }
         }
-        last.insert(point.window_key.as_str(), point.sampled_at);
+        rows.push(point);
     }
-    true
+    by_window.into_values().flatten().collect()
 }
 
 /// 总页数：空数据也算 1 页（首页即空表）。
@@ -843,7 +827,7 @@ mod tests {
             // 同毫秒不同桶边界：11h 恰好落入桶 11
             point("weekly", 11 * HOUR_MS, 5.0),
         ];
-        let bucketed = bucket_points_by_window(&points, HOUR_MS);
+        let bucketed = bucket_points_by_window(points, HOUR_MS);
         let got: Vec<(String, u64, f64)> = bucketed
             .into_iter()
             .map(|p| (p.window_key, p.sampled_at, p.remaining.unwrap()))
@@ -858,7 +842,25 @@ mod tests {
             ]
         );
 
-        assert!(bucket_points_by_window(&[], HOUR_MS).is_empty());
+        assert!(bucket_points_by_window(vec![], HOUR_MS).is_empty());
+    }
+
+    #[test]
+    fn bucket_reuses_last_sample_for_each_interleaved_window() {
+        let points = vec![
+            point("b", 0, 1.0),
+            point("a", 1, 2.0),
+            point("b", 3, 3.0),
+            point("a", 10, 4.0),
+            point("b", 3, 5.0),
+        ];
+        let expected = [1, 3, 4].map(|i| points[i].window_key.as_ptr());
+        let rows = bucket_points_by_window(points, 10);
+        assert_eq!(rows.len(), 3);
+        for (i, value) in [2.0, 4.0, 5.0].into_iter().enumerate() {
+            assert_eq!(rows[i].remaining, Some(value));
+            assert_eq!(rows[i].window_key.as_ptr(), expected[i]);
+        }
     }
 
     /// 契约：总页数与分页切片——空数据 1 页、整页、末页短页、超界空片。
