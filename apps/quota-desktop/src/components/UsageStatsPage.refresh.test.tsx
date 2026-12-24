@@ -8,6 +8,7 @@ import { zh } from "../i18n/zh";
 import type { HistoryPoint, ProviderEntry, QueryOutcome, Settings, SnapshotEntry } from "../types";
 import { api } from "../api";
 import { UsageStatsPage } from "./UsageStatsPage";
+import * as chartView from "./usageChartView";
 
 type EventCb = (event: { payload: string }) => void;
 
@@ -401,6 +402,128 @@ describe("UsageStatsPage 刷新同步契约", () => {
     mockState.histories.ag = [20, 50, 40].map((used, i) => ({ ...last, used, sampled_at: last.sampled_at - (2 - i) * 3_600_000 }));
     return mockState.histories.ag.map((point) => point.sampled_at);
   }
+
+  it("窗口恰好触及下界时保留样本，下一分钟才让该桶过期", async () => {
+    vi.useFakeTimers();
+    const build = vi.spyOn(chartView, "buildHistorySeries");
+    try {
+      const now = Date.now();
+      const recent = mockState.histories.ag[0];
+      const edge = now - 7 * 86_400_000 + 60_000;
+      mockState.histories.ag = [{ ...recent, sampled_at: edge }, recent];
+      const { container } = mountChart();
+      const tick = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+      await tick(10);
+      expect(container.querySelectorAll(".qt-usage-endpoint")).toHaveLength(2);
+      build.mockClear();
+      await tick(60_000);
+      expect(container.querySelectorAll(".qt-usage-endpoint")).toHaveLength(2);
+      expect(build).not.toHaveBeenCalled();
+      await tick(60_000);
+      expect(container.querySelectorAll(".qt-usage-endpoint")).toHaveLength(1);
+      expect(build).toHaveBeenCalledTimes(1);
+    } finally {
+      build.mockRestore();
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("首读包含较新的时刻时，先推进七天窗口再自动保存组合", async () => {
+    const now = Date.now();
+    const sample = mockState.histories.ag[0];
+    mockState.histories.ag = [
+      { ...sample, window_key: "old", sampled_at: now - 7 * 86_400_000 + 10_000 },
+      { ...sample, window_key: "new", sampled_at: now + 20_000 },
+    ];
+    mockState.settings!.usage_comparison_series = null;
+    mountChart();
+    await waitFor(() => expect(mockState.settings!.usage_comparison_series?.[0]?.window_key).toBe("new"));
+  });
+
+  it("首次选择跳过七天内已无采样的窗口", async () => {
+    const recent = mockState.histories.ag[0];
+    mockState.histories.ag = [{ ...recent, window_key: "expired", sampled_at: Date.now() - 8 * 86_400_000 }, recent];
+    mockState.settings!.usage_comparison_series = null;
+    mountChart();
+    await waitFor(() => expect(mockState.settings!.usage_comparison_series?.[0]?.window_key).toBe(recent.window_key));
+  });
+
+  it("24 小时视图中其他账户刷新不重新分桶当前曲线", async () => {
+    withIntervals();
+    const providers: ProviderEntry[] = ["ag", "other"].map((id) => ({
+      id, name: id, enabled: true, kind: { type: "native", provider: "antigravity" },
+    }));
+    const { container } = mountChart(false, providers);
+    await waitFor(() => expect(container.querySelectorAll(".qt-usage-series")).toHaveLength(1));
+    fireEvent.click(screen.getByText(zh["usage.range24h"]));
+    const build = vi.spyOn(chartView, "buildHistorySeries");
+    try {
+      mockState.histories.other = [{ ...mockState.histories.ag[0], window_key: "other" }];
+      await act(async () => {
+        for (const cb of mockState.listeners.get("provider-state-changed") ?? []) cb({ payload: "other" });
+      });
+      await waitFor(() => expect(build.mock.calls.some(([points]) => points[0]?.window_key === "other")).toBe(true));
+      expect(build.mock.calls.filter(([points]) => points.length === 3)).toHaveLength(0);
+    } finally { build.mockRestore(); }
+  });
+
+  function withFourWindows() {
+    const keys = ["alpha", "beta", "gamma", "delta"];
+    const last = Date.now() - 60_000;
+    mockState.settings!.usage_comparison_series = keys.map((window_key, color_slot) => ({
+      provider_id: "ag", window_key, metric: "percent", color_slot,
+    }));
+    mockState.histories.ag = Array.from({ length: 2016 }, (_, i) => keys.map((window_key) => ({
+      window_key, sampled_at: last - (2015 - i) * 300_000, used: i % 100, unit: "%",
+    }))).flat();
+  }
+
+  it("同账户四条曲线共享七天候选分桶，切到 24 小时仅按新范围分桶一次", async () => {
+    withFourWindows();
+    const build = vi.spyOn(chartView, "buildHistorySeries");
+    try {
+      const { container } = mountChart();
+      await waitFor(() => expect(container.querySelectorAll(".qt-usage-series")).toHaveLength(4));
+      const sizes = () => build.mock.calls.map(([points]) => points.length).filter(Boolean);
+      const weekly = sizes();
+      build.mockClear();
+      fireEvent.click(screen.getByText(zh["usage.range24h"]));
+      expect(container.querySelectorAll(".qt-usage-series")).toHaveLength(4);
+      expect([weekly, sizes()]).toEqual([[2016 * 4], [288 * 4]]);
+    } finally { build.mockRestore(); }
+  });
+
+  it("移动游标更新读数，不重算四条曲线路径；缩放时重算", async () => {
+    withFourWindows();
+    const { container } = mountChart();
+    const cursor = await screen.findByRole("slider", { name: /游标/ });
+    const path = () => container.querySelector(".qt-usage-series")!.getAttribute("d");
+    const before = path();
+    const geometry = vi.spyOn(chartView, "buildLineGeometry");
+    try {
+      fireEvent.keyDown(cursor, { key: "Home" });
+      const first = cursor.getAttribute("aria-valuenow");
+      fireEvent.keyDown(cursor, { key: "End" });
+      expect(cursor.getAttribute("aria-valuenow")).not.toBe(first);
+      expect(container.querySelector(".qt-usage-reading strong")?.textContent).toBe("85%");
+      expect(path()).toBe(before);
+      expect(geometry).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "放大" }));
+      expect(path()).not.toBe(before);
+      expect(geometry).toHaveBeenCalled();
+    } finally { geometry.mockRestore(); }
+  });
+
+  it("七天缓存有过期点时先按时间裁剪，不把过期样本绘制为断线端点", async () => {
+    const recent = mockState.histories.ag[0];
+    mockState.histories.ag = [recent, { ...recent, sampled_at: recent.sampled_at - 7 * 86_400_000 }];
+    const { container } = mountChart();
+    const cursor = await screen.findByRole("slider", { name: /游标/ });
+    fireEvent.keyDown(cursor, { key: "Home" });
+    expect(cursor.getAttribute("aria-valuenow")).toBe(String(recent.sampled_at));
+    expect(container.querySelectorAll(".qt-usage-endpoint")).toHaveLength(1);
+  });
 
   it("相邻定位线错开后垂直移动把手不改变时间", async () => {
     const [a,b] = withIntervals();

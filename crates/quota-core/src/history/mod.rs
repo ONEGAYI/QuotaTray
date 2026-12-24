@@ -42,6 +42,14 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX idx_history_sampled_at ON history(sampled_at);",
 ];
 
+// 采样、合并导入共用覆盖语义；整库替换必须拒绝备份中的重复主键。
+const UPSERT_ROW: &str = "INSERT OR REPLACE INTO history
+    (provider_id, window_key, sampled_at, used, remaining, total, unit)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+const INSERT_ROW: &str = "INSERT INTO history
+    (provider_id, window_key, sampled_at, used, remaining, total, unit)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+
 /// 历史库打开、迁移或读写失败。
 #[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
@@ -127,8 +135,8 @@ pub fn window_key(data: &UsageData, ordinal: usize) -> String {
 /// 原始数组中的失效或临时匿名窗口以 `None` 占位：保留后续无名窗口的
 /// 序数，但不分配持久键，也不参与重名消歧。
 pub fn window_keys(data: &[UsageData]) -> Vec<Option<String>> {
-    let mut seen: std::collections::HashSet<String> =
-        std::collections::HashSet::with_capacity(data.len());
+    // 每个已占用键（包括生成的键）记住下次起试的后缀，避免同名窗口反复从 #2 扫描。
+    let mut next_suffix = std::collections::HashMap::with_capacity(data.len());
     let mut keys = Vec::with_capacity(data.len());
     for (ordinal, item) in data.iter().enumerate() {
         if item.is_valid == Some(false) || item.ephemeral_identity == Some(true) {
@@ -136,13 +144,19 @@ pub fn window_keys(data: &[UsageData]) -> Vec<Option<String>> {
             continue;
         }
         let mut key = window_key(item, ordinal);
-        if !seen.insert(key.clone()) {
-            let mut suffix = 2;
-            while !seen.insert(format!("{key}#{suffix}")) {
+        if let Some(&start) = next_suffix.get(&key) {
+            let mut suffix = start;
+            loop {
+                let name = format!("{key}#{suffix}");
                 suffix += 1;
+                if !next_suffix.contains_key(&name) {
+                    next_suffix.insert(key, suffix);
+                    key = name;
+                    break;
+                }
             }
-            key = format!("{key}#{suffix}");
         }
+        next_suffix.insert(key.clone(), 2usize);
         keys.push(Some(key));
     }
     keys
@@ -261,15 +275,13 @@ impl HistoryStore {
     ) -> Result<(), HistoryError> {
         let tx = self.conn.unchecked_transaction()?;
         let keys = window_keys(data);
-        for (item, key) in data.iter().zip(keys.iter()) {
-            let Some(key) = key else {
-                continue;
-            };
-            tx.execute(
-                "INSERT OR REPLACE INTO history
-                    (provider_id, window_key, sampled_at, used, remaining, total, unit)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
+        if keys.iter().any(Option::is_some) {
+            let mut stmt = tx.prepare_cached(UPSERT_ROW)?;
+            for (item, key) in data.iter().zip(keys) {
+                let Some(key) = key else {
+                    continue;
+                };
+                stmt.execute(params![
                     provider_id,
                     key,
                     at_ms as i64,
@@ -277,8 +289,8 @@ impl HistoryStore {
                     item.remaining,
                     item.total,
                     item.unit,
-                ],
-            )?;
+                ])?;
+            }
         }
         tx.commit()?;
         self.maybe_cleanup(at_ms);
@@ -350,22 +362,7 @@ impl HistoryStore {
     /// 幂等合并导入（主键冲突覆盖），供迁移包导入端使用。
     pub fn merge_rows(&self, rows: &[HistoryExportRow]) -> Result<(), HistoryError> {
         let tx = self.conn.unchecked_transaction()?;
-        for row in rows {
-            tx.execute(
-                "INSERT OR REPLACE INTO history
-                    (provider_id, window_key, sampled_at, used, remaining, total, unit)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    row.provider_id,
-                    row.window_key,
-                    row.sampled_at as i64,
-                    row.used,
-                    row.remaining,
-                    row.total,
-                    row.unit,
-                ],
-            )?;
-        }
+        Self::insert_rows(&tx, UPSERT_ROW, rows)?;
         tx.commit()?;
         Ok(())
     }
@@ -379,23 +376,31 @@ impl HistoryStore {
     pub fn replace_rows(&self, rows: &[HistoryExportRow]) -> Result<(), HistoryError> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM history", params![])?;
-        for row in rows {
-            tx.execute(
-                "INSERT INTO history
-                    (provider_id, window_key, sampled_at, used, remaining, total, unit)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    row.provider_id,
-                    row.window_key,
-                    row.sampled_at as i64,
-                    row.used,
-                    row.remaining,
-                    row.total,
-                    row.unit,
-                ],
-            )?;
-        }
+        Self::insert_rows(&tx, INSERT_ROW, rows)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_rows(
+        tx: &rusqlite::Transaction<'_>,
+        sql: &str,
+        rows: &[HistoryExportRow],
+    ) -> Result<(), HistoryError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut stmt = tx.prepare_cached(sql)?;
+        for row in rows {
+            stmt.execute(params![
+                row.provider_id,
+                row.window_key,
+                row.sampled_at as i64,
+                row.used,
+                row.remaining,
+                row.total,
+                row.unit,
+            ])?;
+        }
         Ok(())
     }
 
@@ -884,6 +889,44 @@ mod tests {
             total: Some(100.0),
             unit: Some("USD".into()),
         }
+    }
+
+    #[test]
+    fn batch_writes_reuse_one_statement_per_conflict_policy() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        let rows = [
+            export_row("p", "a", T0, 10.0),
+            export_row("p", "b", T0, 20.0),
+        ];
+        store
+            .record("p", &[usage(Some("a"), 1.0), usage(Some("b"), 2.0)], T0)
+            .unwrap();
+        store.merge_rows(&rows).unwrap();
+        assert_eq!(store.export_rows().unwrap(), rows);
+        store.replace_rows(&rows).unwrap();
+        assert_eq!(store.export_rows().unwrap(), rows);
+
+        // SQLite 记录同一预编译语句的累计执行次数，不依赖机器耗时。
+        let runs = |sql| {
+            store
+                .conn
+                .prepare_cached(sql)
+                .unwrap()
+                .get_status(rusqlite::StatementStatus::Run)
+        };
+        assert_eq!(runs(UPSERT_ROW), 4);
+        assert_eq!(runs(INSERT_ROW), 2);
+    }
+
+    #[test]
+    fn window_keys_skip_occupied_suffixes_including_generated_names() {
+        let data =
+            ["q", "q#2", "q", "q#3", "q#5", "q", "q", "q#3"].map(|name| usage(Some(name), 1.0));
+        assert_eq!(
+            window_keys(&data),
+            ["q", "q#2", "q#3", "q#3#2", "q#5", "q#4", "q#6", "q#3#3"]
+                .map(|key| Some(key.to_owned()))
+        );
     }
 
     /// 契约：覆盖模历史替换——单事务清空本机后重插，库内容 = 备份内容，

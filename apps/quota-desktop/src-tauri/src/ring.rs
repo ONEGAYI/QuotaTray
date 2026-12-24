@@ -314,6 +314,8 @@ const DIGIT_FONT: &[u8] = include_bytes!("../assets/tray-font/QuotaTrayTrayDigit
 /// 颜色按解析后主题取两套：dark 用浅色文字（浅任务栏反之）；
 /// 底槽两套灰度均来自 demo 的 rgba(128,140,160,0.28) 量级。
 pub fn render_rgba(spec: &RingSpec, dark: bool, alert: bool, size: u32) -> Vec<u8> {
+    #[cfg(test)]
+    tests::RASTERIZATIONS.set(tests::RASTERIZATIONS.get() + 1);
     let mut pm = tiny_skia::Pixmap::new(size, size).expect("托盘画布分配失败");
 
     // 1. 环底槽（未填充部分）：分主题两套（已回写 demo「已定案」清单）——
@@ -522,6 +524,16 @@ pub fn icon_entry<'a>(
     specified.or_else(|| cfg.providers.iter().find(|p| p.enabled))
 }
 
+/// 只保留上一帧的绘制输入与像素（最大 128×128×4 字节）。其他账户刷新时仍
+/// 重新判断显示窗口、错误时限和全局告警，但像素不变就不重复描边和栅格化字形。
+#[derive(PartialEq)]
+struct RasterKey {
+    spec: RingSpec,
+    dark: bool,
+    alert: bool,
+    size: u32,
+}
+
 /// 渲染托盘圆环图标（数据源 = icon_entry 的最近查询结果）。
 ///
 /// 安全红线：只消费已脱敏的结果表数据（余额/百分比），不触碰凭据。
@@ -542,8 +554,22 @@ pub fn icon_image(
         })
         .map(|(st, metric, tray_window)| entry_ring_input_for_window(st, now, metric, tray_window))
         .unwrap_or(RingInput::Empty);
-    let spec = ring_spec(input, settings.ring_units_per_circle);
-    let rgba = render_rgba(&spec, dark, alert, size);
+    let key = RasterKey {
+        spec: ring_spec(input, settings.ring_units_per_circle),
+        dark,
+        alert,
+        size,
+    };
+    static LAST: std::sync::Mutex<Option<(RasterKey, Vec<u8>)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
+    let rgba = match &*last {
+        Some((prev, pixels)) if prev == &key => pixels.clone(),
+        _ => {
+            let pixels = render_rgba(&key.spec, dark, alert, size);
+            *last = Some((key, pixels.clone()));
+            pixels
+        }
+    };
     tauri::image::Image::new_owned(rgba, size, size)
 }
 
@@ -553,6 +579,47 @@ pub fn icon_image(
 mod tests {
     use super::*;
     use quota_core::{PlanVariant, ProviderKind};
+
+    thread_local! {
+        pub(super) static RASTERIZATIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn unchanged_tray_pixels_reuse_the_last_raster() {
+        let mut cfg = AppConfig::default();
+        for id in ["display", "other"] {
+            cfg.providers.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "name": id, "kind": {"type":"native","provider":"deepseek"}
+                }))
+                .unwrap(),
+            );
+        }
+        let mut results = HashMap::new();
+        let settings = Settings::default();
+        for (remaining, dark, alert, size) in [
+            (38.0, false, false, 16),
+            (38.0, true, false, 16),
+            (38.0, true, true, 16),
+            (38.0, true, true, 32),
+            (88.0, true, true, 32),
+        ] {
+            let sample = |n| EntryState::from_sample(vec![balance_data(n)], 1, None);
+            results.insert("display".into(), sample(remaining));
+            let spec = ring_spec(
+                RingInput::Balance { remaining },
+                settings.ring_units_per_circle,
+            );
+            let expected = render_rgba(&spec, dark, alert, size);
+            RASTERIZATIONS.set(0);
+            for i in 0..32 {
+                results.insert("other".into(), sample(f64::from(i)));
+                let image = icon_image(&cfg, &results, &settings, dark, alert, size);
+                assert_eq!(image.rgba(), expected);
+            }
+            assert_eq!(RASTERIZATIONS.get(), 1);
+        }
+    }
 
     fn feq(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9

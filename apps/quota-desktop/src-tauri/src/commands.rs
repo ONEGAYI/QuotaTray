@@ -2970,7 +2970,12 @@ pub(crate) async fn refetch_for_source(
     if let Some(plan) = manual_plan {
         plan.finish();
     }
-    let (outcome, maybe_action) = result?;
+    // 各触发者都要完成自己的调度回执；一份已提交的采样只需一次落盘、托盘重建与广播。
+    // 失败也有状态要发布，不能用是否有提醒动作判断。
+    let (outcome, publication) = result?;
+    let QueryPublication::Publish(maybe_action) = publication else {
+        return Ok(outcome);
+    };
     #[cfg(desktop)]
     if outcome.ok {
         // 原生、模板、脚本共享同一条成功提交链；同步只读取已通过来源校验的额度投影。
@@ -3029,8 +3034,14 @@ fn prepare_refetch(
     })
 }
 
-/// 引擎查询 + 票据校验提交，返回本次查询对调用方的结果与待派发的提醒动作
-/// （并入在途查询时动作为 None：提醒已由先行者派发）。
+#[derive(Debug)]
+enum QueryPublication {
+    Joined,
+    Publish(Option<BalanceAlertAction>),
+}
+
+/// 引擎查询 + 票据校验提交，返回本次结果与发布责任。
+/// 并入者只消费同一份结果，提醒及其他收尾统一由实际完成提交的先行者负责。
 ///
 /// 经条目在途查询单飞闸门（[`crate::state::QuerySingleFlight`]）：同一条目
 /// 同一配置代次至多一个在途查询，在途期间到达的触发并入在途那次；先行者
@@ -3040,7 +3051,7 @@ async fn query_and_commit(
     state: &AppState,
     entry: &ProviderEntry,
     ticket: QueryTicket,
-) -> Result<(QueryOutcome, Option<BalanceAlertAction>), String> {
+) -> Result<(QueryOutcome, QueryPublication), String> {
     let generation = crate::state::ConfigGeneration::of(ticket);
     let flight = state
         .commit_guard
@@ -3050,7 +3061,12 @@ async fn query_and_commit(
     // 使 Windows 发布版在主线程分派 query_provider 时就耗尽栈。
     let run = Box::pin(run_query_and_commit(state, entry, ticket));
     let ((outcome, action), leader) = flight.run_or_join(run).await?;
-    Ok((outcome, if leader { action } else { None }))
+    let publication = if leader {
+        QueryPublication::Publish(action)
+    } else {
+        QueryPublication::Joined
+    };
+    Ok((outcome, publication))
 }
 
 /// 真正发起一次引擎查询并按票据提交（单飞闸门保护的「查询」段——必须把
@@ -7540,12 +7556,12 @@ mod tests {
             },
             query_and_commit(&state, &entry, ticket()),
         );
-        let (outcome, alert) = joined.unwrap();
+        let (outcome, publication) = joined.unwrap();
         assert_eq!(http.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(outcome.ok);
         assert_eq!(outcome.at, leader.0.at);
         assert_eq!(outcome.data, leader.0.data);
-        assert_eq!(alert, None);
+        assert!(matches!(publication, QueryPublication::Joined));
     }
 
     #[test]
@@ -7744,12 +7760,25 @@ mod tests {
             "同一条目应只有一个在途查询"
         );
         assert_eq!(http.peak_in_flight.load(Ordering::SeqCst), 1);
-        for (outcome, action) in [first.unwrap(), second.unwrap(), third.unwrap()] {
+        let commits = [first.unwrap(), second.unwrap(), third.unwrap()];
+        assert_eq!(
+            commits
+                .iter()
+                .filter(|(_, role)| matches!(role, QueryPublication::Publish(_)))
+                .count(),
+            1,
+            "一份在途结果只应触发一次快照落盘、托盘重建与广播"
+        );
+        for (outcome, publication) in commits {
             assert!(outcome.ok);
             assert_eq!(outcome.data.unwrap()[0].remaining, Some(88.0));
             assert!(
-                matches!(action, None | Some(BalanceAlertAction::Silent)),
-                "并入的触发不重复派发提醒：{action:?}"
+                matches!(
+                    publication,
+                    QueryPublication::Joined
+                        | QueryPublication::Publish(None | Some(BalanceAlertAction::Silent))
+                ),
+                "并入的触发不重复派发提醒：{publication:?}"
             );
         }
         // 并入的触发不重复提交：历史只落一份
@@ -7759,7 +7788,8 @@ mod tests {
         );
 
         // 上一次查询已结束：下一次到点的触发照常发起新查询
-        let (next, _) = query_and_commit(&state, &entry, ticket()).await.unwrap();
+        let (next, role) = query_and_commit(&state, &entry, ticket()).await.unwrap();
+        assert!(matches!(role, QueryPublication::Publish(_)));
         assert!(next.ok);
         assert_eq!(http.calls.load(Ordering::SeqCst), 2);
     }
@@ -7877,7 +7907,16 @@ mod tests {
             query_and_commit(&state, &entry, ticket()),
             query_and_commit(&state, &entry, ticket()),
         );
-        for (outcome, _) in [first.unwrap(), second.unwrap()] {
+        let commits = [first.unwrap(), second.unwrap()];
+        assert_eq!(
+            commits
+                .iter()
+                .filter(|(_, role)| matches!(role, QueryPublication::Publish(_)))
+                .count(),
+            1,
+            "失败结果也只收尾一次"
+        );
+        for (outcome, _) in commits {
             assert!(!outcome.ok);
             assert_eq!(
                 outcome.error.map(|e| e.kind).as_deref(),
@@ -7889,7 +7928,8 @@ mod tests {
         // 并入者等待但不再追加
         assert_eq!(http.calls.load(Ordering::SeqCst), 2);
         assert_eq!(started.elapsed(), std::time::Duration::from_millis(32_500));
-        let (after, _) = query_and_commit(&state, &entry, ticket()).await.unwrap();
+        let (after, role) = query_and_commit(&state, &entry, ticket()).await.unwrap();
+        assert!(matches!(role, QueryPublication::Publish(_)));
         assert!(!after.ok);
         assert_eq!(
             http.calls.load(Ordering::SeqCst),

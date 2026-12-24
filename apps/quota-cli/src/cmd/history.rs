@@ -100,22 +100,6 @@ struct FilterOutcome {
     no_match_hint: Option<Vec<String>>,
 }
 
-fn filter_by_exact(points: &[HistoryPoint], key: &str) -> Vec<HistoryPoint> {
-    points
-        .iter()
-        .filter(|p| p.window_key == key)
-        .cloned()
-        .collect()
-}
-
-fn filter_by_kind(points: &[HistoryPoint], kind: WindowKind) -> Vec<HistoryPoint> {
-    points
-        .iter()
-        .filter(|p| window_kind(&p.window_key) == kind)
-        .cloned()
-        .collect()
-}
-
 /// `--window` 过滤（在 core 查询之后、JSON/聚桶之前）：
 /// - `all`（大小写不敏感）→ 全部窗口；
 /// - 其余串先按**精确键**匹配（向后兼容字面名为 five_hour 等的自定义
@@ -124,73 +108,64 @@ fn filter_by_kind(points: &[HistoryPoint], kind: WindowKind) -> Vec<HistoryPoint
 ///   仅当另一规范类别（5h/周）有点时置 `fallback_note`（余额单窗等
 ///   两类皆无的场景静默回退，避免每次打扰）。
 fn apply_window_filter(
-    points: Vec<HistoryPoint>,
+    mut points: Vec<HistoryPoint>,
     window: Option<&str>,
     default_kind: WindowKind,
 ) -> FilterOutcome {
-    let mut available: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    for point in &points {
-        available.insert(point.window_key.as_str());
+    if let Some(input) = window {
+        if input.eq_ignore_ascii_case("all") {
+            return FilterOutcome {
+                points,
+                effective: Some("all".into()),
+                ..Default::default()
+            };
+        }
+        // 自定义窗口名可能正好是类别别名，精确键始终优先。
+        if points.iter().any(|p| p.window_key == input) {
+            points.retain(|p| p.window_key == input);
+            return FilterOutcome {
+                points,
+                effective: Some(input.into()),
+                ..Default::default()
+            };
+        }
     }
-    let has_kind = |kind: WindowKind| points.iter().any(|p| window_kind(&p.window_key) == kind);
-    let keys = || -> Vec<String> { available.iter().map(|s| s.to_string()).collect() };
 
-    match window {
-        Some(input) if input.eq_ignore_ascii_case("all") => FilterOutcome {
+    // 同一窗口可有上万个采样点。每个键只归类一次，同时保留提示所需的键序。
+    let mut kinds = std::collections::BTreeMap::new();
+    for point in &points {
+        let key = &point.window_key;
+        if !kinds.contains_key(key) {
+            kinds.insert(key.clone(), window_kind(key));
+        }
+    }
+    let requested = window.map_or(Some(default_kind), kind_alias);
+    if let Some(kind) = requested
+        && kinds.values().any(|&k| k == kind)
+    {
+        points.retain(|p| kinds[&p.window_key] == kind);
+        return FilterOutcome {
             points,
-            effective: Some("all".into()),
+            effective: Some(kind_token(kind).into()),
             ..Default::default()
-        },
-        Some(input) => {
-            if available.contains(input) {
-                FilterOutcome {
-                    points: filter_by_exact(&points, input),
-                    effective: Some(input.to_string()),
-                    ..Default::default()
-                }
-            } else if let Some(kind) = kind_alias(input) {
-                let filtered = filter_by_kind(&points, kind);
-                let no_match_hint = if filtered.is_empty() && !available.is_empty() {
-                    Some(keys())
-                } else {
-                    None
-                };
-                FilterOutcome {
-                    points: filtered,
-                    effective: Some(kind_token(kind).into()),
-                    no_match_hint,
-                    ..Default::default()
-                }
-            } else {
-                FilterOutcome {
-                    points: Vec::new(),
-                    effective: Some(input.to_string()),
-                    no_match_hint: (!available.is_empty()).then(keys),
-                    ..Default::default()
-                }
-            }
-        }
-        None => {
-            if has_kind(default_kind) {
-                FilterOutcome {
-                    points: filter_by_kind(&points, default_kind),
-                    effective: Some(kind_token(default_kind).into()),
-                    ..Default::default()
-                }
-            } else {
-                let counterpart = match default_kind {
-                    WindowKind::FiveHour => WindowKind::Weekly,
-                    _ => WindowKind::FiveHour,
-                };
-                let fallback_note = has_kind(counterpart);
-                FilterOutcome {
-                    points,
-                    effective: None,
-                    fallback_note,
-                    ..Default::default()
-                }
-            }
-        }
+        };
+    }
+
+    if let Some(input) = window {
+        return FilterOutcome {
+            effective: Some(requested.map(kind_token).unwrap_or(input).into()),
+            no_match_hint: (!kinds.is_empty()).then(|| kinds.into_keys().collect()),
+            ..Default::default()
+        };
+    }
+    let counterpart = match default_kind {
+        WindowKind::FiveHour => WindowKind::Weekly,
+        _ => WindowKind::FiveHour,
+    };
+    FilterOutcome {
+        points,
+        fallback_note: kinds.values().any(|&k| k == counterpart),
+        ..Default::default()
     }
 }
 
@@ -284,7 +259,7 @@ pub fn run_show(
         );
     }
 
-    let mut rows = render::bucket_points_by_window(&points, range.bucket_ms());
+    let mut rows = render::bucket_points_by_window(points, range.bucket_ms());
     render::order_points_by_kind(&mut rows);
     // 分段表头由整个过滤后视图是否跨类别决定（单页单类别也保留段头）
     let sectioned = render::group_points_by_kind(&rows).len() > 1;
@@ -582,6 +557,52 @@ mod tests {
         let out = apply_window_filter(vec![], Some("weekly"), WindowKind::Weekly);
         assert!(out.points.is_empty());
         assert_eq!(out.no_match_hint, None);
+    }
+
+    #[test]
+    fn window_filter_reuses_samples_in_original_order() {
+        for window in [None, Some("WEEK"), Some("Team（week）")] {
+            let points = pts(&["5h", "Team（week）", "other", "Team（week）"]);
+            let keys = [points[1].window_key.as_ptr(), points[3].window_key.as_ptr()];
+            let out = apply_window_filter(points, window, WindowKind::Weekly);
+            assert_eq!(keys_of(&out.points), ["Team（week）", "Team（week）"]);
+            assert_eq!([out.points[0].sampled_at, out.points[1].sampled_at], [1, 3]);
+            assert_eq!(out.points[0].window_key.as_ptr(), keys[0]);
+            assert_eq!(out.points[1].window_key.as_ptr(), keys[1]);
+        }
+    }
+
+    /// `cargo test -p quota-cli history_filter_and_bucket_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore = "手动对比 30 天双窗口的过滤与聚桶耗时"]
+    fn history_filter_and_bucket_cost() {
+        for interval in [5, 1] {
+            let mut points = pts(&["Team（5h）", "Team（week）"].repeat(30 * 24 * 60 / interval));
+            for (i, point) in points.iter_mut().enumerate() {
+                point.sampled_at = (i / 2 * interval * 60_000) as u64;
+                point.unit = Some("%".into());
+            }
+            for window in [None, Some("all")] {
+                let mut times = Vec::new();
+                for _ in 0..11 {
+                    let input = points.clone();
+                    let start = std::time::Instant::now();
+                    let out = apply_window_filter(input, window, WindowKind::Weekly);
+                    let rows = render::bucket_points_by_window(
+                        out.points,
+                        HistoryRange::Days30.bucket_ms(),
+                    );
+                    times.push(start.elapsed());
+                    assert_eq!(rows.len(), if window.is_some() { 240 } else { 120 });
+                }
+                times.sort_unstable();
+                eprintln!(
+                    "points={} window={window:?} median={:?}",
+                    points.len(),
+                    times[5]
+                );
+            }
+        }
     }
 
     /// 契约：条目不存在 → 退出 1（不触历史库）。

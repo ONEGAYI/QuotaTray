@@ -169,6 +169,35 @@ describe("标题栏显示设置缓存失效", () => {
 });
 
 describe("历史查询滚动时间窗", () => {
+  it.each(["单账户", "比较页"])("%s 首读期间只收到一次变更，迟到的空历史不能覆盖新点", async (mode) => {
+    const client = new QueryClient();
+    const ids = ["p"];
+    let notify!: () => void;
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      notify = () => handler({ event, id: 1, payload: "p" });
+      return () => {};
+    });
+    let finishOld!: () => void;
+    const fresh = [{ window_key: "new", sampled_at: Date.now(), used: 20, unit: "%" }];
+    vi.mocked(api.getHistory).mockClear()
+      .mockImplementationOnce(() => new Promise((resolve) => { finishOld = () => resolve([]); }))
+      .mockResolvedValue(fresh);
+    const useSingle = () => useHistory("p", 1000);
+    const useComparison = () => useHistories(ids, 1000)[0];
+    const view = renderHook(mode === "单账户" ? useSingle : useComparison, {
+      wrapper: ({ children }: PropsWithChildren) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await waitFor(() => expect(finishOld).toBeDefined());
+      await act(async () => { notify(); finishOld(); });
+      expect(api.getHistory).toHaveBeenCalledTimes(2);
+      await waitFor(() => expect(view.result.current.data).toEqual(fresh));
+    } finally {
+      view.unmount();
+      client.clear();
+    }
+  });
+
   it("整页历史卸载后保留一分钟，随即回收", async () => {
     vi.useFakeTimers();
     const qc = new QueryClient();
@@ -223,6 +252,41 @@ it("离线历史与结果读取完成，Android 平台 HTTP 轮询仍为 paused"
 });
 
 describe("桌面在途集合", () => {
+  it("主窗口与统计页同时订阅时，一次广播只重读一次共享状态和对应历史", async () => {
+    const client = new QueryClient();
+    const handlers = new Set<() => void>();
+    const ids = ["p"];
+    vi.mocked(listen).mockImplementation(async (event, handler) => {
+      const notify = () => handler({ event, id: 1, payload: "p" });
+      handlers.add(notify);
+      return () => { handlers.delete(notify); };
+    });
+    const states = vi.mocked(api.getProviderStates).mockClear().mockResolvedValue({});
+    const history = vi.mocked(api.getHistory).mockClear().mockResolvedValue([]);
+    const view = renderHook(({ enabled }) => {
+      useProviderStateEvents(enabled);
+      return [useProviderStates(), ...useHistories(ids, 1000)];
+    }, {
+      initialProps: { enabled: true },
+      wrapper: ({ children }: PropsWithChildren) => createElement(QueryClientProvider, { client }, children),
+    });
+    try {
+      await waitFor(() => expect(view.result.current.every((q) => q.isSuccess)).toBe(true));
+      for (const enabled of [true, false]) {
+        view.rerender({ enabled });
+        await waitFor(() => expect(handlers.size).toBe(enabled ? 2 : 1));
+        states.mockClear();
+        history.mockClear();
+        await act(async () => { handlers.forEach((notify) => notify()); });
+        expect(states).toHaveBeenCalledTimes(1);
+        expect(history).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      view.unmount();
+      client.clear();
+    }
+  });
+
   it("结果首读期间完成的首查不会被旧的只读回执覆盖", async () => {
     const client = new QueryClient();
     let notify!: () => void;
