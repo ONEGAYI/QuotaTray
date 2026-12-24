@@ -16,8 +16,7 @@ impl Surface {
         builder: tauri::WebviewWindowBuilder<'_, tauri::Wry, tauri::AppHandle>,
     ) -> tauri::Result<tauri::WebviewWindow> {
         #[cfg(windows)]
-        if let Some(radius) = self.win10_radius(OsVersion::current(), windows_version::is_server())
-        {
+        if let Some(radius) = self.current_radius() {
             // Tao 的无装饰阴影会留出一圈矩形非客户区。只在自绘外框时关闭。
             let window = builder.shadow(false).build()?;
             if let (Ok(hwnd), Ok(scale)) = (window.hwnd(), window.scale_factor()) {
@@ -28,6 +27,27 @@ impl Surface {
             return Ok(window);
         }
         builder.build()
+    }
+
+    // 矩形初筛后传入相对外框左上角的物理坐标。未裁切时沿用原有命中规则。
+    pub(crate) fn permits_hit(self, window: &tauri::WebviewWindow, x: i32, y: i32) -> bool {
+        #[cfg(windows)]
+        if self.current_radius().is_some()
+            && let Ok(hwnd) = window.hwnd()
+        {
+            return native::permits_hit(hwnd.0, x, y);
+        }
+        #[cfg(not(windows))]
+        let _ = (window, x, y);
+        true
+    }
+
+    #[cfg(windows)]
+    fn current_radius(self) -> Option<i32> {
+        // 悬停检查每 100ms 运行一次，系统版本只需读取一次。
+        static OS: std::sync::LazyLock<(OsVersion, bool)> =
+            std::sync::LazyLock::new(|| (OsVersion::current(), windows_version::is_server()));
+        self.win10_radius(OS.0, OS.1)
     }
 
     #[cfg(windows)]
@@ -48,7 +68,10 @@ mod native {
     use std::ptr::null_mut;
     use windows_sys::Win32::{
         Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+        Graphics::Gdi::{
+            CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetWindowRgn, PtInRegion, RGN_ERROR,
+            SetWindowRgn,
+        },
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
@@ -104,6 +127,20 @@ mod native {
                 _ => {}
             }
             DefSubclassProc(hwnd, msg, wp, lp)
+        }
+    }
+
+    pub(super) fn permits_hit(hwnd: HWND, x: i32, y: i32) -> bool {
+        // SAFETY: 只读当前窗口的区域副本，绝不释放窗口持有的 HRGN。
+        // 未设置区域或查询失败时保留矩形命中，与裁切失败时的显示一致。
+        unsafe {
+            let copy = CreateRectRgn(0, 0, 0, 0);
+            if copy.is_null() {
+                return true;
+            }
+            let inside = GetWindowRgn(hwnd, copy) == RGN_ERROR || PtInRegion(copy, x, y) != 0;
+            DeleteObject(copy);
+            inside
         }
     }
 
@@ -253,6 +290,7 @@ mod tests {
             main.check(411, 273, 24);
             SendMessageW(hwnd, WM_SIZE, SIZE_MAXIMIZED as usize, 0);
             assert_eq!(GetWindowRgnBox(hwnd, &mut RECT::default()), RGN_ERROR);
+            assert!(native::permits_hit(hwnd, 1, 1));
             SendMessageW(hwnd, WM_SIZE, SIZE_RESTORED as usize, 411 | (273 << 16));
             main.check(411, 273, 24);
         }
@@ -271,6 +309,36 @@ mod tests {
         menu.check(365, 280, 35);
         menu.resize(365, 401);
         menu.check(365, 401, 35);
+    }
+
+    #[test]
+    fn clipped_corners_do_not_keep_tray_windows_open() {
+        for surface in [Surface::Hover, Surface::TrayMenu] {
+            let window = HiddenWindow::new(surface, 1.5);
+            window.resize(403, 271);
+            for (x, y) in [(1, 1), (401, 1), (1, 269), (401, 269)] {
+                assert!(!native::permits_hit(window.0, x, y), "透明角 ({x}, {y})");
+            }
+            for (x, y) in [(0, 135), (402, 135), (201, 0), (201, 270)] {
+                assert!(native::permits_hit(window.0, x, y), "可见边缘 ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn native_tray_radii_match_shell_tokens() {
+        let css = include_str!("../../src/shell.css");
+        let win10 = OsVersion::new(10, 0, 0, 19045);
+        for (surface, token) in [
+            (Surface::Hover, "--qt-radius-lg"),
+            (Surface::TrayMenu, "--qt-radius-md"),
+        ] {
+            let px = surface.win10_radius(win10, false).unwrap();
+            assert!(
+                css.contains(&format!("{token}: {px}px;")),
+                "{token} 与原生圆角不一致"
+            );
+        }
     }
 
     #[test]
