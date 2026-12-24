@@ -161,14 +161,14 @@ pub(crate) fn ensure_main_window(app: &AppHandle) -> tauri::Result<()> {
         .lock()
         .unwrap() = saved;
 
-    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
+    let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
         .title("QuotaTray")
         .decorations(false)
         .resizable(true)
         .min_inner_size(MIN_LOGICAL_SIZE.0, MIN_LOGICAL_SIZE.1)
         .background_color(background)
-        .visible(false)
-        .build()?;
+        .visible(false);
+    let window = crate::window_corners::Surface::Main.build(builder)?;
     let size = PhysicalSize::new(placement.width, placement.height);
     window.set_size(size)?;
     if let Some((x, y)) = placement.x.zip(placement.y) {

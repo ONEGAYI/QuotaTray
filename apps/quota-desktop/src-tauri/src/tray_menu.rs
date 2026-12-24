@@ -150,7 +150,7 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
     if with_state(app, |s| std::mem::replace(&mut s.building, true)) {
         return Ok(());
     }
-    let window = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         LABEL,
         WebviewUrl::App("index.html?view=tray-menu".into()),
@@ -164,8 +164,8 @@ fn open(app: &AppHandle) -> tauri::Result<()> {
     .shadow(true)
     .focused(false)
     .focusable(false)
-    .visible(false)
-    .build();
+    .visible(false);
+    let window = crate::window_corners::Surface::TrayMenu.build(builder);
     with_state(app, |s| s.building = false);
     window.map(|_| ())
 }

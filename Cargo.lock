@@ -3625,6 +3625,7 @@ dependencies = [
  "webview2-com",
  "windows-core 0.61.2",
  "windows-sys 0.61.2",
+ "windows-version",
  "winreg 0.55.0",
  "zeroize",
 ]

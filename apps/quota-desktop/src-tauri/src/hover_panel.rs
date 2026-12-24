@@ -520,7 +520,7 @@ fn create(app: &AppHandle, height_logical: i32) -> tauri::Result<WebviewWindow> 
         height_logical,
         colors,
     );
-    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
+    let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(url.into()))
         .title("QuotaTray")
         .inner_size(PANEL_WIDTH, f64::from(height_logical))
         .background_color(background)
@@ -533,8 +533,8 @@ fn create(app: &AppHandle, height_logical: i32) -> tauri::Result<WebviewWindow> 
         .skip_taskbar(true)
         .shadow(true)
         .focused(false)
-        .visible(false)
-        .build()?;
+        .visible(false);
+    let window = crate::window_corners::Surface::Hover.build(builder)?;
     #[cfg(windows)]
     {
         let generation = with_life(app, |life| {

@@ -229,6 +229,7 @@ QuotaTray/
         │   │   ├── update_download.rs      # 合并安装包并发下载
         │   │   ├── webdav.rs               # WebDAV 加密快照同步
         │   │   ├── webview_memory.rs       # 悬停窗显隐与内存策略
+        │   │   ├── window_corners.rs       # Win10 桌面窗口原生圆角
         │   │   └── window_geometry.rs      # 主窗本机几何与多屏恢复纯函数
         │   ├── tauri.android.conf.json # Android Tauri配置
         │   ├── tauri.conf.json         # Tauri配置
