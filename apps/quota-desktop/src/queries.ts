@@ -230,6 +230,10 @@ function refreshLocalRead(qc: QueryClient, queryKey: readonly string[]) {
   void qc.invalidateQueries({ queryKey });
 }
 
+// 每个窗口有独立的 QueryClient。主窗口订阅成功后统一刷新标签源；移动端、
+// 独立统计页或主窗口监听失败时，由统计页自己的历史监听兜底。
+const stateEventOwners = new WeakSet<QueryClient>();
+
 function refreshStateAndSnapshots(qc: QueryClient) {
   refreshLocalRead(qc, ["provider-states"]);
   refreshLocalRead(qc, ["snapshots"]);
@@ -270,7 +274,7 @@ export function useHistories(ids: string[], spanMs: number) {
     const unlisten = listen<string>("provider-state-changed", (event) => {
       if (active && ids.includes(event.payload)) {
         refreshLocalRead(qc, ["history", event.payload]);
-        refreshStateAndSnapshots(qc);
+        if (!stateEventOwners.has(qc)) refreshStateAndSnapshots(qc);
       }
     }).catch((err) => {
       console.error("provider-state-changed 多历史失效监听失败：", err);
@@ -305,7 +309,10 @@ export function useProviderStateEvents(enabled = true) {
       if (!active) return;
       refreshStateAndSnapshots(qc);
     }).then((off) => {
-      if (active) setReady(true);
+      if (active) {
+        stateEventOwners.add(qc);
+        setReady(true);
+      }
       return off;
     }).catch((err) => {
       console.error("provider-state-changed 事件监听失败：", err);
@@ -314,6 +321,7 @@ export function useProviderStateEvents(enabled = true) {
     });
     return () => {
       active = false;
+      stateEventOwners.delete(qc);
       void unlisten.then((fn) => fn());
     };
   }, [enabled, qc]);

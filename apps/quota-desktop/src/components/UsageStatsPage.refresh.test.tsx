@@ -429,6 +429,18 @@ describe("UsageStatsPage 刷新同步契约", () => {
     }
   });
 
+  it("首读包含较新的时刻时，先推进七天窗口再自动保存组合", async () => {
+    const now = Date.now();
+    const sample = mockState.histories.ag[0];
+    mockState.histories.ag = [
+      { ...sample, window_key: "old", sampled_at: now - 7 * 86_400_000 + 10_000 },
+      { ...sample, window_key: "new", sampled_at: now + 20_000 },
+    ];
+    mockState.settings!.usage_comparison_series = null;
+    mountChart();
+    await waitFor(() => expect(mockState.settings!.usage_comparison_series?.[0]?.window_key).toBe("new"));
+  });
+
   it("首次选择跳过七天内已无采样的窗口", async () => {
     const recent = mockState.histories.ag[0];
     mockState.histories.ag = [{ ...recent, window_key: "expired", sampled_at: Date.now() - 8 * 86_400_000 }, recent];

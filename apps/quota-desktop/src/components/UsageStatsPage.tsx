@@ -180,15 +180,11 @@ function prepareHistory(points: HistoryPoint[] | undefined) {
     const previous = cache.get(range);
     if (previous && previous.asOf <= now && now <= previous.through) return previous.series;
 
-    // 时间窗两端都含边界。仅当有点离开、进入或时钟回拨时才需要重新裁剪。
+    // now 已涵盖最新点。下界也含边界，滑过最早点或时钟回拨才需要重新裁剪。
     const { spanMs, bucketMs } = USAGE_RANGES[range];
     let through = Infinity;
     const visible = (points ?? []).filter(({ sampled_at: at }) => {
       if (at < now - spanMs) return false;
-      if (at > now) {
-        through = Math.min(through, at - 1);
-        return false;
-      }
       through = Math.min(through, at + spanMs);
       return true;
     });
@@ -221,7 +217,11 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
       return previous && previous.points === data ? previous : prepareHistory(data);
     }));
   }
-  const [rangeNow, setRangeNow] = useState(() => Date.now());
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  // 同一轮渲染就采用最新采样时刻，避免自动选择先保存一个下一帧就过期的窗口。
+  const rangeNow = useMemo(() => historyData.reduce(
+    (max, history) => Math.max(max, history.newest), clockNow,
+  ), [clockNow, historyData]);
   const [range, setRange] = useState<UsageRange>("7d");
   const [viewDomain, setViewDomain] = useState<UsageDomain>(() => [rangeNow - USAGE_RANGES["7d"].spanMs, rangeNow]);
   const [inspection, setCursor] = useState<CursorState | null>(null);
@@ -264,11 +264,7 @@ export function UsageStatsPage({ providers, providersLoading, providersError, mo
     return () => observer.disconnect();
   }, [plot]);
 
-  useEffect(() => { const timer = window.setInterval(() => setRangeNow(Date.now()), 60_000); return () => window.clearInterval(timer); }, []);
-  useEffect(() => {
-    const newest = historyData.reduce((max, history) => Math.max(max, history.newest), 0);
-    if (newest > rangeNow) setRangeNow(newest);
-  }, [historyData, rangeNow]);
+  useEffect(() => { const timer = window.setInterval(() => setClockNow(Date.now()), 60_000); return () => window.clearInterval(timer); }, []);
   useEffect(() => {
     const previous = previousTotalRef.current;
     if (previous[0] !== totalDomain[0] || previous[1] !== totalDomain[1]) {
